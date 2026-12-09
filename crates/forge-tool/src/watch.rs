@@ -384,6 +384,44 @@ fn glob_in(pattern: &[u8], text: &[u8], failed: &mut FailedMemo) -> bool {
     matched
 }
 
+/// As in a `.gitignore`, a run of `*` is only special as a whole path
+/// component: `**` there (or at the end) crosses `/`, while a run inside a
+/// component is one regular `*` (`a**b` is `a*b`, `****/x` is `**/x`).
+fn normalize_stars(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            // An escape quotes the byte after it: glob reads both.
+            b'\\' => {
+                let end = (i + 2).min(bytes.len());
+                out.extend_from_slice(&bytes[i..end]);
+                i = end;
+            }
+            b'*' => {
+                let start = i;
+                while i < bytes.len() && bytes[i] == b'*' {
+                    i += 1;
+                }
+                if i - start == 1 {
+                    out.push(b'*');
+                } else if i == bytes.len() || bytes[i] == b'/' {
+                    out.extend_from_slice(b"**");
+                } else {
+                    out.push(b'*');
+                }
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    // Only `*` bytes are dropped: this is still UTF-8.
+    String::from_utf8(out).unwrap_or_else(|_| line.to_string())
+}
+
 /// One line of a `.gitignore`, or one `-i`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Rule {
@@ -415,7 +453,7 @@ impl Rule {
         let (negated, line) = line.strip_prefix('!').map_or((false, line), |rest| (true, rest));
         let (dir_only, line) = line.strip_suffix('/').map_or((false, line), |rest| (true, rest));
         let anchored = line.contains('/');
-        let glob = line.strip_prefix('/').unwrap_or(line).to_string();
+        let glob = normalize_stars(line.strip_prefix('/').unwrap_or(line));
         (!glob.is_empty()).then_some(Rule { glob, negated, dir_only, anchored })
     }
 
@@ -1647,6 +1685,21 @@ mod tests {
         assert!(ignored("plain") && !ignored("plain   "));
         assert!(ignored("#hash") && ignored("!bang"));
         assert!(ignored(" custom") && !ignored("custom"));
+    }
+
+    /// A run of asterisks inside a path component is one regular `*`, as in
+    /// a .gitignore: it does not cross `/`.
+    #[test]
+    fn ignore_rules_read_asterisk_runs_like_gitignore() {
+        let ignore = Ignore::new("/a**b\n****/.rs\n", &[]);
+        let ignored = |rel: &str| ignore.matches(rel, rel.rsplit('/').next().unwrap(), false);
+        // `/a**b` is `/a*b`: one component.
+        assert!(ignored("ab") && ignored("axb"), "a**b matches within a component");
+        assert!(!ignored("a/b"), "a**b is not a/**/b");
+        assert!(!ignored("a/x/b"), "a**b is not a/**/b");
+        // `****/` is `**/`: any directory, then the name.
+        assert!(ignored(".rs") && ignored("a/.rs") && ignored("a/b/.rs"));
+        assert!(!ignored("a.rs"), "**** is not a free-for-all");
     }
 
     #[test]
