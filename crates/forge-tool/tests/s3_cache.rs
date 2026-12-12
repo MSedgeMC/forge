@@ -126,6 +126,10 @@ impl MockS3Server {
     fn clear_objects(&self) {
         self.state.lock().unwrap().objects.clear();
     }
+
+    fn seed_object(&self, key: &str, data: &[u8]) {
+        self.state.lock().unwrap().objects.insert(key.to_string(), data.to_vec());
+    }
 }
 
 impl Drop for MockS3Server {
@@ -544,6 +548,36 @@ fn s3_check_and_status_cli_verify_connection_and_never_leak_secrets() {
     assert_eq!(after_cfg, invalid_s3_toml, "config.toml must remain untouched");
 }
 
+#[test]
+fn s3_check_warns_when_the_missing_key_probe_finds_an_object() {
+    let server = MockS3Server::start();
+    let tmp = TempDir::new("probe-exists");
+    let home = tmp.path().join("forge-home");
+    write_trusted_config(
+        &home,
+        &format!(
+            "[store.s3]\nbucket = \"{TEST_BUCKET}\"\nregion = \"us-east-1\"\nendpoint = \"{}\"\nprefix = \"{TEST_PREFIX}\"\n",
+            server.endpoint()
+        ),
+    );
+    // A 200 on the missing-key probe means HEAD cannot tell a cache miss from a hit.
+    server.seed_object(&format!("{TEST_PREFIX}/v2/.forge-s3-check-missing"), b"present");
+
+    let out = forge_cmd(&home, tmp.path())
+        .args(["store", "s3", "check"])
+        .env("FORGE_STORE_S3_ACCESS_KEY_ID", TEST_AKID)
+        .env("FORGE_STORE_S3_SECRET_ACCESS_KEY", TEST_SECRET)
+        .output()
+        .unwrap();
+    let text = combined(&out);
+    assert!(
+        !out.status.success(),
+        "a present probe key does not confirm missing-key 404 behavior:\n{text}"
+    );
+    assert!(text.contains("HTTP 200"), "{text}");
+    assert!(!text.contains("s3:ListBucket confirmed"), "{text}");
+}
+
 #[cfg(unix)]
 mod e2e_builds {
     use super::*;
@@ -746,7 +780,7 @@ mod e2e_builds {
             .unwrap();
         let status_text = combined(&status_out);
         assert!(status_out.status.success(), "{status_text}");
-        assert!(status_text.contains("remote stats     1 hits"), "{status_text}");
+        assert!(status_text.contains("remote stats     1 hit ("), "{status_text}");
         assert!(!status_text.contains(TEST_SECRET), "{status_text}");
 
         // -------------------------------------------------------------------

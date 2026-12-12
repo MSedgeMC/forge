@@ -244,6 +244,18 @@ pub(crate) fn emit(
     let abbrev_sec = section(obj, "abbrev");
     let info_sec = section(obj, "info");
     let line_sec = section(obj, "line");
+    // The functions of one text section share line sequences.
+    let shared = cu_ranges.iter().filter(|&&(_, _, size)| size > 0).count() == 1;
+    // No ranges given (ELF, a section per function): the unit covers its
+    // functions. Without them a reader can't find the unit of an address
+    // (`llvm-symbolizer` then names another unit's file).
+    let derived: Vec<(SymbolId, i64, u64)>;
+    let cu_ranges = if cu_ranges.is_empty() && !macho {
+        derived = fns.iter().map(|r| (r.sym, r.addend, r.size)).collect();
+        &derived[..]
+    } else {
+        cu_ranges
+    };
     let non_empty_ranges: Vec<(SymbolId, i64, u64)> =
         cu_ranges.iter().copied().filter(|&(_, _, size)| size > 0).collect();
     let use_range_list = non_empty_ranges.len() > 1;
@@ -302,7 +314,7 @@ pub(crate) fn emit(
     let header_len = (line.len() - 10) as u32;
     line[6..10].copy_from_slice(&header_len.to_le_bytes());
     let mut line_relocs = Vec::with_capacity(fns.len());
-    line_program(&mut line, &mut line_relocs, dbg.files.len() as u32, fns, single_range.is_some());
+    line_program(&mut line, &mut line_relocs, dbg.files.len() as u32, fns, shared);
     let len = (line.len() - 4) as u32;
     line[0..4].copy_from_slice(&len.to_le_bytes());
     obj.append_section_data(line_sec, &line, 1);
@@ -655,5 +667,43 @@ mod tests {
         let (mut apart_rows, _) = decode_program(&apart, &apart_relocs);
         apart_rows.sort_by_key(|r| r.0);
         assert_eq!(apart_rows, rows);
+    }
+
+    /// On ELF the unit's address ranges are its functions' (each in a
+    /// section of its own): one function is `low_pc` + `high_pc`, more are
+    /// a `.debug_ranges` list.
+    #[test]
+    fn elf_units_cover_their_functions() {
+        use object::{Object as _, ObjectSection as _};
+        let unit = |sizes: &[u64]| {
+            let mut obj = Object::new(BinaryFormat::Elf, object::Architecture::X86_64, object::Endianness::Little);
+            let funcs: Vec<_> = (0..sizes.len())
+                .map(|k| DebugFunc { func: forge_ir::FuncId::new(k), name: format!("f{k}"), linkage_name: format!("f{k}"), file: 0, line: 3 })
+                .collect();
+            let dbg = DebugInfo { producer: "p".into(), name: "u".into(), comp_dir: "/".into(), files: vec!["a.rs".into()], funcs: funcs.clone() };
+            let fns: Vec<_> = sizes
+                .iter()
+                .zip(&funcs)
+                .map(|(&size, func)| {
+                    let sec = obj.add_section(Vec::new(), format!(".text.{}", func.name).into_bytes(), SectionKind::Text);
+                    obj.append_section_data(sec, &vec![0xc3; size as usize], 16);
+                    DebugRange { sym: obj.section_symbol(sec), addend: 0, size, func, rows: &[] }
+                })
+                .collect();
+            emit(&mut obj, &dbg, &fns, &[]).unwrap();
+            let bytes = obj.write().unwrap();
+            let file = object::File::parse(&*bytes).unwrap();
+            let abbrev = file.section_by_name(".debug_abbrev").unwrap().data().unwrap().to_vec();
+            let ranges = file.section_by_name(".debug_ranges").map(|s| (s.data().unwrap().len(), s.relocations().count()));
+            (abbrev, ranges)
+        };
+        let unit_attrs = |abbrev: &[u8]| abbrev[..abbrev.windows(2).position(|w| w == [0, 0]).unwrap()].to_vec();
+        let (abbrev, ranges) = unit(&[5]);
+        assert!(unit_attrs(&abbrev).ends_with(&[0x11, 0x01, 0x12, 0x06]), "{abbrev:x?}");
+        assert_eq!(ranges, None);
+        // Two ranges and the end of the list; a relocation for each bound.
+        let (abbrev, ranges) = unit(&[5, 9]);
+        assert!(unit_attrs(&abbrev).ends_with(&[0x11, 0x01, 0x55, 0x17]), "{abbrev:x?}");
+        assert_eq!(ranges, Some((48, 4)));
     }
 }

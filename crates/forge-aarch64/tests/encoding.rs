@@ -15,7 +15,7 @@ fn assemble(asm: &str) -> Option<Vec<u32>> {
 fn assemble_for(triple: &str, asm: &str) -> Option<Vec<u32>> {
     let compiler = if cfg!(target_os = "macos") { "cc" } else { "clang" };
     let mut child = match Command::new(compiler)
-        .args(["-target", triple, "-c", "-x", "assembler", "-march=armv8.1-a+lse", "-", "-o", "-"])
+        .args(["-target", triple, "-c", "-x", "assembler", "-march=armv8.2-a+lse+dotprod", "-", "-o", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -67,6 +67,10 @@ fn cases() -> Vec<(String, Vec<u32>)> {
     c("ror w1, w2, w3", enc_alu_rrr(Rorv, Size::W, 1, 2, 3));
     c("smulh x1, x2, x3", enc_alu_rrr(Smulh, Size::X, 1, 2, 3));
     c("umulh x1, x2, x3", enc_alu_rrr(Umulh, Size::X, 1, 2, 3));
+    c("adc x1, x2, x3", enc_alu_rrr(Adc, Size::X, 1, 2, 3));
+    c("adc w1, w2, w3", enc_alu_rrr(Adc, Size::W, 1, 2, 3));
+    c("sbc x9, x10, xzr", enc_alu_rrr(Sbc, Size::X, 9, 10, 31));
+    c("sbc w1, wzr, w30", enc_alu_rrr(Sbc, Size::W, 1, 31, 30));
     // shifted
     c("add x1, x2, x3, lsl #5", enc_alu_rrr_shift(Add, Size::X, 1, 2, 3, ShiftOp::Lsl, 5));
     c("sub w1, w2, w3, lsr #31", enc_alu_rrr_shift(Sub, Size::W, 1, 2, 3, ShiftOp::Lsr, 31));
@@ -237,6 +241,7 @@ fn cases() -> Vec<(String, Vec<u32>)> {
             let t = arr[sz as usize];
             c(&format!("add v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Add, sz, 1, 2, 3));
             c(&format!("sub v1.{t}, v2.{t}, v30.{t}"), enc_vec_rrr(O3::Sub, sz, 1, 2, 30));
+            c(&format!("addp v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Addp, sz, 1, 2, 3));
             c(&format!("cmeq v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Cmeq, sz, 1, 2, 3));
             c(&format!("cmgt v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Cmgt, sz, 1, 2, 3));
             c(&format!("cmge v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Cmge, sz, 1, 2, 3));
@@ -278,6 +283,10 @@ fn cases() -> Vec<(String, Vec<u32>)> {
                 c(&format!("smax v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Smax, sz, 1, 2, 3));
                 c(&format!("umin v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Umin, sz, 1, 2, 3));
                 c(&format!("umax v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Umax, sz, 1, 2, 3));
+                c(&format!("smaxp v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Smaxp, sz, 1, 2, 3));
+                c(&format!("sminp v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Sminp, sz, 1, 2, 3));
+                c(&format!("umaxp v1.{t}, v2.{t}, v30.{t}"), enc_vec_rrr(O3::Umaxp, sz, 1, 2, 30));
+                c(&format!("uminp v31.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(O3::Uminp, sz, 31, 2, 3));
                 c(&format!("addv {sc}1, v2.{t}"), enc_vec_reduce(VecRedOp::Addv, sz, 1, 2));
                 c(&format!("sminv {sc}1, v2.{t}"), enc_vec_reduce(VecRedOp::Sminv, sz, 1, 2));
                 c(&format!("smaxv {sc}1, v2.{t}"), enc_vec_reduce(VecRedOp::Smaxv, sz, 1, 2));
@@ -290,6 +299,23 @@ fn cases() -> Vec<(String, Vec<u32>)> {
             }
         }
         c("rev16 v1.16b, v2.16b", enc_vec_rr(VecOp2::Rev16, 0, 1, 2));
+        // Long ops: lanes of `sz` in, twice as wide out.
+        let half = ["8b", "4h", "2s"];
+        for sz in 0..3u8 {
+            let (h, t, w) = (half[sz as usize], arr[sz as usize], arr[sz as usize + 1]);
+            for (signed, s) in [(false, "u"), (true, "s")] {
+                c(&format!("{s}mull v1.{w}, v2.{h}, v3.{h}"), enc_vec_mull(signed, sz, false, 1, 2, 3));
+                c(&format!("{s}mull2 v31.{w}, v2.{t}, v30.{t}"), enc_vec_mull(signed, sz, true, 31, 2, 30));
+                c(&format!("{s}mlal v1.{w}, v2.{h}, v3.{h}"), enc_vec_mlal(signed, sz, false, 1, 2, 3));
+                c(&format!("{s}mlal2 v31.{w}, v2.{t}, v30.{t}"), enc_vec_mlal(signed, sz, true, 31, 2, 30));
+                c(&format!("{s}adalp v1.{w}, v30.{t}"), enc_vec_adalp(signed, sz, 1, 30));
+            }
+            c(&format!("uaddlp v1.{w}, v2.{t}"), enc_vec_rr(VecOp2::Uaddlp, sz, 1, 2));
+            c(&format!("saddlp v31.{w}, v2.{t}"), enc_vec_rr(VecOp2::Saddlp, sz, 31, 2));
+            c(&format!("xtn v1.{h}, v30.{w}"), enc_vec_rr(VecOp2::Xtn, sz, 1, 30));
+        }
+        c("udot v1.4s, v2.16b, v3.16b", enc_vec_dot(false, 1, 2, 3));
+        c("sdot v31.4s, v2.16b, v30.16b", enc_vec_dot(true, 31, 2, 30));
         c("mla v1.16b, v2.16b, v3.16b", enc_mla(false, 0, 1, 2, 3));
         c("ldp q1, q2, [x3, #-1024]", enc_ldp_stp_q(true, 1, 2, 3, -1024));
         c("stp q1, q2, [sp, #1008]", enc_ldp_stp_q(false, 1, 2, 31, 1008));
@@ -326,7 +352,7 @@ fn cases() -> Vec<(String, Vec<u32>)> {
         c("fmaxnmv s1, v2.4s", enc_vec_reduce(VecRedOp::Fmaxnmv, 2, 1, 2));
         for sz in [2u8, 3] {
             let t = farr(sz);
-            for (o, n) in [(O3::Fadd, "fadd"), (O3::Fsub, "fsub"), (O3::Fmul, "fmul"), (O3::Fdiv, "fdiv"), (O3::Fminnm, "fminnm"), (O3::Fmaxnm, "fmaxnm"), (O3::Fcmeq, "fcmeq"), (O3::Fcmgt, "fcmgt"), (O3::Fcmge, "fcmge")] {
+            for (o, n) in [(O3::Fadd, "fadd"), (O3::Fsub, "fsub"), (O3::Fmul, "fmul"), (O3::Fdiv, "fdiv"), (O3::Fminnm, "fminnm"), (O3::Fmaxnm, "fmaxnm"), (O3::Fcmeq, "fcmeq"), (O3::Fcmgt, "fcmgt"), (O3::Fcmge, "fcmge"), (O3::Faddp, "faddp")] {
                 c(&format!("{n} v1.{t}, v2.{t}, v3.{t}"), enc_vec_rrr(o, sz, 1, 2, 3));
             }
             for (o, n) in [
@@ -619,7 +645,7 @@ fn masked_shift_selects_a_bitfield_extract() {
         )).unwrap();
         let f = m.body(m.decls.func_by_name("length").unwrap()).unwrap();
         let mut c = LowerCtx::default();
-        Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: true, crc: true, fp16: true, x18: false, cur_block: 0 }.run().unwrap();
+        Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: true, crc: true, dotprod: true, fp16: true, x18: false, cur_block: 0 }.run().unwrap();
         assert_eq!(c.insts.iter().any(|i| matches!(i, MInst::Bfm { signed: false, sz: Size::X, immr: 4, imms: 7, .. })), extract);
     }
 }
@@ -1047,6 +1073,35 @@ fn identical_jump_table_targets_collapse_after_tail_merging() {
     assert_eq!(indirect, 0, "{code:02x?}");
 }
 
+/// `match len & 3 { 0 => {}, 1 => .., 2 => .., 3 => .. }` storing the bytes
+/// left after a copy, as `miniz_oxide`'s `transfer` does, with `cases`
+/// arms (the last ones store at further offsets).
+fn storing_switch(cases: u32) -> String {
+    use std::fmt::Write as _;
+    let list = (0..cases).map(|k| format!("{k}: block{}", k + 1)).collect::<Vec<_>>().join(", ");
+    let mut ir = format!("func @tail(i64, i64, i8) export {{\nblock0(n: i64, p: i64, b: i8):\n  switch n, block{} [{list}]\n", cases + 1);
+    for k in 0..cases {
+        writeln!(ir, "block{}:", k + 1).unwrap();
+        for at in 0..k {
+            writeln!(ir, "  store b, p+{at}").unwrap();
+        }
+        ir.push_str("  return\n");
+    }
+    write!(ir, "block{}:\n  return\n}}\n", cases + 1).unwrap();
+    ir
+}
+
+#[test]
+fn small_switches_over_stores_branch_on_compares() {
+    let indirect = |w: &[u32]| w.iter().filter(|&&w| w & 0xffff_fc1f == 0xd61f_0000).count();
+    for triple in AARCH64_TARGETS {
+        let few = code_words(&compile_one(triple, &storing_switch(4), "tail").code);
+        assert_eq!(indirect(&few), 0, "{triple}: {few:08x?}");
+        let many = code_words(&compile_one(triple, &storing_switch(10), "tail").code);
+        assert_eq!(indirect(&many), 1, "{triple}: {many:08x?}");
+    }
+}
+
 #[test]
 fn boolean_comparisons_use_conditional_compare() {
     use forge_codegen::{CodegenContext, Triple};
@@ -1064,6 +1119,31 @@ fn boolean_comparisons_use_conditional_compare() {
 
 
 #[test]
+fn multiplies_by_a_successor_are_one_madd() {
+    use forge_aarch64::abi::Platform;
+    use forge_aarch64::lower::{Lower, LowerCtx};
+    use forge_ir::parse::parse_module;
+
+    let lower = |body: &str| -> Vec<MInst> {
+        let src = format!("func @f(i32, i32) -> i32 export {{\nblock0(x: i32, y: i32):\n{body}}}\n");
+        let m = parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let mut c = LowerCtx::default();
+        Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: true, crc: true, dotprod: true, fp16: true, x18: false, cur_block: 0 }.run().unwrap();
+        std::mem::take(&mut c.insts)
+    };
+    // `s * (s + 1)`: `madd s, s, s`, no `add #1`; `x * (1 + y)` too.
+    let madd = |v: &[MInst]| v.iter().filter(|i| matches!(**i, MInst::AluRRRR { op: Alu3Op::Madd, rn, ra, .. } if rn == ra)).count();
+    for body in ["  o = iconst.i32 1\n  t = iadd x, o\n  r = imul x, t\n  return r\n", "  o = iconst.i32 1\n  t = iadd o, y\n  r = imul t, x\n  return r\n"] {
+        let v = lower(body);
+        assert_eq!((madd(&v), v.iter().filter(|i| matches!(i, MInst::AluRRImm12 { .. })).count()), (1, 0), "{v:?}");
+    }
+    // `x + 1` is read again: `add; mul`.
+    let v = lower("  o = iconst.i32 1\n  t = iadd y, o\n  r0 = imul x, t\n  r = bxor r0, t\n  return r\n");
+    assert_eq!(madd(&v), 0, "{v:?}");
+}
+
+#[test]
 fn flags_feed_selects_and_increments_without_a_cset() {
     use forge_aarch64::abi::Platform;
     use forge_aarch64::lower::{Lower, LowerCtx};
@@ -1076,7 +1156,7 @@ fn flags_feed_selects_and_increments_without_a_cset() {
         let m = parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
         let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
         let mut c = LowerCtx::default();
-        Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: true, crc: true, fp16: true, x18: false, cur_block: 0 }.run().unwrap();
+        Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: true, crc: true, dotprod: true, fp16: true, x18: false, cur_block: 0 }.run().unwrap();
         std::mem::take(&mut c.insts)
     };
     // `cset` is `csinc rd, zr, zr`; `cinc` is `csinc rd, rn, rn`; `tst` is `ands zr`.
@@ -1112,10 +1192,64 @@ fn flags_feed_selects_and_increments_without_a_cset() {
     let v = lower("a: i64, b: i64", satsub);
     assert_eq!((count(&v, &cset), count(&v, &tst), count(&v, &arith(AluOp::Subs)), count(&v, &csel)), (0, 0, 1, 1), "{v:?}");
 
-    // The carry into the high half of a 128-bit sum: `adds; cinc`.
+    // The carry into the high half of a 128-bit sum: `adds; adc`, the
+    // `adc` right after the `adds` (nothing between them touches NZCV).
     let carry = "  lo, c = uadd_overflow alo, blo\n  cx = uext.i64 c\n  t = iadd ahi, bhi\n  hi = iadd t, cx\n  r = bxor hi, lo\n  return r\n";
     let v = lower("alo: i64, ahi: i64, blo: i64, bhi: i64", carry);
-    assert_eq!((count(&v, &cset), count(&v, &cinc), count(&v, &arith(AluOp::Adds))), (0, 1, 1), "{v:?}");
+    let adc = |op: AluOp| move |i: &MInst| matches!(*i, MInst::AluRRR { op: o, .. } if o == op);
+    assert_eq!(
+        (count(&v, &cset), count(&v, &cinc), count(&v, &arith(AluOp::Add)), count(&v, &arith(AluOp::Adds)), count(&v, &adc(AluOp::Adc))),
+        (0, 0, 0, 1, 1),
+        "{v:?}"
+    );
+    let at = v.iter().position(|i| adc(AluOp::Adc)(i)).unwrap();
+    assert!(arith(AluOp::Adds)(&v[at - 1]), "{v:?}");
+    // The other way round, and with a sum whose operands are both read.
+    let swapped = carry.replace("hi = iadd t, cx", "hi = iadd cx, t");
+    let v = lower("alo: i64, ahi: i64, blo: i64, bhi: i64", &swapped);
+    assert_eq!((count(&v, &cinc), count(&v, &adc(AluOp::Adc))), (0, 1), "{v:?}");
+    // The sum of the high halves is used elsewhere too: it stays, `cinc`.
+    let shared = carry.replace("r = bxor hi, lo", "r0 = bxor hi, lo\n  r = bxor r0, t");
+    let v = lower("alo: i64, ahi: i64, blo: i64, bhi: i64", &shared);
+    assert_eq!((count(&v, &cinc), count(&v, &adc(AluOp::Adc)), count(&v, &arith(AluOp::Add))), (1, 0, 1), "{v:?}");
+    // Two carries into one high half (`c1 += c0 >> 51` after `c1`'s own
+    // last product): `adc` for the first, `cinc` for the second; no 0/1
+    // value in a register.
+    let two = "  lo, c = uadd_overflow alo, blo\n  cx = uext.i64 c\n  t = iadd ahi, bhi\n  hi = iadd t, cx\n  lo2, c2 = uadd_overflow lo, k\n  cx2 = uext.i64 c2\n  hi2 = iadd hi, cx2\n  r = bxor hi2, lo2\n  return r\n";
+    let v = lower("alo: i64, ahi: i64, blo: i64, bhi: i64, k: i64", two);
+    assert_eq!(
+        (count(&v, &cset), count(&v, &cinc), count(&v, &arith(AluOp::Add)), count(&v, &adc(AluOp::Adc)), count(&v, &arith(AluOp::Adds))),
+        (0, 1, 0, 1, 2),
+        "{v:?}"
+    );
+    // A widened word is no 0/1 value: `adc` takes it.
+    let wide = "  lo, c = uadd_overflow alo, blo\n  cx = uext.i64 c\n  w = trunc.i32 bhi\n  wx = uext.i64 w\n  t = iadd ahi, wx\n  hi = iadd t, cx\n  r = bxor hi, lo\n  return r\n";
+    let v = lower("alo: i64, ahi: i64, blo: i64, bhi: i64", wide);
+    assert_eq!((count(&v, &cinc), count(&v, &adc(AluOp::Adc))), (0, 1), "{v:?}");
+    // A borrow is no carry: `x + borrow` stays `subs; cinc lo`.
+    let borrow_add = "  lo, c = usub_overflow alo, blo\n  cx = uext.i64 c\n  t = iadd ahi, bhi\n  hi = iadd t, cx\n  r = bxor hi, lo\n  return r\n";
+    let v = lower("alo: i64, ahi: i64, blo: i64, bhi: i64", borrow_add);
+    assert_eq!((count(&v, &cinc), count(&v, &adc(AluOp::Adc)), count(&v, &adc(AluOp::Sbc))), (1, 0, 0), "{v:?}");
+    // The borrow out of the low half of a 128-bit difference: `subs; sbc`.
+    let borrow = "  lo, c = usub_overflow alo, blo\n  cx = uext.i64 c\n  t = isub ahi, bhi\n  hi = isub t, cx\n  r = bxor hi, lo\n  return r\n";
+    let v = lower("alo: i64, ahi: i64, blo: i64, bhi: i64", borrow);
+    assert_eq!(
+        (count(&v, &cset), count(&v, &arith(AluOp::Sub)), count(&v, &arith(AluOp::Subs)), count(&v, &adc(AluOp::Sbc))),
+        (0, 0, 1, 1),
+        "{v:?}"
+    );
+    let at = v.iter().position(|i| adc(AluOp::Sbc)(i)).unwrap();
+    assert!(arith(AluOp::Subs)(&v[at - 1]), "{v:?}");
+    // `x - borrow` alone: `sbc x, xzr`; `0 - borrow`: `sbc xzr, xzr`.
+    let minus = "  lo, c = usub_overflow a, b\n  cx = uext.i64 c\n  hi = isub x, cx\n  r = bxor hi, lo\n  return r\n";
+    let v = lower("a: i64, b: i64, x: i64", minus);
+    assert!(v.iter().any(|i| matches!(*i, MInst::AluRRR { op: AluOp::Sbc, rm, rn, .. } if rm == zr() && rn != zr())), "{v:?}");
+    assert_eq!(count(&v, &cset), 0, "{v:?}");
+    let v = lower("a: i64, b: i64, x: i64", &minus.replace("hi = isub x, cx", "z = iconst.i64 0\n  hi = isub z, cx"));
+    assert!(v.iter().any(|i| matches!(*i, MInst::AluRRR { op: AluOp::Sbc, rm, rn, .. } if rm == zr() && rn == zr())), "{v:?}");
+    // A carry is no borrow: `x - carry` takes the 0/1 value.
+    let v = lower("a: i64, b: i64, x: i64", &minus.replace("usub_overflow", "uadd_overflow"));
+    assert_eq!(count(&v, &adc(AluOp::Sbc)), 0, "{v:?}");
 
     // A select sunk into the jump that passes it on: the subtraction must
     // stay before `w`, which reads its value, so its flag is made and tested.
@@ -1148,7 +1282,7 @@ fn small_negative_and_sign_bit_constants_need_no_register() {
         let m = parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
         let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
         let mut c = LowerCtx::default();
-        Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: true, crc: true, fp16: true, x18: false, cur_block: 0 }.run().unwrap();
+        Lower { f, decls: &m.decls, c: &mut c, platform: Platform::Darwin, lse: true, crc: true, dotprod: true, fp16: true, x18: false, cur_block: 0 }.run().unwrap();
         std::mem::take(&mut c.insts)
     };
     let size = |ty: &str| if ty == "i64" { Size::X } else { Size::W };
@@ -2801,5 +2935,26 @@ fn vector_umax_sub_fuses_to_neon_uqsub() {
             words.iter().any(|&w| w & 0xffe0_fc00 == expected),
             "{shape}: expected uqsub ({expected:#x}): {words:#x?}"
         );
+    }
+}
+
+/// `pmull`, `pmull2` and the `eor` that follows them, over every register
+/// in each position.
+#[test]
+fn pmull_encodings_match_the_assembler() {
+    let mut regs: Vec<(u32, u32, u32)> = vec![(0, 0, 0), (31, 31, 31), (17, 0, 2), (18, 16, 1), (5, 5, 9), (9, 5, 9), (7, 3, 3)];
+    for r in 0..32 {
+        regs.extend([(r, (r * 7 + 3) % 32, (r * 13 + 5) % 32), ((r * 11 + 1) % 32, r, (r * 5 + 2) % 32), ((r * 3 + 4) % 32, (r * 9 + 6) % 32, r)]);
+    }
+    let mut asm = String::from(".arch_extension aes\n");
+    let mut want = Vec::new();
+    for &(d, n, m) in &regs {
+        asm += &format!("pmull v{d}.1q, v{n}.1d, v{m}.1d\npmull2 v{d}.1q, v{n}.2d, v{m}.2d\neor v{d}.16b, v{n}.16b, v{m}.16b\n");
+        want.extend([enc_crypto(CryptoOp::Pmull64, d, n, m, 0), enc_crypto(CryptoOp::Pmull2, d, n, m, 0), enc_vec_rrr(VecOp3::Eor, 0, d, n, m)]);
+    }
+    let Some(got) = assemble(&asm) else { return };
+    assert_eq!(got.len(), want.len());
+    for (k, (g, w)) in got.iter().zip(&want).enumerate() {
+        assert_eq!(g, w, "{:?} #{}: assembler {g:08x}, encoder {w:08x}", regs[k / 3], k % 3);
     }
 }

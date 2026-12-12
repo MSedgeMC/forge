@@ -231,6 +231,8 @@ pub struct Lower<'a> {
     pub lse: bool,
     /// Hardware CRC32 is part of the target baseline.
     pub crc: bool,
+    /// The target has the dot product instructions (`udot`/`sdot`, FEAT_DotProd).
+    pub dotprod: bool,
     pub fp16: bool,
     /// x18 is an ordinary caller-saved register (not reserved by the platform).
     pub x18: bool,
@@ -292,7 +294,7 @@ fn class_of(ty: Type) -> RegClass {
     match ty {
         Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 => RegClass::Int,
         Type::F16 | Type::F32 | Type::F64 => RegClass::Float,
-        Type::V128 | Type::V256 => RegClass::Vector,
+        Type::V128 | Type::V256 | Type::V512 => RegClass::Vector,
     }
 }
 
@@ -317,6 +319,9 @@ impl<'a> Lower<'a> {
         let f = self.f;
         if f.uses_v256() {
             return Err(CodegenError::Unsupported("256-bit vectors (v256) are not supported on aarch64".into()));
+        }
+        if f.uses_v512() {
+            return Err(CodegenError::Unsupported("512-bit vectors (v512) are not supported on aarch64".into()));
         }
         let c = &mut *self.c;
         let nv = f.values.len();
@@ -446,7 +451,8 @@ impl<'a> Lower<'a> {
             for &inst in insts {
                 c.inst_block[inst.index()] = b.0;
                 let d = f.inst(inst);
-                if d.writes_memory() || matches!(*d, InstData::Trap { .. }) {
+                // A lifetime marker emits nothing: loads fold across it.
+                if (d.writes_memory() && !matches!(*d, InstData::Lifetime { .. })) || matches!(*d, InstData::Trap { .. }) {
                     color += 1;
                 }
                 c.inst_color[inst.index()] = color;
@@ -1061,12 +1067,20 @@ impl<'a> Lower<'a> {
     }
 
     /// Integer constant value of `v` (bit pattern masked to its type).
+    /// Extensions of constants count: unoptimized code widens every
+    /// constant shift and rotate amount (`uext.i64 (iconst.i32 13)`), which
+    /// would otherwise take a register and, for a left rotate, a `neg`.
     fn iconst(&self, v: Value) -> Option<u64> {
         let v = self.f.resolve(v);
         let ty = self.ty(v);
         match self.f.value_inst_data(v)? {
             InstData::Iconst { imm, .. } => Some(*imm as u64 & ty.mask()),
             InstData::Unary { op: UnaryOp::Trunc | UnaryOp::NonNull, arg, .. } => self.iconst(*arg).map(|c| c & ty.mask()),
+            // (A wider result would not fit the `u64`.)
+            InstData::Unary { op: UnaryOp::Uext, arg, .. } if ty.bits() <= 64 => self.iconst(*arg).map(|c| c & ty.mask()),
+            InstData::Unary { op: UnaryOp::Sext, arg, .. } if ty.bits() <= 64 => {
+                self.iconst(*arg).map(|c| sext_bits(c, self.ty(*arg).bits()) as u64 & ty.mask())
+            }
             _ => None,
         }
     }
@@ -1185,9 +1199,15 @@ impl<'a> Lower<'a> {
     /// (same block, single use, pure or a load with no intervening side
     /// effect), returns that instruction.
     fn fusable(&self, v: Value, user: Inst) -> Option<Inst> {
+        self.fusable_used(v, user, 1)
+    }
+
+    /// [`Lower::fusable`] for a value `user` (with what is fused into it)
+    /// reads `uses` times.
+    fn fusable_used(&self, v: Value, user: Inst, uses: u32) -> Option<Inst> {
         let v = self.f.resolve(v);
         let d = self.f.value_inst(v)?;
-        if self.c.inst_block[d.index()] != self.c.inst_block[user.index()] || self.c.uses[v.index()] != 1 {
+        if self.c.inst_block[d.index()] != self.c.inst_block[user.index()] || self.c.uses[v.index()] != uses {
             return None;
         }
         if self.c.fused[d.index()] {
@@ -1208,6 +1228,23 @@ impl<'a> Lower<'a> {
         for r in self.f.inst_results(d) {
             self.c.uses[r.index()] = 0;
         }
+    }
+
+    /// `v = trunc.i32 (ushr.i64 w, k)` with a constant `0 < k < 64`, all in
+    /// `at`'s block: 32 bits of a word from bit `k` (its high half
+    /// `(w >> 32) as u32` for `k = 32`), the `lsr #k` operand of an `x`-form
+    /// `add`/`sub` at `at` (see `word_bits_operand`): `w` and `k`. Static, so
+    /// that `known_zext_base` agrees with what is lowered.
+    fn word_bits(&self, v: Value, at: Inst) -> Option<(Value, u8)> {
+        let v = self.f.resolve(v);
+        let block = self.c.inst_block[at.index()];
+        let def = |v: Value| self.f.value_inst(v).filter(|d| self.c.inst_block[d.index()] == block);
+        let InstData::Unary { op: UnaryOp::Trunc, ty: Type::I32, arg } = *self.f.inst(def(v)?) else { return None };
+        let InstData::Binary { op: BinaryOp::Ushr, args: [w, k] } = *self.f.inst(def(self.f.resolve(arg))?) else {
+            return None;
+        };
+        let k = self.iconst(k).filter(|k| (1..64).contains(k))?;
+        (self.ty(w) == Type::I64).then_some((w, k as u8))
     }
 
     /// True if the 64-bit register of `v` is known to hold the zero-extended value.
@@ -1251,10 +1288,22 @@ impl<'a> Lower<'a> {
                     Some(k) => ty.bits() <= 32 && k & (ty.bits() as u64 - 1) != 0,
                     None => ty.bits() == 32,
                 },
+                // The other 32-bit shifts and rotates are `lsl/asr/ror w`
+                // (`ubfm/sbfm/extr w`, `lslv/asrv/rorv w`), unless a
+                // constant amount is 0 modulo 32 (a plain `mov`).
+                InstData::Binary { op: BinaryOp::Ishl | BinaryOp::Sshr | BinaryOp::Rotl | BinaryOp::Rotr, args } => {
+                    ty == Type::I32 && self.iconst(args[1]).is_none_or(|k| k & 31 != 0)
+                }
+                // An addition or subtraction of bits of a word may be the
+                // `x` form (`add x, x, x, lsr #32`, see `word_bits`).
+                InstData::Binary { op: BinaryOp::Iadd, args } if ty == Type::I32 => {
+                    !args.iter().any(|&a| self.word_bits(a, i).is_some())
+                }
+                InstData::Binary { op: BinaryOp::Isub, args } if ty == Type::I32 => self.word_bits(args[1], i).is_none(),
                 // 32-bit arithmetic / unary ops emit a `w` instruction, which
                 // clears the upper half of its register.
                 InstData::Binary {
-                    op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Imul | BinaryOp::Bor | BinaryOp::Bxor
+                    op: BinaryOp::Imul | BinaryOp::Bor | BinaryOp::Bxor
                         | BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem,
                     ..
                 } => ty == Type::I32,
@@ -2143,12 +2192,26 @@ impl<'a> Lower<'a> {
         let abi = classify(&f.sig, &[], self.platform)?;
         let entry = f.entry_block().unwrap();
         let params = f.block_params(entry);
+        let mismatch = || CodegenError::Invalid("entry block params do not match the signature".into());
         let mut pi = 0;
         for loc in abi.args.iter().copied() {
             let (slots, n): ([(ArgLoc, Value); 2], usize) = match loc {
-                ArgLoc::RegPair(a, b) => ([(ArgLoc::Reg(a), params[pi]), (ArgLoc::Reg(b), params[pi + 1])], 2),
-                ArgLoc::StackPair(off) => ([(ArgLoc::Stack(off), params[pi]), (ArgLoc::Stack(off + 8), params[pi + 1])], 2),
-                l => ([(l, params[pi]), (l, params[pi])], 1),
+                ArgLoc::RegPair(a, b) => {
+                    let [Some(&lo), Some(&hi)] = [params.get(pi), params.get(pi + 1)] else {
+                        return Err(mismatch());
+                    };
+                    ([(ArgLoc::Reg(a), lo), (ArgLoc::Reg(b), hi)], 2)
+                }
+                ArgLoc::StackPair(off) => {
+                    let [Some(&lo), Some(&hi)] = [params.get(pi), params.get(pi + 1)] else {
+                        return Err(mismatch());
+                    };
+                    ([(ArgLoc::Stack(off), lo), (ArgLoc::Stack(off + 8), hi)], 2)
+                }
+                l => {
+                    let Some(&p) = params.get(pi) else { return Err(mismatch()) };
+                    ([(l, p), (l, p)], 1)
+                }
             };
             pi += n;
             for &(l, p) in &slots[..n] {
@@ -2171,7 +2234,7 @@ impl<'a> Lower<'a> {
             }
         }
         if pi != params.len() {
-            return Err(CodegenError::Invalid("entry block params do not match the signature".into()));
+            return Err(mismatch());
         }
         Ok(())
     }
@@ -3316,11 +3379,37 @@ impl<'a> Lower<'a> {
             })
         {
             self.switch_bitmap(sel, sz, &ranges, second, default, exhaustive);
-        } else if ranges.len() >= 4 && span < 3 * n && span < 1 << 16 {
+        } else if ranges.len() >= 4
+            && (ranges.len() >= MIN_JUMP_TABLE_RANGES || self.value_arms(&ranges))
+            && span < 3 * n
+            && span < 1 << 16
+        {
             self.switch_jump_table(sel, sz, &ranges, n, default, exhaustive);
         } else {
             self.switch_tree(sel, sz, &ranges, default);
         }
+    }
+
+    /// Does every case only produce values: pass arguments to its
+    /// destination, or run a block that writes no memory, calls nothing
+    /// and leaves by a jump or a return? Emission folds a jump table over
+    /// such arms into a lookup of the values ([`emit::value_tables`]), with
+    /// no indirect branch left.
+    fn value_arms(&self, ranges: &[SwitchRange]) -> bool {
+        let f = self.f;
+        ranges.iter().all(|r| {
+            if !r.dest.args.is_empty() {
+                return true;
+            }
+            let Some((&last, body)) = f.block_insts(r.dest.block).split_last() else { return false };
+            matches!(f.inst(last), InstData::Jump { .. } | InstData::Return { .. })
+                && body.iter().all(|&i| {
+                    let d = f.inst(i);
+                    (!d.writes_memory() || matches!(d, InstData::Lifetime { .. }))
+                        && !d.is_terminator()
+                        && !matches!(d, InstData::Load { flags, .. } if flags.contains(MemFlags::VOLATILE))
+                })
+        })
     }
 
     /// A switch whose keys inside the type are all powers of two can go
@@ -4487,6 +4576,8 @@ fn merge_zero_stores(insts: &mut Vec<MInst>, mblocks: &mut [MBlock], gone: &mut 
 /// (`disjoint`): a copy from one stack slot to another, word by word, is
 /// `ldp; stp`. Neither moves past an instruction that writes a register it
 /// reads (`clear_of`), nor a load past one that reads its destination.
+/// A load pair that would read part of its bytes from a store in flight
+/// stays two loads (see [`Forwarding`]).
 fn pair_accesses(
     insts: &mut Vec<MInst>,
     mblocks: &mut [MBlock],
@@ -4498,7 +4589,9 @@ fn pair_accesses(
     gone.clear();
     gone.resize(insts.len(), false);
     let mut any = false;
-    for mb in mblocks.iter() {
+    let aware = forward_aware_pairing();
+    let mut fw: Option<Forwarding> = None;
+    for (bi, mb) in mblocks.iter().enumerate() {
         let (s, e) = (mb.start as usize, mb.end as usize);
         for i in s..e {
             if gone[i] {
@@ -4534,7 +4627,10 @@ fn pair_accesses(
                                 let base = amode_regs(m2);
                                 let regs_ok = !base.contains(&Some(rd))
                                     && clear_of(&insts[i + 1..j], &gone[i + 1..j], infos, &[Some(rd2), base[0], base[1]], Some(rd2));
-                                if regs_ok && stores.iter().all(|&(m, n)| disjoint(m, n, m2, size)) {
+                                if regs_ok
+                                    && stores.iter().all(|&(m, n)| disjoint(m, n, m2, size))
+                                    && !(aware && fw.get_or_insert_with(|| Forwarding::new(mblocks, insts)).stored_before(insts, gone, bi, i, p))
+                                {
                                     insts[i] = p;
                                     gone[j] = true;
                                     any = true;
@@ -4611,6 +4707,116 @@ fn pair_accesses(
         mb.end = w as u32;
     }
     insts.truncate(w);
+}
+
+/// `FORGE_NO_FORWARD_AWARE_PAIRING=1` pairs loads whatever stores they
+/// read from (see [`Forwarding`]).
+fn forward_aware_pairing() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("FORGE_NO_FORWARD_AWARE_PAIRING").is_ok_and(|v| v != "0"))
+}
+
+/// The `asize` bytes at `a` and the `bsize` bytes at `b` surely overlap:
+/// one base (register, stack slot or frame area) and intersecting offsets.
+fn overlaps(a: AMode, asize: i64, b: AMode, bsize: i64) -> bool {
+    let apart = |o1: i64, o2: i64| {
+        o2.wrapping_sub(o1) as u64 >= asize as u64 && o1.wrapping_sub(o2) as u64 >= bsize as u64
+    };
+    match (a, b) {
+        (AMode::RegOff { rn, off }, AMode::RegOff { rn: rn2, off: off2 }) => rn == rn2 && !apart(off, off2),
+        (AMode::Slot { slot, off }, AMode::Slot { slot: s2, off: off2 }) => slot == s2 && !apart(off, off2),
+        (AMode::OutArg { off }, AMode::OutArg { off: off2 }) | (AMode::InArg { off }, AMode::InArg { off: off2 }) => {
+            !apart(off, off2)
+        }
+        _ => false,
+    }
+}
+
+/// Store-to-load forwarding ahead of a candidate `ldp`.
+///
+/// Apple cores hand a stored register to a later load of the same address
+/// and size, but an `ldp` that reads part of its bytes from a store still
+/// in flight (and the rest from another store or from memory) does not
+/// take that path and waits for the store to complete: on an M4 Pro,
+/// `str x, [p, #8]; ldp x, x, [p]` in a dependent chain runs about 1.5
+/// times slower than the same with two `ldr`. Unoptimized code keeps every
+/// variable in memory and reloads what it has just stored, so a load that
+/// would read a store of the last few instructions stays single, unless
+/// that store wrote exactly the bytes of the pair. The scan follows
+/// unconditional jumps back (unoptimized code splits straight-line code
+/// into blocks), up to `FORWARD_WINDOW` live instructions.
+struct Forwarding<'a> {
+    mblocks: &'a [MBlock],
+    /// Position of the one block that ends in a `jump` to each block id
+    /// (`NONE`: no such block, or several).
+    jumped_from: Vec<u32>,
+}
+
+const FORWARD_WINDOW: usize = 16;
+const FORWARD_HOPS: usize = 4;
+
+impl<'a> Forwarding<'a> {
+    fn new(mblocks: &'a [MBlock], insts: &[MInst]) -> Self {
+        let ids = mblocks.iter().map(|mb| mb.id as usize + 1).max().unwrap_or(0);
+        let mut jumped_from = vec![NONE; ids];
+        let mut jumps = vec![0u8; ids];
+        for (k, mb) in mblocks.iter().enumerate() {
+            if mb.end > mb.start
+                && let MInst::Jump { target } = insts[mb.end as usize - 1]
+                && let Some(n) = jumps.get_mut(target as usize)
+            {
+                *n = n.saturating_add(1);
+                jumped_from[target as usize] = k as u32;
+            }
+        }
+        for (from, n) in jumped_from.iter_mut().zip(&jumps) {
+            if *n != 1 {
+                *from = NONE;
+            }
+        }
+        Forwarding { mblocks, jumped_from }
+    }
+
+    /// A store in the few instructions before `i` (in block `bi`) writes
+    /// part of what the load pair `pair` reads, but not all of it from
+    /// the same address.
+    fn stored_before(&self, insts: &[MInst], gone: &[bool], mut bi: usize, mut i: usize, pair: MInst) -> bool {
+        let (mem, size) = access_of(&pair).unwrap();
+        let mut budget = FORWARD_WINDOW;
+        for _ in 0..FORWARD_HOPS {
+            let start = self.mblocks[bi].start as usize;
+            while i > start {
+                i -= 1;
+                if gone[i] {
+                    continue;
+                }
+                if budget == 0 {
+                    return false;
+                }
+                budget -= 1;
+                match insts[i] {
+                    MInst::Store { .. } | MInst::StorePair { .. } => {
+                        let (m, n) = access_of(&insts[i]).unwrap();
+                        if overlaps(m, n, mem, size) {
+                            // A store of exactly these bytes (an `stp` of
+                            // the same pair) leaves the pair as it was.
+                            return (m, n) != (mem, size);
+                        }
+                    }
+                    _ if mem_effect(&insts[i]) == 2 => return false,
+                    _ => {}
+                }
+            }
+            // On into the block that jumps here, before its jump.
+            let from = self.jumped_from[self.mblocks[bi].id as usize];
+            if from == NONE {
+                return false;
+            }
+            bi = from as usize;
+            i = self.mblocks[bi].end as usize - 1;
+        }
+        false
+    }
 }
 
 /// A `stp xzr, xzr` off a register, a stack slot or the outgoing
@@ -4873,7 +5079,7 @@ pub(crate) fn load_op(ty: Type) -> LoadOp {
         Type::F32 => LoadOp::F32,
         Type::F64 => LoadOp::F64,
         Type::V128 => LoadOp::Q128,
-        Type::I128 | Type::V256 => unreachable!(),
+        Type::I128 | Type::V256 | Type::V512 => unreachable!(),
     }
 }
 
@@ -4887,7 +5093,7 @@ pub(crate) fn store_op(ty: Type) -> StoreOp {
         Type::F32 => StoreOp::F32,
         Type::F64 => StoreOp::F64,
         Type::V128 => StoreOp::Q128,
-        Type::I128 | Type::V256 => unreachable!(),
+        Type::I128 | Type::V256 | Type::V512 => unreachable!(),
     }
 }
 
@@ -5419,6 +5625,18 @@ fn pow2_ctz_min() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("FORGE_POW2_CTZ_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(6))
 }
+
+/// Fewest ranges a switch whose cases do work of their own needs before it
+/// goes through a jump table rather than a tree of compares (LLVM's AArch64
+/// lowering starts tables at the same count of clusters, on Apple and
+/// generic CPUs alike). The table's indirect branch waits for the load of
+/// its entry, so a misprediction costs more than one of the tree's
+/// compares on a register: `miniz_oxide`'s `match match_len & 3` after
+/// each LZ77 copy (one, two or three more bytes to store) spent a third of
+/// inflate's time at the targets of its four-entry table. A smaller table
+/// stays where its cases only produce values, which emission turns into
+/// a branchless lookup ([`Lower::value_arms`]).
+const MIN_JUMP_TABLE_RANGES: usize = 10;
 
 /// `FORGE_NO_POW2_SWITCH=1`: no switch on the exponents of powers of two.
 fn pow2_switch_off() -> bool {

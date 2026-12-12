@@ -25,6 +25,9 @@ enum Act {
     Delete,
     /// Replace the instruction data (results unchanged) and retry.
     Rewrite(InstData),
+    /// Replace the data of an instruction this one alone reads, through a
+    /// chain of single uses (results unchanged), and retry this one.
+    RewriteOperand(Inst, InstData),
 }
 
 struct Cx<'a> {
@@ -100,7 +103,9 @@ fn replace_uses(f: &mut Function, uses: &mut [u32], from: Value, to: Value) {
 }
 
 pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
-    combine_inner(f, cx.decls, true)
+    // First, so that the folds below see the value behind a redundant mask.
+    let stripped = crate::boolmask::strip(f);
+    combine_inner(f, cx.decls, true) | stripped
 }
 
 #[derive(Default)]
@@ -189,6 +194,9 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                     InstData::Unary { op, ty, arg } => {
                         if check_pre && op == UnaryOp::Bitcast && matches!(ty, Type::F32 | Type::F64) {
                             *has_float_bitcast = true;
+                        }
+                        if check_pre && run_vecload && op == UnaryOp::Bitcast && ty == Type::V128 {
+                            *has_v128_cand = true;
                         }
                         bump!(arg);
                     }
@@ -459,6 +467,16 @@ fn combine_inner(f: &mut Function, decls: &ModuleDecls, run_vecload: bool) -> bo
                         }
                         f.insts[inst.index()] = d;
                         count_new_uses(f, &mut uses, inst);
+                        changed = true;
+                        iters += 1;
+                        if iters >= 8 {
+                            out.push(inst);
+                            break;
+                        }
+                    }
+                    Act::RewriteOperand(i, d) => {
+                        f.insts[i.index()] = d;
+                        count_new_uses(f, &mut uses, i);
                         changed = true;
                         iters += 1;
                         if iters >= 8 {
@@ -1715,10 +1733,26 @@ fn expand_memop(c: &mut Cx, kind: MemOpKind, dst: Value, src: Value, len: u64) -
 }
 
 /// Loads from defined read-only data at a constant offset fold to the bytes
-/// (or to a `symbol_addr` for a pointer-sized load of a relocation).
+/// (or to a `symbol_addr` for a pointer-sized load of a relocation). A
+/// vector folds only to zero or all-ones, which need no memory of their
+/// own; a 256- or 512-bit one to a `splat` of that 64-bit constant.
 fn fold_const_load(c: &mut Cx, ty: Type, addr: Value, offset: i32) -> Option<Value> {
     let (base, off) = crate::alias::decompose(c.f, addr, offset as i64);
     let crate::alias::Base::Sym(Symbol::Data(d)) = base else { return None };
+    if matches!(ty, Type::V256 | Type::V512) {
+        let bytes = crate::devirt::read_plain_bytes(c.decls, c.f.ptr_32, d, off, ty.bytes() as usize)?;
+        let word = match bytes {
+            [0, ..] => 0,
+            [0xFF, ..] => u128::from(u64::MAX),
+            _ => return None,
+        };
+        if bytes.iter().any(|&b| b != bytes[0]) {
+            return None;
+        }
+        let shape = VecShape::with_lane(Type::I64, ty.bits())?;
+        let arg = c.konst(Type::I64, word)?;
+        return Some(c.ins(InstData::Splat { shape, arg }, ty));
+    }
     match crate::devirt::read_slot(c.decls, c.f.ptr_32, d, off, ty)? {
         crate::devirt::Slot::Addr(sym, offset) => Some(c.ins(InstData::SymbolAddr { sym, offset }, ty)),
         crate::devirt::Slot::Bits(bits) if ty == Type::V128 => (bits == 0 || bits == u128::MAX).then(|| c.vkonst(bits)),
@@ -2178,6 +2212,22 @@ fn simplify_binary(c: &mut Cx, _inst: Inst, op: BinaryOp, [a, b]: [Value; 2]) ->
         }
     }
     match (op, da, db) {
+        // Two addresses in one stack slot, or off one symbol, are apart by
+        // the difference of their offsets wherever the slot or the symbol
+        // is (the length of `slice::IterMut` over a local array, which
+        // `rewalk` leaves as `end - start`).
+        (Isub, Some(InstData::StackAddr { slot: s1, offset: o1 }), Some(InstData::StackAddr { slot: s2, offset: o2 }))
+            if s1 == s2 =>
+        {
+            let d = i64::from(o1) - i64::from(o2);
+            return c.konst(ty, mask(ty, d as u128)).map_or(Act::Keep, Act::Replace);
+        }
+        (Isub, Some(InstData::SymbolAddr { sym: s1, offset: o1 }), Some(InstData::SymbolAddr { sym: s2, offset: o2 }))
+            if s1 == s2 =>
+        {
+            let d = i64::from(o1) - i64::from(o2);
+            return c.konst(ty, mask(ty, d as u128)).map_or(Act::Keep, Act::Replace);
+        }
         (Iadd, _, Some(InstData::Unary { op: UnaryOp::Ineg, arg: y, .. })) => {
             return Act::Rewrite(InstData::Binary { op: Isub, args: [a, y] });
         }
@@ -2961,6 +3011,20 @@ pub(crate) fn ord_test(f: &Function, t: Value, p: impl Fn(u128) -> bool) -> Opti
     Some(Err(InstData::Icmp { cc: new_cc, args: [x, y] }))
 }
 
+/// `k` holds the most significant bits of the integer type `ty` (a run of
+/// ones from the top bit down, neither empty nor all of `ty`), so
+/// `(x & k) == k` is just `x >= k`.
+fn high_mask(k: u128, ty: Type) -> bool {
+    if !ty.is_int() {
+        return false;
+    }
+    let width = ty.bits();
+    let all = if width >= 128 { u128::MAX } else { (1u128 << width) - 1 };
+    let m = k & all;
+    let low = all ^ m;
+    m != 0 && low != 0 && low & low.wrapping_add(1) == 0
+}
+
 fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
     let ty = c.ty(a);
     let ca = c.ic(a);
@@ -2968,6 +3032,35 @@ fn simplify_icmp(c: &mut Cx, cc: IntCC, [a, b]: [Value; 2]) -> Act {
     let res = |c: &mut Cx, x: bool| c.konst(Type::I8, x as u128).map_or(Act::Keep, Act::Replace);
     if let (Some(x), Some(y)) = (ca, cb) {
         return res(c, fold::icmp(cc, ty, x, y));
+    }
+    // (x & C) == C  =>  x >= C (and != becomes <) when C is a mask of the
+    // high bits: every bit of C sits above every bit outside it, so x has
+    // all of the bits of C set exactly when x is at least C. NaN-boxing tag
+    // tests (`(bits & BOX_MASK) == BOX_MASK`) are the common case.
+    if matches!(cc, IntCC::Eq | IntCC::Ne) {
+        let band = |v: Value| -> Option<(Value, Value)> {
+            let v = c.f.resolve(v);
+            match *c.f.value_inst_data(v)? {
+                InstData::Binary { op: BinaryOp::Band, args: [p, q] } => {
+                    if c.ic(q).is_some() {
+                        Some((p, q))
+                    } else if c.ic(p).is_some() {
+                        Some((q, p))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some((x, m, k)) = band(a).map(|(x, m)| (x, m, b)).or_else(|| band(b).map(|(x, m)| (x, m, a)))
+            && let Some(mask) = c.ic(m)
+            && c.ic(k) == Some(mask)
+            && high_mask(mask, ty)
+        {
+            let cc = if cc == IntCC::Eq { IntCC::Uge } else { IntCC::Ult };
+            return Act::Rewrite(InstData::Icmp { cc, args: [x, m] });
+        }
     }
     // (x ^ y) ==/!= 0  =>  x ==/!= y
     if matches!(cc, IntCC::Eq | IntCC::Ne)
@@ -3770,6 +3863,38 @@ fn halves_equal(f: &Function, v: Value, depth: u32) -> bool {
     }
 }
 
+/// Under `insertlane(v, _, lane)`, a chain of `InsertLane`s of the same
+/// 128-bit lanes, each read only by the next, that writes every lane leaves
+/// nothing of the vector at its bottom: its last insert, `insertlane(b, y,
+/// l)`, can be `splat(y)` (`dup` and `ins`, with neither `b` nor the wait for
+/// it, as when the vectorizer refills a loop-carried vector every trip).
+/// Returns that insert and its splat, unless `b` is a constant, which a
+/// single-lane insert may use for free (`movd` zeroes the other lanes).
+fn covering_insert(c: &Cx, shape: VecShape, lane: u8, v: Value) -> Option<(Inst, InstData)> {
+    let bits = shape.lane_bits();
+    let lanes = shape.lanes() as usize;
+    if shape.bits() != 128 || lanes > 16 {
+        return None;
+    }
+    let all: u16 = if lanes == 16 { u16::MAX } else { (1u16 << lanes) - 1 };
+    let mut filled: u16 = 1u16 << lane;
+    let mut cur = c.f.resolve(v);
+    // A chain still short of every lane after twice its lanes is left as is.
+    for _ in 0..2 * lanes {
+        let Some(InstData::InsertLane { shape: s2, lane: l2, args: [b, y] }) = c.def(cur) else { return None };
+        if s2.lane_bits() != bits || s2.bits() != 128 || !c.single_use(cur) {
+            return None;
+        }
+        filled |= 1u16 << l2;
+        if filled == all {
+            let ValueDef::Result(n, _) = c.f.value_def(cur) else { return None };
+            return (c.vc(b).is_none()).then_some((n, InstData::Splat { shape: s2, arg: y }));
+        }
+        cur = c.f.resolve(b);
+    }
+    None
+}
+
 /// If an `InsertLane` chain (anchored at `src` or a `Splat` for the last
 /// remaining lane) writes every lane of `shape` back from the corresponding
 /// `ExtractLane` of the same `v128` value `src`, return `Some(src)`.
@@ -3785,7 +3910,7 @@ fn reassembled_vector_source(c: &Cx, shape: VecShape, lane: u8, v: Value, x: Val
         };
         // A wider extract reads the low lanes of a 256-bit value, so a
         // 128-bit chain rebuilt from them is its low half, not the whole.
-        (s2.lane_bits() == bits && l2 == want_lane && !s2.wide()).then(|| c.f.resolve(arg))
+        (s2.lane_bits() == bits && l2 == want_lane && s2.bits() == 128).then(|| c.f.resolve(arg))
     };
     let src = extract_src(x, lane)?;
     let lanes = shape.lanes() as usize;
@@ -3819,11 +3944,63 @@ fn reassembled_vector_source(c: &Cx, shape: VecShape, lane: u8, v: Value, x: Val
     None
 }
 
+/// The identities of a 256- or 512-bit integer operation with a constant,
+/// which is a `splat` there (no constant folding): `x + 0`, `x & !0`,
+/// `x * 1`, `x | !0`, `x ^ !0`, `x - x`, ..., as for 128 bits.
+fn wide_identity(c: &mut Cx, op: BinaryOp, shape: VecShape, a: Value, b: Value) -> Act {
+    use BinaryOp::*;
+    // The lane value of a `splat` of an integer constant, read as
+    // `shape`'s lanes: any splat of zero or all-ones, else one of the
+    // same lane width.
+    let splat_k = |c: &Cx, v: Value| -> Option<u128> {
+        let Some(InstData::Splat { shape: s, arg }) = c.def(v) else { return None };
+        let (_, x) = const_of(c.f, arg)?;
+        let ones = mask(s.lane_ty(), u128::MAX);
+        match x & ones {
+            x if s.lane_bits() == shape.lane_bits() => Some(x),
+            0 => Some(0),
+            x if x == ones => Some(mask(shape.lane_ty(), u128::MAX)),
+            _ => None,
+        }
+    };
+    let (ka, kb) = (splat_k(c, a), splat_k(c, b));
+    if op.is_commutative() && ka.is_some() && kb.is_none() {
+        return Act::Rewrite(InstData::VBinary { op, shape, args: [b, a] });
+    }
+    if a == b {
+        match op {
+            Isub | Bxor => {
+                let ty = c.f.value_type(a);
+                let Some(zero) = c.konst(shape.lane_ty(), 0) else { return Act::Keep };
+                return Act::Replace(c.ins(InstData::Splat { shape, arg: zero }, ty));
+            }
+            Band | Bor | Smin | Smax | Umin | Umax => return Act::Replace(a),
+            _ => {}
+        }
+    }
+    let Some(k) = kb else { return Act::Keep };
+    let all = mask(shape.lane_ty(), u128::MAX);
+    let lane_amt = k % shape.lane_bits() as u128;
+    match op {
+        Iadd | Isub | Bor | Bxor if k == 0 => Act::Replace(a),
+        Ishl | Ushr | Sshr if lane_amt == 0 => Act::Replace(a),
+        Imul if k == 1 => Act::Replace(a),
+        Imul | Band if k == 0 => Act::Replace(b),
+        Band if k == all => Act::Replace(a),
+        Bor if k == all => Act::Replace(b),
+        Bxor if k == all => Act::Rewrite(InstData::VUnary { op: UnaryOp::Bnot, shape, arg: a }),
+        _ => Act::Keep,
+    }
+}
+
 /// Constant folding and identities of the vector instructions. Float lanes
 /// only get bit-exact constant folding (as for scalars).
 fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
     use BinaryOp::*;
     match d {
+        InstData::VBinary { op, shape, args: [a, b] } if shape.bits() != 128 && !shape.is_float() => {
+            return wide_identity(c, op, shape, a, b);
+        }
         InstData::Splat { shape, .. }
         | InstData::ExtractLane { shape, .. }
         | InstData::InsertLane { shape, .. }
@@ -3832,11 +4009,11 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
         | InstData::VIcmp { shape, .. }
         | InstData::VFcmp { shape, .. }
         | InstData::VReduce { shape, .. }
-            if shape.wide() =>
+            if shape.bits() != 128 =>
         {
             return Act::Keep;
         }
-        InstData::VSelect { args: [m, a, b] } if c.f.value_type(m) == Type::V256 => {
+        InstData::VSelect { args: [m, a, b] } if matches!(c.f.value_type(m), Type::V256 | Type::V512) => {
             return if a == b { Act::Replace(a) } else { Act::Keep };
         }
         InstData::VHalf { hi, arg } => {
@@ -3869,7 +4046,7 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             if shape.lane_bits() == 64
                 && let Some(InstData::ExtractLane { shape: s2, lane: 0, arg: v }) = c.def(arg)
                 && s2.lane_bits() == 64
-                && !s2.wide()
+                && s2.bits() == 128
                 && halves_equal(c.f, v, 6)
             {
                 return Act::Replace(v);
@@ -3935,6 +4112,16 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
                 && lane_bytes(s2, l2) == lane_bytes(shape, lane)
             {
                 return Act::Rewrite(InstData::InsertLane { shape, lane, args: [v2, x] });
+            }
+            // insertlane(splat(x), x, l) => splat(x)
+            if let Some(InstData::Splat { shape: s2, arg }) = c.def(v)
+                && s2.lane_bits() == shape.lane_bits()
+                && c.f.resolve(arg) == c.f.resolve(x)
+            {
+                return Act::Replace(v);
+            }
+            if let Some((n, d)) = covering_insert(c, shape, lane, v) {
+                return Act::RewriteOperand(n, d);
             }
             Act::Keep
         }
@@ -4064,7 +4251,7 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             Act::Keep
         }
         InstData::VBitmask { shape, arg } => {
-            if !shape.wide()
+            if shape.bits() == 128
                 && let Some(v) = c.vc(arg)
             {
                 let w = shape.lane_bits();
@@ -4081,7 +4268,7 @@ fn simplify_vector(c: &mut Cx, d: InstData) -> Act {
             };
             // The sign bits of `x < 0` are those of `x` (`_mm_movemask_epi8` / `_mm256_movemask_epi8`).
             if let Some(InstData::VIcmp { cc, shape: s2, args: [a, b] }) = c.def(arg)
-                && s2.wide() == shape.wide()
+                && s2.bits() == shape.bits()
                 && s2.lane_bits() == shape.lane_bits()
                 && let Some(x) = match cc {
                     IntCC::Slt if is_zero(b) => Some(a),
@@ -4121,6 +4308,180 @@ mod tests {
             assert_eq!(original, optimized, "{args:?}\n{src}\n{ir}");
         }
         ir
+    }
+
+    #[test]
+    fn addresses_in_one_slot_or_symbol_are_a_constant_apart() {
+        // The length of `slice::IterMut` over a local array: `end - start`.
+        let ir = check(
+            "func @f(i64) -> i64 export {
+  ss0 = slot 72 align 8
+block0(x: i64):
+  a = stack_addr ss0
+  b = stack_addr ss0+64
+  d = isub b, a
+  e = isub a, b
+  t = iadd d, d
+  u = iadd t, e
+  r = imul u, x
+  return r
+}",
+            [[Val::u64(3)], [Val::u64(u64::MAX)]],
+        );
+        assert!(!ir.contains("isub") && !ir.contains("stack_addr"), "{ir}");
+        let ir = check(
+            "data @pair local data align 16 zero 16
+func @f(i64) -> i64 export {
+block0(x: i64):
+  a = symbol_addr @pair
+  b = symbol_addr @pair+12
+  d = isub a, b
+  r = imul d, x
+  return r
+}",
+            [[Val::u64(5)]],
+        );
+        assert!(!ir.contains("isub") && !ir.contains("symbol_addr"), "{ir}");
+        // The difference wraps at the width of a pointer.
+        let ir = check(
+            "ptr32
+func @f(i32) -> i32 export {
+  ss0 = slot 16 align 4
+block0(x: i32):
+  a = stack_addr ss0+4
+  b = stack_addr ss0+12
+  d = isub a, b
+  r = imul d, x
+  return r
+}",
+            [[Val::i32(7)]],
+        );
+        assert!(!ir.contains("isub") && !ir.contains("stack_addr"), "{ir}");
+        // Two slots, or two symbols, are wherever they were put.
+        let ir = check(
+            "data @one local data align 8 zero 8
+data @two local data align 8 zero 8
+func @f(i64) -> i64 export {
+  ss0 = slot 8 align 8
+  ss1 = slot 8 align 8
+block0(x: i64):
+  a = stack_addr ss0
+  b = stack_addr ss1
+  c = symbol_addr @one
+  d = symbol_addr @two
+  e = isub b, a
+  g = isub d, c
+  r = bxor e, g
+  return r
+}",
+            [[Val::u64(0)]],
+        );
+        assert_eq!(ir.matches("isub").count(), 2, "{ir}");
+    }
+
+    #[test]
+    fn high_mask_accepts_only_a_run_of_the_top_bits_of_an_integer() {
+        assert!(high_mask(0x80, Type::I8));
+        assert!(high_mask(0xf0, Type::I8));
+        assert!(high_mask(0xfe, Type::I8));
+        assert!(high_mask(0xffff_0000, Type::I32));
+        assert!(high_mask(0xfff8_0000_0000_0000, Type::I64));
+        assert!(high_mask(1 << 127, Type::I128));
+        assert!(high_mask(u128::MAX << 64, Type::I128));
+        // Bits above the type are ignored: `iconst` sign-extends its immediate.
+        assert!(high_mask(u128::MAX << 51, Type::I64));
+        // An empty mask, or one that covers the whole type.
+        assert!(!high_mask(0, Type::I8));
+        assert!(!high_mask(0xff, Type::I8));
+        assert!(!high_mask(u64::MAX.into(), Type::I64));
+        assert!(!high_mask(u128::MAX, Type::I128));
+        // Runs that do not start at the top bit, and masks with holes.
+        assert!(!high_mask(0x7f, Type::I8));
+        assert!(!high_mask(0x70, Type::I8));
+        assert!(!high_mask(0xa0, Type::I8));
+        assert!(!high_mask(0xff00_ff00_0000_0000, Type::I64));
+        assert!(!high_mask(0xc0, Type::I16));
+        // Vectors and floats are not integers, whatever their bits.
+        for ty in [Type::V128, Type::V256, Type::V512, Type::F16, Type::F32, Type::F64] {
+            assert!(!high_mask(u128::MAX << 64, ty), "{ty}");
+            assert!(!high_mask(1 << (ty.bits().min(128) - 1), ty), "{ty}");
+        }
+    }
+
+    #[test]
+    fn top_mask_equality_becomes_an_unsigned_compare() {
+        // Both predicates, with the mask on either side of the `band` and of
+        // the `icmp`.
+        let src = "func @f(i64, i8) -> i8 export {
+block0(x: i64, w: i8):
+  m = iconst.i64 -2251799813685248
+  t = band x, m
+  eq = icmp eq t, m
+  u = band m, x
+  ne = icmp ne m, u
+  r = select w, eq, ne
+  return r
+}";
+        let vals = [
+            0u64,
+            0x0007_ffff_ffff_ffff,
+            0x7ff8_0000_0000_0000,
+            0xfff7_ffff_ffff_ffff,
+            0xfff8_0000_0000_0000,
+            0xfff8_0000_0000_0001,
+            u64::MAX,
+        ];
+        let cases = vals.into_iter().flat_map(|v| [0, 1].map(|w| [Val::u64(v), Val::new(Type::I8, w)]));
+        let ir = check(src, cases);
+        // `x` is v0 and `m` v2.
+        assert!(ir.contains("= icmp uge v0, v2\n"), "{ir}");
+        assert!(ir.contains("= icmp ult v0, v2\n"), "{ir}");
+        assert!(!ir.contains("band") && !ir.contains("icmp eq") && !ir.contains("icmp ne"), "{ir}");
+
+        // Every integer width, including pointer-width `i32` under `ptr32`.
+        for (header, ty, k, vals) in [
+            ("", Type::I8, -64i64, vec![0, 0x3f, 0xbf, 0xc0, 0xc1, 0xff]),
+            ("", Type::I32, -65536, vec![0, 0xfffe_ffff, 0xffff_0000, 0xffff_0001, 0xffff_ffff]),
+            ("ptr32\n", Type::I32, -2147483648, vec![0, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff]),
+            ("", Type::I128, -1152921504606846976, vec![0, (1 << 124) - 1, u128::MAX << 60, u128::MAX]),
+        ] {
+            let src = format!(
+                "{header}func @f({ty}) -> i8 export {{\nblock0(x: {ty}):\n  m = iconst.{ty} {k}\n  \
+                 t = band x, m\n  r = icmp eq t, m\n  return r\n}}"
+            );
+            let ir = check(&src, vals.into_iter().map(|v| [Val::new(ty, v)]));
+            assert!(ir.contains("= icmp uge v0, v1\n") && !ir.contains("band"), "{ir}");
+        }
+    }
+
+    #[test]
+    fn mask_equality_without_a_top_bit_mask_is_left_alone() {
+        let vals = [0u64, 0x00ff_0000, 0x00ff_00ff, 0xff00_ff00_0000_0000, 0xfff8_0000_0000_0000, u64::MAX];
+        let run = |k: i64, rhs: &str| {
+            let src = format!(
+                "func @f(i64, i64) -> i8 export {{\nblock0(x: i64, y: i64):\n  m = iconst.i64 {k}\n  \
+                 n = iconst.i64 9221120237041090560\n  t = band x, m\n  r = icmp eq t, {rhs}\n  return r\n}}"
+            );
+            let ir = check(&src, vals.into_iter().map(|v| [Val::u64(v), Val::u64(v ^ 1)]));
+            assert!(!ir.contains("icmp uge") && !ir.contains("icmp ult"), "{ir}");
+            ir
+        };
+        // `x` is v0, `y` v1, `m` v2, `n` v3 and `t` v4.
+        // A run of bits below the top, and top bits with a hole in them.
+        for k in [0x00ff_0000, 0xff00_ff00_0000_0000u64 as i64] {
+            let ir = run(k, "m");
+            assert!(ir.contains("v4 = band v0, v2\n") && ir.contains("= icmp eq v4, v2\n"), "{ir}");
+        }
+        // A top-bit mask compared with something other than itself.
+        for (rhs, v) in [("n", "v3"), ("y", "v1")] {
+            let ir = run(-2251799813685248, rhs);
+            assert!(ir.contains("v4 = band v0, v2\n") && ir.contains(&format!("= icmp eq v4, {v}\n")), "{ir}");
+        }
+        // An all-ones mask is no mask at all, and a zero mask a constant.
+        let ir = run(-1, "m");
+        assert!(!ir.contains("band") && ir.contains("= icmp eq v0, v2\n"), "{ir}");
+        let ir = run(0, "m");
+        assert!(!ir.contains("band") && !ir.contains("icmp"), "{ir}");
     }
 
     #[test]

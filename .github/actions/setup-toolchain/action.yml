@@ -16,6 +16,6 @@ runs:
         fi
         rustup toolchain install "$channel" --profile minimal \
           --component rustc-dev,llvm-tools,rust-src,clippy \
-          --target wasm32-wasip1,wasm32-unknown-unknown
+          --target wasm32-wasip1,wasm32-wasip1-threads,wasm32-unknown-unknown
         echo "FORGE_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
         rustc +"$channel" -vV

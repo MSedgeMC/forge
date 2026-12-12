@@ -33,6 +33,7 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
 
 pub fn compact(f: &mut Function) {
     crate::pgo::repair_block_counts(f);
+    crate::util::drop_unreferenced_lifetimes(f);
     let ninsts = f.num_live_insts();
     if ninsts != f.insts.len() || !is_canonical(f) {
         rebuild(f, ninsts);
@@ -94,7 +95,7 @@ fn is_canonical(f: &Function) -> bool {
                 InstData::Jump { dest } => canonical_list(dest.args),
                 InstData::Brif { then_dest, else_dest, .. } => canonical_list(then_dest.args) && canonical_list(else_dest.args),
                 InstData::Invoke { normal, unwind, .. } => canonical_list(normal.args) && canonical_list(unwind.args),
-                InstData::StackAddr { slot, .. } => {
+                InstData::StackAddr { slot, .. } | InstData::Lifetime { slot, .. } => {
                     if slot.index() > next_slot {
                         false
                     } else {
@@ -282,6 +283,15 @@ fn rebuild_inner<const RESOLVED: bool>(f: &mut Function, ninsts: usize) {
                 }
                 InstData::StackAddr { slot: smap[slot.index()], offset }
             }
+            // `compact` dropped the markers of the slots without a
+            // `stack_addr` first: this slot is kept.
+            InstData::Lifetime { kind, slot } => {
+                if !smap[slot.index()].is_valid() {
+                    let s = f.slots[slot.index()];
+                    smap[slot.index()] = g.create_stack_slot(s.size, s.align);
+                }
+                InstData::Lifetime { kind, slot: smap[slot.index()] }
+            }
             mut d => {
                 remap_fixed(&mut d, mv);
                 d
@@ -330,7 +340,7 @@ fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
             args[0] = mv(args[0]);
             args[1] = mv(args[1]);
         }
-        InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } | InstData::Lifetime { addr, .. } => *addr = mv(*addr),
+        InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => *addr = mv(*addr),
         InstData::Store { value, addr, .. } | InstData::AtomicStore { value, addr, .. } => {
             *value = mv(*value);
             *addr = mv(*addr);
@@ -353,6 +363,7 @@ fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
         | InstData::Fconst { .. }
         | InstData::VariadicStart
         | InstData::StackAddr { .. }
+        | InstData::Lifetime { .. }
         | InstData::SymbolAddr { .. }
         | InstData::TlsAddr { .. }
         | InstData::Fence { .. }

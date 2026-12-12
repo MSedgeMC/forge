@@ -41,11 +41,13 @@ fn scope_of(l: Linkage) -> (SymbolScope, bool) {
     }
 }
 
-/// The section type the linker and loader expect of the `.init_array`
-/// family, as LLVM gives it.
+/// The section type the linker and loader expect of a `.note*` section or
+/// the `.init_array` family, as LLVM gives it.
 fn elf_array_type(name: &str) -> Option<u32> {
     let is = |base: &str| name == base || name.strip_prefix(base).is_some_and(|rest| rest.starts_with('.'));
-    if is(".init_array") {
+    if name.starts_with(".note") {
+        Some(elf::SHT_NOTE)
+    } else if is(".init_array") {
         Some(elf::SHT_INIT_ARRAY)
     } else if is(".fini_array") {
         Some(elf::SHT_FINI_ARRAY)
@@ -1501,6 +1503,20 @@ block0(v0: i64):
             let header = obj.section_by_name(name).unwrap().elf_section_header();
             assert_eq!(header.sh_type(e), sh_type, "{name}");
             assert_eq!(header.sh_flags(e), u64::from(elf::SHF_ALLOC | elf::SHF_WRITE), "{name}");
+        }
+    }
+
+    /// A `#[link_section = ".note..."]` static is an ELF note: the linker
+    /// only gathers `SHT_NOTE` sections into a `PT_NOTE` segment.
+    #[test]
+    fn note_sections_get_their_type() {
+        let e = object::Endianness::Little;
+        for (name, sh_type) in [(".note.forge", elf::SHT_NOTE), (".note", elf::SHT_NOTE), (".notes", elf::SHT_NOTE), (".nota", elf::SHT_PROGBITS)] {
+            let bytes = sectioned(name, "rodata", false);
+            let obj = ElfFile64::<object::Endianness>::parse(&*bytes).unwrap();
+            let header = obj.section_by_name(name).unwrap().elf_section_header();
+            assert_eq!(header.sh_type(e), sh_type, "{name}");
+            assert_eq!(header.sh_flags(e), u64::from(elf::SHF_ALLOC), "{name}");
         }
     }
 

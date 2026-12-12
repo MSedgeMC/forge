@@ -119,7 +119,7 @@ block0(v0: i64):
     assert_not(&t, "memcpy");
     assert_not(&t, "stack_addr");
     assert_not(&t, "slot");
-    assert_has(&t, "load.i64 notrap aligned v0+8");
+    assert_has(&t, "load.i64 notrap v0+8");
     assert_eq!(count(&t, "load"), 1, "{t}");
 }
 
@@ -505,7 +505,8 @@ block2:
   v3 = iconst.i64 1
   v4 = isub v0, v3
   v5 = call @rec(v4)
-  return v5
+  v6 = isub v0, v5
+  return v6
 }
 func @never(i64) -> i64 local noinline {
 block0(v0: i64):
@@ -1481,6 +1482,126 @@ block0(v0: i64, v1: i8):
     assert_not(&t, "store");
 }
 
+/// `let mut l = *p; for _ in 0..n { ... } *p = l;` for `LocalVars {
+/// bit_buf: u64, num_bits: u32, dist: u32, counter: u32, num_extra: u8 }`
+/// (miniz_oxide's inflate state), copied in and out a word at a time.
+const WORD_COPIED_STRUCT: &str = r#"
+func @step(i64, i32, i64) export {
+  ss0 = slot 24 align 8
+block0(v0: i64, v1: i32, v20: i64):
+  v2 = load.i64 notrap aligned v0
+  v3 = stack_addr ss0
+  store notrap aligned stack v2, v3
+  v4 = load.i64 notrap aligned v0+8
+  store notrap aligned stack v4, v3+8
+  v5 = load.i64 notrap aligned v0+16
+  store notrap aligned stack v5, v3+16
+  v21 = iconst.i64 0
+  jump block1(v21)
+block1(v22: i64):
+  v6 = load.i32 notrap stack v3+8
+  v7 = iadd v6, v1
+  store notrap stack v7, v3+8
+  v8 = load.i32 notrap stack v3+12
+  v9 = load.i32 notrap stack v3+16
+  v10 = iadd v8, v9
+  store notrap stack v10, v3+12
+  v11 = load.i8 notrap stack v3+20
+  v12 = iconst.i8 1
+  v13 = iadd v11, v12
+  store notrap stack v13, v3+20
+  v23 = iconst.i64 1
+  v24 = iadd v22, v23
+  v25 = icmp ult v24, v20
+  brif v25, block1(v24), block2
+block2:
+  v14 = load.i64 notrap aligned stack v3
+  store notrap aligned v14, v0
+  v15 = load.i64 notrap aligned stack v3+8
+  store notrap aligned v15, v0+8
+  v16 = load.i64 notrap aligned stack v3+16
+  store notrap aligned v16, v0+16
+  return
+}
+func @main(i64, i64, i64, i32, i64) -> i64, i64, i64 export {
+  ss0 = slot 24 align 8
+block0(v0: i64, v1: i64, v2: i64, v3: i32, v8: i64):
+  v4 = stack_addr ss0
+  store v0, v4
+  store v1, v4+8
+  store v2, v4+16
+  call @step(v4, v3, v8)
+  v5 = load.i64 v4
+  v6 = load.i64 v4+8
+  v7 = load.i64 v4+16
+  return v5, v6, v7
+}
+"#;
+
+fn word_copied_struct_runs() -> Vec<(&'static str, Vec<Val>)> {
+    vec![
+        ("main", vec![Val::i64(1), Val::i64(0x0000_0007_0000_0005), Val::i64(0x7766_55fe_0000_0009), Val::i32(3), Val::i64(1)]),
+        ("main", vec![Val::i64(-1), Val::i64(-1), Val::i64(-1), Val::i32(-1), Val::i64(3)]),
+    ]
+}
+
+/// [`WORD_COPIED_STRUCT`] with the fields updated once, as often as the
+/// copies run.
+fn word_copied_struct_once() -> String {
+    WORD_COPIED_STRUCT
+        .replace("  v21 = iconst.i64 0\n  jump block1(v21)\nblock1(v22: i64):\n", "")
+        .replace("  v23 = iconst.i64 1\n  v24 = iadd v22, v23\n  v25 = icmp ult v24, v20\n  brif v25, block1(v24), block2\nblock2:\n", "")
+}
+
+#[test]
+fn sroa_splits_a_word_copy_at_the_fields_a_loop_uses() {
+    let m = passes(WORD_COPIED_STRUCT, &["sroa"]);
+    check_runs(WORD_COPIED_STRUCT, &m, &word_copied_struct_runs());
+    let t = text(&m, "step");
+    // Each u32 field is its own value, with no shifts.
+    assert_not(&t, "stack_addr");
+    assert_not(&t, "ishl");
+    assert_not(&t, "ushr");
+    assert_has(&t, "load.i32 notrap aligned v0+8");
+    assert_has(&t, "load.i32 notrap aligned v0+12");
+    assert_eq!(t.lines().filter(|l| l.trim_start().starts_with("store") && l.ends_with(", v0+12")).count(), 1, "{t}");
+    // `num_extra` is a byte of its own; the padding after it moves apart.
+    assert_has(&t, "load.i8 notrap aligned v0+20");
+    assert_has(&t, "load.i8 notrap aligned v0+21");
+    assert_has(&t, "load.i16 notrap aligned v0+22");
+    assert_not(&t, "load.i32 notrap aligned v0+20");
+    assert_eq!(count(&t, "load."), 7, "{t}");
+    let m = opt(WORD_COPIED_STRUCT, OptLevel::O2, &word_copied_struct_runs());
+    assert_not(&text(&m, "step"), "ishl");
+}
+
+#[test]
+fn sroa_keeps_a_word_copy_its_fields_use_no_more_often() {
+    // Without the loop the fields run once per copy: splitting would only
+    // add loads and stores (and, inlined, cut the copied memory into more
+    // fields than it has).
+    let src = word_copied_struct_once();
+    assert!(!src.contains("block1"), "{src}");
+    let m = passes(&src, &["sroa"]);
+    check_runs(&src, &m, &word_copied_struct_runs());
+    let t = text(&m, "step");
+    assert_has(&t, "load.i64 notrap aligned v0+8");
+    assert_not(&t, "load.i32 notrap aligned v0+12");
+}
+
+#[test]
+fn sroa_keeps_a_word_copy_whose_value_has_other_uses() {
+    // The loaded word is also returned: the copy stays one word.
+    let src = WORD_COPIED_STRUCT
+        .replace("func @step(i64, i32, i64) export {", "func @step(i64, i32, i64) -> i64 export {")
+        .replace("  store notrap aligned v16, v0+16\n  return\n", "  store notrap aligned v16, v0+16\n  return v4\n")
+        .replace("  call @step(v4, v3, v8)\n", "  v9 = call @step(v4, v3, v8)\n");
+    assert!(src.contains("return v4"), "{src}");
+    let m = passes(&src, &["sroa"]);
+    check_runs(&src, &m, &word_copied_struct_runs());
+    assert_has(&text(&m, "step"), "load.i64 notrap aligned v0+8");
+}
+
 #[test]
 fn sroa_promotes_across_loops_and_diamonds() {
     // let mut s = (0, 0); for i in 0..n { if i & 1 { s.0 += i } else { s.1 += i } }
@@ -1789,6 +1910,109 @@ block3:
     assert_has(&t, "symbol_addr @ext+4");
 }
 
+/// 256- and 512-bit loads of zero or all-ones read-only bytes fold to a
+/// `splat` of that 64-bit constant. Other bytes, bytes a relocation writes,
+/// and data the linker may replace stay loads.
+#[test]
+fn wide_vector_loads_of_uniform_rodata_fold_to_splats() {
+    let bytes = |b: &str, n: usize| b.repeat(n);
+    let src = format!(
+        r#"
+decl @ext() import
+data @zeros local rodata align 64 = "{z64}"
+data @ones hidden rodata align 32 = "{f32}"
+data @mixed local rodata align 32 = "{z31}\01"
+data @reloc local rodata align 32 = "{z32}" reloc 8 @ext
+data @shared export rodata align 32 = "{z32}"
+func @f(i64) -> i64 export {{
+block0(v0: i64):
+  v1 = symbol_addr @zeros
+  v2 = load.v256 notrap v1+32
+  v3 = load.v512 notrap v1
+  v4 = symbol_addr @ones
+  v5 = load.v256 notrap v4
+  v6 = symbol_addr @mixed
+  v7 = load.v256 notrap v6
+  v8 = symbol_addr @reloc
+  v9 = load.v256 notrap v8
+  v10 = symbol_addr @shared
+  v11 = load.v256 notrap v10
+  v12 = vhalf.lo v3
+  v13 = vhalf.hi v12
+  v14 = extractlane.i64x2 v13, 1
+  v20 = vhalf.hi v2
+  v21 = extractlane.i64x2 v20, 0
+  v22 = vhalf.hi v5
+  v23 = extractlane.i64x2 v22, 1
+  v24 = vhalf.hi v7
+  v25 = extractlane.i64x2 v24, 1
+  v26 = vhalf.lo v11
+  v27 = extractlane.i64x2 v26, 0
+  v28 = iadd v14, v21
+  v29 = iadd v28, v23
+  v30 = iadd v29, v25
+  v31 = iadd v30, v27
+  v32 = iadd v31, v0
+  return v32
+}}
+"#,
+        z64 = bytes("\\00", 64),
+        f32 = bytes("\\ff", 32),
+        z31 = bytes("\\00", 31),
+        z32 = bytes("\\00", 32),
+    );
+    let m = passes(&src, &["instcombine"]);
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "load"), 3, "{t}");
+    assert_eq!(count(&t, "splat.i64x4"), 2, "{t}");
+    assert_eq!(count(&t, "splat.i64x8"), 1, "{t}");
+    for name in ["@mixed", "@reloc", "@shared"] {
+        assert_has(&t, name);
+    }
+    check_runs(&src, &m, &[("f", vec![Val::i64(5)])]);
+}
+
+/// The identities of a 256-bit operation with a `splat` constant hold as
+/// those with a 128-bit constant do: `x + 0`, `0 + x`, `x & !0`, `x * 1`
+/// and `x | !0` fold. A splat of other lanes folds only where its lane
+/// value is the operation's: `x * splat.i64x4 1` multiplies `i32x8` lanes by
+/// 1 and 0.
+#[test]
+fn wide_vector_identities_with_splat_constants() {
+    let src = r#"
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v1 = splat.i64x4 v0
+  v2 = iconst.i64 0
+  v3 = splat.i64x4 v2
+  v4 = viadd.i64x4 v1, v3
+  v5 = viadd.i64x4 v3, v4
+  v6 = iconst.i32 -1
+  v7 = splat.i32x8 v6
+  v8 = vband.i64x4 v5, v7
+  v9 = iconst.i64 1
+  v10 = splat.i64x4 v9
+  v11 = vimul.i64x4 v8, v10
+  v12 = vimul.i32x8 v11, v10
+  v13 = vbor.i64x4 v12, v7
+  v14 = vhalf.lo v12
+  v15 = extractlane.i64x2 v14, 0
+  v16 = vhalf.hi v13
+  v17 = extractlane.i64x2 v16, 1
+  v18 = iadd v15, v17
+  return v18
+}
+"#;
+    let m = passes(src, &["instcombine", "dce"]);
+    let t = text(&m, "f");
+    assert_not(&t, "viadd");
+    assert_not(&t, "vband");
+    assert_not(&t, "vbor");
+    assert_eq!(count(&t, "vimul"), 1, "{t}");
+    assert_has(&t, "vimul.i32x8 v1, v10");
+    check_runs(src, &m, &[("f", vec![Val::i64(0x1234_5678_9abc_def1)]), ("f", vec![Val::i64(-3)])]);
+}
+
 #[test]
 fn dse_keeps_store_read_by_overlapping_memmove() {
     // Regression (fuzz seed 609042): the memmove reads the stored bytes
@@ -1966,6 +2190,59 @@ block2:
     let m = passes(src, &["sroa"]);
     let t = text(&m, "f");
     assert_eq!(count(&t, "store"), 0, "{t}");
+}
+
+/// A memory operation whose operand is derived near `i64::MIN` must not
+/// overflow the cut positions the memop expansion computes from the slot's
+/// accesses: the copied range is far outside them.
+#[test]
+fn sroa_memop_expand_huge_derived_offset_does_not_overflow() {
+    let src = r#"
+func @f() -> i64 export {
+  ss0 = slot 64 align 8
+  ss1 = slot 64 align 8
+block0:
+  a0 = stack_addr ss0
+  a1 = stack_addr ss1
+  c = iconst.i64 1
+  store c, a0
+  min = iconst.i64 -9223372036854775808
+  s = iadd a0, min
+  k = iconst.i64 64
+  memcpy a1, s, k
+  r = load.i64 a0
+  return r
+}
+"#;
+    let m = passes(src, &["sroa"]);
+    let t = text(&m, "f");
+    assert_not(&t, "memcpy");
+}
+
+/// The same derived-offset overflow through a vector access: the vector
+/// cut position is also computed from the access offset and the derived
+/// offset of the copy operand.
+#[test]
+fn sroa_memop_expand_huge_derived_offset_vector_access_does_not_overflow() {
+    let src = r#"
+func @f(v128) -> v128 export {
+  ss0 = slot 64 align 16
+  ss1 = slot 64 align 16
+block0(v0: v128):
+  a0 = stack_addr ss0
+  a1 = stack_addr ss1
+  store v0, a0
+  min = iconst.i64 -9223372036854775808
+  s = iadd a0, min
+  k = iconst.i64 64
+  memcpy a1, s, k
+  r = load.v128 a0
+  return r
+}
+"#;
+    let m = passes(src, &["sroa"]);
+    let t = text(&m, "f");
+    assert_not(&t, "memcpy");
 }
 
 #[test]
@@ -5424,6 +5701,142 @@ block0(v0: i64, v1: f64, v2: f64):
 }
 
 #[test]
+fn fsched_starts_every_division_chain_before_the_updates() {
+    // Three n-body pairs: each pair's differences stay live until its
+    // velocity updates. Past the pressure cap the third pair used to wait
+    // for the first pairs' updates; a ready chain to the divider now goes
+    // first.
+    use forge_interp::Val;
+    let src = r#"
+func @f(i64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64) -> f64 export {
+block0(v0: i64, v1: f64, v2: f64, v3: f64, v4: f64, v5: f64, v6: f64, v7: f64, v8: f64, v9: f64, v10: f64, v11: f64, v12: f64, v13: f64):
+  v14 = fsub v1, v2
+  v15 = fsub v2, v3
+  v16 = fsub v3, v1
+  v17 = fmul v14, v14
+  v18 = fmul v15, v15
+  v19 = fadd v17, v18
+  v20 = fmul v16, v16
+  v21 = fadd v19, v20
+  v22 = sqrt.f64 v21
+  v23 = fmul v21, v22
+  v24 = fdiv v7, v23
+  v25 = fmul v14, v24
+  v26 = fsub v8, v25
+  v27 = fmul v15, v24
+  v28 = fsub v9, v27
+  v29 = fmul v16, v24
+  v30 = fsub v10, v29
+  v31 = fsub v1, v4
+  v32 = fsub v4, v6
+  v33 = fsub v6, v1
+  v34 = fmul v31, v31
+  v35 = fmul v32, v32
+  v36 = fadd v34, v35
+  v37 = fmul v33, v33
+  v38 = fadd v36, v37
+  v39 = sqrt.f64 v38
+  v40 = fmul v38, v39
+  v41 = fdiv v7, v40
+  v42 = fmul v31, v41
+  v43 = fsub v11, v42
+  v44 = fmul v32, v41
+  v45 = fsub v12, v44
+  v46 = fmul v33, v41
+  v47 = fsub v13, v46
+  v48 = fsub v4, v5
+  v49 = fsub v5, v6
+  v50 = fsub v6, v4
+  v51 = fmul v48, v48
+  v52 = fmul v49, v49
+  v53 = fadd v51, v52
+  v54 = fmul v50, v50
+  v55 = fadd v53, v54
+  v56 = sqrt.f64 v55
+  v57 = fmul v55, v56
+  v58 = fdiv v7, v57
+  v59 = fmul v48, v58
+  v60 = fsub v26, v59
+  v61 = fmul v49, v58
+  v62 = fsub v28, v61
+  v63 = fmul v50, v58
+  v64 = fsub v30, v63
+  store v60, v0
+  store v62, v0+8
+  store v64, v0+16
+  store v43, v0+24
+  store v45, v0+32
+  store v47, v0+40
+  return v58
+}
+func @main(f64, f64, f64, f64, f64, f64, f64) -> f64, f64, f64, f64 export {
+  ss0 = slot 48 align 8
+block0(v0: f64, v1: f64, v2: f64, v3: f64, v4: f64, v5: f64, v6: f64):
+  v7 = stack_addr ss0
+  v8 = call @f(v7, v0, v1, v2, v3, v4, v5, v6, v1, v2, v3, v4, v5, v0)
+  v9 = load.f64 v7
+  v10 = load.f64 v7+16
+  v11 = load.f64 v7+40
+  return v8, v9, v10, v11
+}
+"#;
+    let m = passes(src, &["fsched"]);
+    let t = text(&m, "f");
+    let first_update = t.find("fsub v8,").unwrap();
+    let roots: Vec<usize> = t.match_indices("= sqrt").map(|(at, _)| at).collect();
+    assert_eq!(roots.len(), 3, "{t}");
+    assert!(roots.iter().all(|&at| at < first_update), "a square root after the first update:\n{t}");
+    let args = [1.5, -0.25, 3.0, 0.75, 2.0, -1.0, 0.01].map(Val::f64).to_vec();
+    check_runs(src, &m, &[("main", args)]);
+}
+
+#[test]
+fn fsched_orders_a_recurrence_by_its_steady_state() {
+    // Mandelbrot's inner loop as written: the escape test's sum and
+    // `tr - ti` come before `zr * zi`, which starts the longest chain to
+    // the next turn (`zi`, then its square). In the steady state it starts
+    // first.
+    use forge_interp::Val;
+    let src = r#"
+func @f(f64, f64) -> i32 export {
+block0(v0: f64, v1: f64):
+  v2 = fconst.f64 0x0000000000000000
+  v3 = iconst.i32 0
+  jump block1(v2, v2, v2, v2, v3)
+block1(v10: f64, v11: f64, v12: f64, v13: f64, v14: i32):
+  v15 = fadd v12, v13
+  v16 = fsub v12, v13
+  v17 = fmul v10, v11
+  v18 = fadd v17, v17
+  v19 = fadd v18, v1
+  v20 = fadd v16, v0
+  v21 = fmul v20, v20
+  v22 = fmul v19, v19
+  v23 = iconst.i32 1
+  v24 = iadd v14, v23
+  v25 = fconst.f64 0x4010000000000000
+  v26 = fcmp le v15, v25
+  v27 = iconst.i32 50
+  v28 = icmp ult v24, v27
+  v29 = band v26, v28
+  brif v29, block1(v20, v19, v21, v22, v24), block2
+block2:
+  return v24
+}
+"#;
+    let m = passes(src, &["fsched"]);
+    let t = text(&m, "f");
+    // The printer numbers the values in their order in the source: the
+    // block's params are v4 to v8.
+    let at = |s: &str| t.find(s).unwrap_or_else(|| panic!("{s}:\n{t}"));
+    let first = t[at("\nblock1(") + 1..].lines().nth(1).unwrap();
+    assert!(first.ends_with("= fmul v4, v5"), "{t}");
+    assert!(at("= fmul v4, v5") < at("= fadd v6, v7") && at("= fmul v4, v5") < at("= fsub v6, v7"), "{t}");
+    let runs: Vec<_> = [(-0.5, 0.5), (0.3, 0.6), (-1.5, 0.0), (2.0, 2.0)].iter().map(|&(x, y)| ("f", vec![Val::f64(x), Val::f64(y)])).collect();
+    check_runs(src, &m, &runs);
+}
+
+#[test]
 fn ordering_compares_fold_to_operand_compares() {
     // (a, b) < (c, d): cmp chains merge their Orderings, then test Less.
     use forge_interp::Val;
@@ -6907,6 +7320,193 @@ block3:
         [0u64, 1, 3, 7, 100, 5000].iter().flat_map(|&a| [("f", vec![Val::u64(a)]), ("g", vec![Val::u64(a)])]).collect();
     check_runs(src, &m, &runs);
     opt(src, OptLevel::O3, &runs);
+}
+
+#[test]
+fn loop_entered_behind_a_copy_of_its_test_rotates() {
+    use forge_interp::Val;
+    // if a < b { while a < b { s += a; a += 1 } }; return s, with the
+    // guard comparing what the header compares (`@f`), or not quite: `ule`
+    // (`@g`), the operands swapped (`@h`).
+    let f = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp ult v0, v1
+  brif v3, block5, block4(v2)
+block5:
+  jump block1(v0, v2)
+block1(v4: i64, v5: i64):
+  v6 = icmp ult v4, v1
+  brif v6, block2, block4(v5)
+block2:
+  v7 = iadd v5, v4
+  v8 = iconst.i64 1
+  v9 = iadd v4, v8
+  jump block1(v9, v7)
+block4(v10: i64):
+  return v10
+}
+"#;
+    let src = format!("{f}{}{}", f.replace("@f", "@g").replace("v3 = icmp ult", "v3 = icmp ule"), f.replace("@f", "@h").replace("v3 = icmp ult v0, v1", "v3 = icmp ugt v1, v0"));
+    let m = passes(&src, &["rotate"]);
+    let t = text(&m, "f");
+    assert!(t.contains("(v4: i64, v5: i64):\n  jump block"), "{t}");
+    assert_eq!(count(&t, "icmp ult v9, v1"), 1, "{t}");
+    for g in ["g", "h"] {
+        let g = text(&m, g);
+        assert!(g.contains("(v4: i64, v5: i64):\n  v6 = icmp ult v4, v1"), "{g}");
+    }
+    let runs: Vec<(&str, Vec<Val>)> = [(0u64, 0u64), (0, 5), (3, 10), (10, 3), (7, 7)]
+        .iter()
+        .flat_map(|&(a, b)| ["f", "g", "h"].map(|n| (n, vec![Val::u64(a), Val::u64(b)])))
+        .collect();
+    check_runs(&src, &m, &runs);
+    opt(&src, OptLevel::O3, &runs);
+}
+
+#[test]
+fn loop_carried_steps_are_summed_before_the_loop() {
+    use forge_interp::Val;
+    // acc = (acc + k) + 7 a trip (`@f`), or the same on four i32 lanes
+    // (`@g`): one addition a trip waits for the one before, of `k + 7`
+    // summed in front of the loop. `@h` also returns `acc + k`, which stays.
+    let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jump block1(v2, v2)
+block1(v3: i64, v4: i64):
+  v5 = iadd v4, v1
+  v6 = iconst.i64 7
+  v7 = iadd v5, v6
+  v8 = iconst.i64 1
+  v9 = iadd v3, v8
+  v10 = icmp ult v9, v0
+  brif v10, block1(v9, v7), block2(v7)
+block2(v11: i64):
+  return v11
+}
+func @g(i64, i64) -> i32 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v20 = trunc.i32 v1
+  v21 = splat.i32x4 v20
+  v22 = vconst 0, 0
+  jump block1(v2, v22)
+block1(v3: i64, v4: v128):
+  v5 = viadd.i32x4 v4, v21
+  v7 = viadd.i32x4 v21, v5
+  v8 = iconst.i64 1
+  v9 = iadd v3, v8
+  v10 = icmp ult v9, v0
+  brif v10, block1(v9, v7), block2(v7)
+block2(v11: v128):
+  v12 = vreduce_iadd.i32x4 v11
+  return v12
+}
+func @h(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  jump block1(v2, v2)
+block1(v3: i64, v4: i64):
+  v5 = iadd v4, v1
+  v6 = iconst.i64 7
+  v7 = iadd v5, v6
+  v8 = iconst.i64 1
+  v9 = iadd v3, v8
+  v10 = icmp ult v9, v0
+  brif v10, block1(v9, v7), block2(v5)
+block2(v11: i64):
+  return v11
+}
+"#;
+    let m = passes(src, &["reassoc"]);
+    let entry = |t: &str| t[..t.find("block1(").unwrap()].to_string();
+    let t = text(&m, "f");
+    assert_eq!(count(&t, "iadd v4, v1\n"), 0, "{t}");
+    assert_eq!(count(&t, "= iadd v4, "), 1, "{t}");
+    assert!(entry(&t).contains("iadd v1, "), "{t}");
+    let g = text(&m, "g");
+    assert_eq!(count(&g, "viadd.i32x4"), 2, "{g}");
+    assert_eq!(count(&entry(&g), "viadd.i32x4"), 1, "{g}");
+    let h = text(&m, "h");
+    assert_eq!(count(&h, "iadd v4, v1\n"), 1, "{h}");
+    assert_eq!(count(&h, "= iadd v4, "), 2, "{h}");
+    let runs: Vec<(&str, Vec<Val>)> = [(0u64, 3u64), (1, 5), (9, u64::MAX - 2), (100, 1 << 40)]
+        .iter()
+        .flat_map(|&(n, k)| ["f", "g", "h"].map(|name| (name, vec![Val::u64(n), Val::u64(k)])))
+        .collect();
+    check_runs(src, &m, &runs);
+    opt(src, OptLevel::O3, &runs);
+    // On x86-64 without AVX, lanes are summed only when the addition in
+    // between goes: kept, it would cost a copy (`@g` with `v5` used again).
+    let reused = src.replace("  brif v10, block1(v9, v7), block2(v7)\nblock2(v11: v128):\n  v12 = vreduce_iadd.i32x4 v11\n", "  brif v10, block1(v9, v7), block2(v5)\nblock2(v11: v128):\n  v12 = vreduce_iadd.i32x4 v11\n");
+    assert!(reused.contains("block2(v5)\nblock2(v11: v128)"), "{reused}");
+    for (x86, kept, summed) in [(false, false, true), (true, false, true), (false, true, true), (true, true, false)] {
+        let mut m = forge_ir::parse::parse_module(if kept { &reused } else { src }).unwrap();
+        m.decls.x86_64 = x86;
+        let decls = m.decls.clone();
+        let cx = crate::PassCtx { decls: &decls, level: OptLevel::O3, attrs: None };
+        let id = m.decls.func_by_name("g").unwrap();
+        crate::run_pass("reassoc", m.bodies[id.index()].as_mut().unwrap(), &cx);
+        let g = text(&m, "g");
+        assert_eq!(count(&entry(&g), "viadd.i32x4") == 1, summed, "x86 {x86} kept {kept}\n{g}");
+    }
+}
+
+#[test]
+fn insert_chains_that_cover_every_lane_start_from_a_splat() {
+    use forge_interp::Val;
+    // Four inserts into `splat(d)` cover every lane: the first becomes
+    // `splat(a)`, and `d` is not read (`@f`). Three do not (`@g`), nor does
+    // a chain whose middle has another use (`@h`); a constant base stays
+    // (`@k`). Inserting `x` into `splat(x)` is the splat (`@s`).
+    let f = r#"
+func @f(i32, i32, i32, i32) -> i64 export {
+block0(v0: i32, v1: i32, v2: i32, v3: i32):
+  v4 = splat.i32x4 v3
+  v5 = insertlane.i32x4 v4, v0, 0
+  v6 = insertlane.i32x4 v5, v1, 1
+  v7 = insertlane.i32x4 v6, v2, 2
+  v8 = insertlane.i32x4 v7, v3, 3
+  v9 = extractlane.i32x4 v8, 0
+  v10 = extractlane.i32x4 v8, 2
+  v11 = vreduce_iadd.i32x4 v8
+  v12 = uext.i64 v9
+  v13 = uext.i64 v10
+  v14 = uext.i64 v11
+  v15 = iconst.i64 20
+  v16 = ishl v13, v15
+  v17 = iconst.i64 40
+  v18 = ishl v14, v17
+  v19 = bxor v12, v16
+  v20 = bxor v19, v18
+  return v20
+}
+"#;
+    let g = f.replace("@f", "@g").replace("  v8 = insertlane.i32x4 v7, v3, 3\n", "  v8 = insertlane.i32x4 v7, v3, 2\n");
+    let h = f.replace("@f", "@h").replace("  v9 = extractlane.i32x4 v8, 0\n", "  v9 = extractlane.i32x4 v6, 3\n");
+    let k = f.replace("@f", "@k").replace("  v4 = splat.i32x4 v3\n", "  v4 = vconst 0, 0\n");
+    let s = f.replace("@f", "@s").replace("  v4 = splat.i32x4 v3\n  v5 = insertlane.i32x4 v4, v0, 0\n", "  v4 = splat.i32x4 v0\n  v5 = insertlane.i32x4 v4, v0, 0\n");
+    let src = format!("{f}{g}{h}{k}{s}");
+    let m = passes(&src, &["instcombine", "dce"]);
+    let t = text(&m, "f");
+    assert!(t.contains("splat.i32x4 v0"), "{t}");
+    assert_eq!(count(&t, "splat.i32x4 v3"), 0, "{t}");
+    for name in ["g", "h"] {
+        let t = text(&m, name);
+        assert!(t.contains("splat.i32x4 v3") && !t.contains("splat.i32x4 v0"), "{t}");
+    }
+    let t = text(&m, "k");
+    assert!(!t.contains("splat"), "{t}");
+    let t = text(&m, "s");
+    assert_eq!(count(&t, "insertlane.i32x4 v4, v0"), 0, "{t}");
+    let runs: Vec<(&str, Vec<Val>)> = [(1u32, 2u32, 3u32, 4u32), (0xdead, 7, 0xffff_ffff, 9)]
+        .iter()
+        .flat_map(|&(a, b, c, d)| ["f", "g", "h", "k", "s"].map(|n| (n, vec![Val::new(forge_ir::Type::I32, a.into()), Val::new(forge_ir::Type::I32, b.into()), Val::new(forge_ir::Type::I32, c.into()), Val::new(forge_ir::Type::I32, d.into())])))
+        .collect();
+    check_runs(&src, &m, &runs);
 }
 
 #[test]
@@ -11834,6 +12434,67 @@ block2:
     check_runs(src, &m, &[("f", vec![Val::i64(0), Val::i64(5)]), ("f", vec![Val::i64(3), Val::i64(5)])]);
 }
 
+/// `&data[16..][..16]` after `data.len() >= 256`: the length left by the
+/// first slice is `len - 16`, and its check against 16 is decided by the
+/// range of `len`. A range that the subtraction wraps decides nothing. The
+/// constant may be either operand of the `iadd`: a loop's length is a
+/// block parameter numbered after it, and stays second.
+#[test]
+fn cse_carries_a_range_through_an_added_constant() {
+    use forge_interp::Val;
+    let src = |least: u64, cc: &str, bound: u64, sum: &str| {
+        format!(
+            "func @f(i64, i64) -> i64 export {{
+block0(v10: i64, v1: i64):
+  v4 = iconst.i64 -16
+  jump block4(v10)
+block4(v0: i64):
+  v2 = iconst.i64 {least}
+  v3 = icmp uge v0, v2
+  brif v3, block1, block3
+block1:
+  v5 = iadd {sum}
+  v6 = iconst.i64 {bound}
+  v7 = icmp {cc} v5, v6
+  brif v7, block2, block3
+block2:
+  v8 = iadd v1, v5
+  return v8
+block3:
+  return v1
+}}
+"
+        )
+    };
+    let runs = |m: &Module, src: &str| {
+        let args = [0u64, 7, 8, 15, 16, 17, 31, 32, 33, 255, 256, 257, 271, 272, u64::MAX - 15, u64::MAX];
+        let runs: Vec<_> = args.iter().map(|&a| ("f", vec![Val::u64(a), Val::u64(5)])).collect();
+        check_runs(src, m, &runs);
+    };
+    // Decided: `len >= 256` leaves `len - 16` in `[240, MAX - 16]`.
+    for sum in ["v0, v4", "v4, v0"] {
+        for (cc, bound, taken) in [("ult", 16, false), ("uge", 16, true), ("ult", 240, false), ("uge", 240, true), ("ule", u64::MAX - 16, true), ("eq", 3, false)] {
+            let src = src(256, cc, bound, sum);
+            let m = passes(&src, &["cse", "cfg_simplify", "dce"]);
+            let t = text(&m, "f");
+            assert_eq!(count(&t, "icmp"), 1, "{cc} {bound} ({sum}):\n{t}");
+            assert_eq!(has(&t, "iadd v1, "), taken, "{cc} {bound} ({sum}):\n{t}");
+            runs(&m, &src);
+        }
+    }
+    // Not decided: the range reaches either side of the bound, or `len`
+    // below 16 wraps `len - 16` around to the top.
+    for sum in ["v0, v4", "v4, v0"] {
+        for (least, cc, bound) in [(256, "ult", 241), (256, "uge", 241), (256, "ugt", u64::MAX - 17), (8, "ult", 16), (8, "uge", 16), (0, "ult", 16), (16, "ult", 1), (16, "eq", 0)] {
+            let src = src(least, cc, bound, sum);
+            let m = passes(&src, &["cse", "cfg_simplify", "dce"]);
+            let t = text(&m, "f");
+            assert_eq!(count(&t, "icmp"), 2, "{least} {cc} {bound} ({sum}):\n{t}");
+            runs(&m, &src);
+        }
+    }
+}
+
 /// More parameters than registers: the copy only gets the ones the rest
 /// reads, and those are plain values there (a by-reference pointer keeps
 /// no promise about parameters that stayed behind); a struct-return
@@ -13131,7 +13792,10 @@ fn wide_readonly_predicate_inlines_without_charging_for_every_arm() {
 fn late_readonly_match_predicate_inlines_in_probe_loops() {
     use std::fmt::Write;
     for (cases, volatile, inlined, extra) in [(24, "", true, 0), (24, "", false, 64), (24, "", false, 100), (24, "volatile ", false, 0), (96, "", false, 0)] {
-        let mut predicate = String::from("func @eq(i64, i64) -> i8 local {\nblock0(env: i64, index: i64):\n  key = load.i64 env\n  mask = iconst.i64 31\n  tag = band index, mask\n  switch tag, block999 [");
+        // The mask leaves the switch a default to take: a switch that
+        // covers its selector loses its dead cases.
+        let mask = format!("  mask = iconst.i64 {}", (cases + 1usize).next_power_of_two() - 1);
+        let mut predicate = format!("func @eq(i64, i64) -> i8 local {{\nblock0(env: i64, index: i64):\n  key = load.i64 env\n{mask}\n  tag = band index, mask\n  switch tag, block999 [");
         for i in 0..cases {
             if i != 0 { predicate.push_str(", "); }
             write!(predicate, "{i}: block{}", i + 1).unwrap();
@@ -13144,7 +13808,7 @@ fn late_readonly_match_predicate_inlines_in_probe_loops() {
         let mut prefix = String::from("  mix0 = bxor env, index\n");
         for i in 1..=extra { writeln!(prefix, "  mix{i} = imul mix{}, index", i - 1).unwrap(); }
         if extra != 0 {
-            predicate = predicate.replace("  mask = iconst.i64 31", &(prefix + "  mask = iconst.i64 31"));
+            predicate = predicate.replace(&mask, &(prefix + &mask));
             for i in 0..cases {
                 predicate = predicate.replace(&format!("  x{i} = bxor a{i}, k{i}"), &format!("  mixa{i} = bxor a{i}, mix{extra}\n  x{i} = bxor mixa{i}, k{i}"));
             }
@@ -13819,7 +14483,7 @@ block0(x: i64, n: i64):
 
 #[test]
 fn repeat_max_still_caps_live_copies_of_one_callee() {
-    // Three live calls in a loop: two copies, one call.
+    // Three live calls in a loop, each behind its own branch: two copies, one call.
     let calls = |guard: &str| repeat_mix() + &format!(r#"
 func @middle(i64, i64, i8) -> i64 local {{
 block0(x: i64, n: i64, g: i8):
@@ -13831,8 +14495,13 @@ block1(i: i64, s: i64):
   brif more, block2, block4
 block2:
   a = call @mix(s, i)
+  odd = band n, one
+  brif odd, block6, block7(a)
+block6:
   b = call @mix(a, n)
-  c = call @mix(b, i)
+  jump block7(b)
+block7(t: i64):
+  c = call @mix(t, i)
   brif g, block3, block5
 block3:
   step = iadd i, one
@@ -13854,6 +14523,38 @@ block0(x: i64, n: i64):
         for level in [OptLevel::O2, OptLevel::O3] {
             let m = opt(&calls(guard), level, &repeat_runs());
             assert_eq!(count(&whole(&m, "f"), "call @mix"), 1, "guard {guard} at {level:?}:\n{}", whole(&m, "f"));
+        }
+    }
+}
+
+#[test]
+fn repeat_max_takes_every_site_of_a_run_in_a_loop() {
+    // Three calls that run one after the other on every iteration (in one
+    // block, or in blocks that jumps alone join): a copy for two of them
+    // leaves the iteration with a call, so each gets one.
+    let calls = |split: &str| repeat_mix() + &format!(r#"
+func @f(i64, i64) -> i64 export {{
+block0(x: i64, n: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(zero, x)
+block1(i: i64, s: i64):
+  more = icmp ult i, n
+  brif more, block2, block4
+block2:
+  a = call @mix(s, i)
+{split}  b = call @mix(a, n)
+  c = call @mix(b, i)
+  step = iadd i, one
+  jump block1(step, c)
+block4:
+  return s
+}}
+"#);
+    for split in ["", "  jump block3\nblock3:\n"] {
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let m = opt(&calls(split), level, &repeat_runs());
+            assert_not(&whole(&m, "f"), "call @mix");
         }
     }
 }
@@ -13997,6 +14698,89 @@ block4: cold
         check_runs(src, &m, &runs);
         let t = text(&m, "f");
         assert_eq!(t.matches("call @_Unwind_Resume").count(), usize::from(msvc), "msvc: {msvc}\n{t}");
+    }
+}
+
+#[test]
+fn wasm_cleanups_resume_into_catch_pads_and_still_jump_into_cleanups() {
+    // block2 is a cleanup that resumes into the catch pad block4, and so
+    // does block5, the cleanup of a body inlined under the catching call.
+    // block7 resumes into the cleanup block9 under a call that does not
+    // catch. With WebAssembly exception handling only block7 jumps: a
+    // cleanup that continued in the handler would be entered as the
+    // handler is, by Rust's exceptions only, and those of the embedder
+    // would skip it.
+    let src = r#"
+unwind
+decl @__forge_test_throw(i64) import cold
+decl @_Unwind_Resume(ptr) import cold
+decl @sink(i64) import nounwind
+func @f(i64) -> i64 export {
+block0(v0: i64):
+  v10 = iconst.i64 1
+  v11 = band v0, v10
+  call @__forge_test_throw(v11)
+  invoke block1, unwind block2
+block1:
+  v12 = iconst.i64 2
+  v13 = band v0, v12
+  call @__forge_test_throw(v13)
+  invoke block6, catch block5
+block6:
+  v14 = iconst.i64 4
+  v15 = band v0, v14
+  call @__forge_test_throw(v15)
+  invoke block8, unwind block7
+block8:
+  return v0
+block2: cold
+  v1 = landingpad
+  call @sink(v0)
+  call @_Unwind_Resume(v1)
+  invoke block3, catch block4
+block5: cold
+  v5 = landingpad
+  call @sink(v13)
+  call @_Unwind_Resume(v5)
+  invoke block3, catch block4
+block7: cold
+  v7 = landingpad
+  call @sink(v15)
+  call @_Unwind_Resume(v7)
+  invoke block3, unwind block9
+block3: cold
+  trap 1
+block4: cold
+  v2 = landingpad
+  v3 = iconst.i64 -1
+  return v3
+block9: cold
+  v9 = landingpad
+  call @sink(v10)
+  call @_Unwind_Resume(v9)
+  trap 1
+}
+"#;
+    let runs: Vec<_> = (0..8).map(|x| ("f", vec![Val::i64(x)])).collect();
+    for wasm_eh in [false, true] {
+        let mut m = parse(src);
+        m.decls.wasm_features.set(forge_ir::WasmFeatures::EXCEPTION_HANDLING, wasm_eh);
+        let decls = m.decls.clone();
+        let cx = PassCtx { decls: &decls, level: OptLevel::O2, attrs: None };
+        let f = m.bodies.iter_mut().flatten().next().unwrap();
+        assert!(crate::cfg_simplify::chain_resumes(f, &cx));
+        forge_ir::verify::verify_function(f, Some(&decls)).unwrap();
+        // Repeating the pass leaves the resumes it kept.
+        assert!(!crate::cfg_simplify::chain_resumes(f, &cx));
+        check_runs(src, &m, &runs);
+        let t = text(&m, "f");
+        // The resume that ends block9 stays; those into block4 stay with
+        // the feature, each still under its catching call, next to the
+        // one of block1. The unwind edge of block7 is gone either way.
+        let kept = if wasm_eh { 2 } else { 0 };
+        assert_eq!(t.matches("call @_Unwind_Resume").count(), 1 + kept, "wasm_eh: {wasm_eh}\n{t}");
+        assert_eq!(t.matches(", catch block").count(), 1 + kept, "wasm_eh: {wasm_eh}\n{t}");
+        assert_eq!(t.matches(", unwind block").count(), 2, "wasm_eh: {wasm_eh}\n{t}");
     }
 }
 
@@ -14296,6 +15080,59 @@ fn heap_promoted_survives_the_opt_pipeline_text() {
     assert!(!back.pre_opt);
 }
 
+/// A copy out of a slot whose address is derived near `i64::MIN` must not
+/// overflow the range arithmetic of narrow copies: the copied range does not
+/// meet the bytes written to the slot, so the copy goes.
+#[test]
+fn narrow_copy_huge_derived_offset_does_not_overflow() {
+    let src = r#"
+func @f() -> i64 export {
+  ss0 = slot 64 align 8
+  ss1 = slot 64 align 8
+block0:
+  a0 = stack_addr ss0
+  a1 = stack_addr ss1
+  c = iconst.i64 1
+  store c, a0
+  min = iconst.i64 -9223372036854775808
+  s = iadd a0, min
+  k = iconst.i64 64
+  memcpy a1, s, k
+  r = load.i64 a0
+  return r
+}
+"#;
+    let m = passes(src, &["memcpyopt"]);
+    assert_not(&text(&m, "f"), "memcpy");
+}
+
+/// A copy destination derived near `i64::MAX` must not overflow the relative
+/// offset merge computes for an access it would move: the access is outside
+/// the destination slot, so the merge is skipped and the copy stays.
+#[test]
+fn merged_copy_huge_derived_offset_does_not_overflow() {
+    let src = r#"
+func @f() -> i64 export {
+  ss0 = slot 64 align 8
+  ss1 = slot 64 align 8
+block0:
+  a0 = stack_addr ss0
+  a1 = stack_addr ss1
+  c = iconst.i64 1
+  store c, a0+8
+  x = load.i64 a0
+  max = iconst.i64 9223372036854775807
+  d = iadd a1, max
+  k = iconst.i64 64
+  memcpy d, a0, k
+  r = load.i64 a1
+  return r
+}
+"#;
+    let m = passes(src, &["memcpyopt"]);
+    assert_has(&text(&m, "f"), "memcpy");
+}
+
 #[test]
 fn heap2stack_keeps_volatile_accesses() {
     let src = r#"
@@ -14328,4 +15165,664 @@ block0(v0: i64):
     let t = text(&m, "volatile_load");
     assert_has(&t, "load.i64 volatile");
     assert_has(&t, "call @__rust_alloc");
+}
+
+/// A `[u64; 4]` state filled word by word, updated two words at a time in
+/// a loop and read back word by word (`xxh3`'s accumulators): `tail` runs
+/// before the words are read back.
+fn mixed_state(entry: &str, tail: &str) -> String {
+    format!(
+        r#"
+func @bump(i64) local noinline {{
+block0(v0: i64):
+  v1 = load.i64 notrap v0+8
+  v2 = iconst.i64 1000
+  v3 = iadd v1, v2
+  store notrap v3, v0+8
+  return
+}}
+func @mix(v128, i64) -> i64 export {{
+  ss0 = slot 32 align 16
+block0(v0: v128, v1: i64):
+  v2 = stack_addr ss0
+  v3 = iconst.i64 11
+  v4 = iconst.i64 22
+  v5 = iconst.i64 33
+  store notrap v3, v2
+  store notrap v4, v2+8
+  store notrap v5, v2+16
+  store notrap v1, v2+24
+{entry}  v7 = iconst.i64 0
+  jump block1(v7)
+block1(v8: i64):
+  v9 = icmp ult v8, v1
+  brif v9, block2, block3
+block2:
+  v14 = load.v128 notrap v2
+  v15 = viadd.i64x2 v0, v14
+  store notrap v15, v2
+  v17 = load.v128 notrap v2+16
+  v18 = viadd.i64x2 v15, v17
+  store notrap v18, v2+16
+  v19 = iconst.i64 1
+  v20 = iadd v8, v19
+  jump block1(v20)
+block3:
+{tail}  v21 = load.i64 notrap v2
+  v22 = load.i64 notrap v2+8
+  v23 = load.i64 notrap v2+16
+  v24 = load.i64 notrap v2+24
+  v25 = bxor v21, v22
+  v26 = isub v25, v23
+  v27 = iadd v26, v24
+  return v27
+}}
+"#
+    )
+}
+
+fn mixed_state_runs() -> Vec<(&'static str, Vec<Val>)> {
+    let step = Val::new(forge_ir::Type::V128, 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+    [0, 1, 2, 7].into_iter().map(|n| ("mix", vec![step, Val::i64(n)])).collect()
+}
+
+/// The text of block `name` of a printed function.
+fn block_text<'a>(t: &'a str, name: &str) -> &'a str {
+    let start = t.find(&format!("\n{name}")).unwrap_or_else(|| panic!("no {name} in:\n{t}")) + 1;
+    let len = t[start..].find("\nblock").map_or(t.len() - start, |n| n + 1);
+    &t[start..start + len]
+}
+
+#[test]
+fn state_written_as_words_and_updated_as_vectors_leaves_the_stack() {
+    let src = mixed_state("", "");
+    let m = passes(&src, &["sroa"]);
+    check_runs(&src, &m, &mixed_state_runs());
+    let t = text(&m, "mix");
+    assert_not(&t, "stack_addr");
+    assert_not(&t, "load");
+    assert_not(&t, "store");
+    // The loop carries two vectors and neither extracts nor inserts.
+    assert_eq!(count(block_text(&t, "block1"), ": v128"), 2, "{t}");
+    assert_not(block_text(&t, "block2"), "lane");
+    assert_eq!(count(block_text(&t, "block0"), "insertlane.i64x2"), 4, "{t}");
+    assert_eq!(count(block_text(&t, "block3"), "extractlane.i64x2"), 4, "{t}");
+    // The constant words fold into the vectors.
+    let m = opt(&src, OptLevel::O2, &mixed_state_runs());
+    let t = text(&m, "mix");
+    assert_not(&t, "stack_addr");
+    assert_has(&t, "vconst 0xb, 0x16");
+}
+
+#[test]
+fn state_escaping_after_its_loop_is_stored_once_on_the_way_out() {
+    let src = mixed_state("", "  call @bump(v2)\n");
+    let m = passes(&src, &["sroa"]);
+    check_runs(&src, &m, &mixed_state_runs());
+    let t = text(&m, "mix");
+    // The loop still runs on values. Both vectors are stored where the
+    // address escapes, and the code after it reads memory.
+    assert_not(block_text(&t, "block2"), "load");
+    assert_not(block_text(&t, "block2"), "store");
+    assert_eq!(count(&t, "store notrap aligned stack"), 2, "{t}");
+    assert_eq!(count(block_text(&t, "block3"), "load.i64"), 4, "{t}");
+}
+
+#[test]
+fn state_that_escapes_first_or_is_volatile_stays_in_memory() {
+    let escaped = mixed_state("  call @bump(v2)\n", "");
+    let m = passes(&escaped, &["sroa"]);
+    check_runs(&escaped, &m, &mixed_state_runs());
+    assert_eq!(count(&text(&m, "mix"), "load.v128"), 2);
+    let volatile = mixed_state("", "").replace("v14 = load.v128 notrap v2", "v14 = load.v128 volatile v2");
+    let m = passes(&volatile, &["sroa"]);
+    let t = text(&m, "mix");
+    assert_has(&t, "load.v128 volatile");
+    assert_eq!(count(&t, "store"), 6, "{t}");
+}
+
+#[test]
+fn a_word_across_two_lanes_keeps_its_vector_in_memory() {
+    // The word at byte 4 is no lane of the vector at byte 0: those 16
+    // bytes stay in the slot. The other vector is independent of them.
+    let src = mixed_state("", "").replace("v21 = load.i64 notrap v2\n", "v21 = load.i64 notrap v2+4\n");
+    let m = passes(&src, &["sroa"]);
+    check_runs(&src, &m, &mixed_state_runs());
+    let t = text(&m, "mix");
+    assert_has(&t, "stack_addr");
+    assert_eq!(count(&t, "load.v128"), 1, "{t}");
+    assert_eq!(count(block_text(&t, "block1"), ": v128"), 1, "{t}");
+}
+
+#[test]
+fn lanes_of_four_bytes_and_floats_are_extracted_and_inserted() {
+    let src = r#"
+func @lanes(i32, i32, f64, v128) -> f64, i32, v128 export {
+  ss0 = slot 32 align 16
+block0(v0: i32, v1: i32, v2: f64, v3: v128):
+  v4 = stack_addr ss0
+  store notrap v3, v4
+  store notrap v0, v4+4
+  store notrap v2, v4+8
+  v5 = load.v128 notrap v4
+  v6 = load.f64 notrap v4+8
+  v7 = load.i32 notrap v4
+  store notrap v1, v4+28
+  v8 = load.v128 notrap v4+16
+  return v6, v7, v8
+}
+"#;
+    let m = passes(src, &["sroa"]);
+    let runs = [("lanes", vec![Val::i32(-7), Val::i32(9), Val::new(forge_ir::Type::F64, 2.5f64.to_bits().into()), Val::new(forge_ir::Type::V128, u128::MAX / 3)])];
+    check_runs(src, &m, &runs);
+    let t = text(&m, "lanes");
+    assert_not(&t, "stack_addr");
+    assert_has(&t, "insertlane.i32x4");
+    assert_has(&t, "insertlane.f64x2");
+    assert_has(&t, "extractlane.f64x2");
+    assert_has(&t, "extractlane.i32x4");
+    // Only one lane of the second vector is ever written: it is inserted
+    // into zeros, not into a value that was never stored.
+    assert_has(&t, "vconst 0x0, 0x0");
+    opt(src, OptLevel::O2, &runs);
+}
+
+#[test]
+fn a_vector_slot_read_as_an_i128_and_as_words_converts_once() {
+    let src = r#"
+func @wide(v128, i64, i128) -> i128, i64, v128 export {
+  ss0 = slot 16 align 16
+block0(v0: v128, v1: i64, v2: i128):
+  v3 = stack_addr ss0
+  store notrap v0, v3
+  store notrap v1, v3+8
+  v4 = load.i128 notrap v3
+  v5 = load.i64 notrap v3
+  store notrap v2, v3
+  v6 = load.v128 notrap v3
+  return v4, v5, v6
+}
+"#;
+    let runs = [("wide", vec![Val::new(forge_ir::Type::V128, u128::MAX / 5), Val::i64(-9), Val::i128(0x0123_4567_89ab_cdef_0fed_cba9_8765_4321)])];
+    let m = passes(src, &["sroa"]);
+    check_runs(src, &m, &runs);
+    let t = text(&m, "wide");
+    assert_not(&t, "stack_addr");
+    assert_has(&t, "insertlane.i64x2 v0, v1, 1");
+    assert_has(&t, "bitcast.i128");
+    assert_has(&t, "bitcast.v128 v2");
+    opt(src, OptLevel::O2, &runs);
+}
+
+#[test]
+fn an_i128_taken_apart_or_built_through_a_slot_is_two_words() {
+    let src = r#"
+func @halves(i128) -> i64 export {
+  ss0 = slot 16 align 16
+block0(v0: i128):
+  v1 = stack_addr ss0
+  store notrap v0, v1
+  v2 = load.i64 notrap v1
+  v3 = load.i64 notrap v1+8
+  v4 = isub v2, v3
+  return v4
+}
+func @pair(i64, i64) -> i128 export {
+  ss0 = slot 16 align 16
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  store notrap v0, v2
+  store notrap v1, v2+8
+  v3 = load.i128 notrap v2
+  return v3
+}
+func @quarter(i128) -> i32 export {
+  ss0 = slot 16 align 16
+block0(v0: i128):
+  v1 = stack_addr ss0
+  store notrap v0, v1
+  v2 = load.i32 notrap v1+4
+  return v2
+}
+"#;
+    let x = Val::i128(0x0123_4567_89ab_cdef_0fed_cba9_8765_4321);
+    let runs = [("halves", vec![x]), ("pair", vec![Val::i64(-2), Val::i64(77)]), ("quarter", vec![x])];
+    let m = passes(src, &["sroa", "instcombine", "dce"]);
+    check_runs(src, &m, &runs);
+    for name in ["halves", "pair"] {
+        let t = text(&m, name);
+        assert_not(&t, "stack_addr");
+        assert_not(&t, "load");
+        assert_not(&t, "store");
+    }
+    // A read that is not one of the two words: the `i128` is not split.
+    assert_has(&text(&m, "quarter"), "store notrap v0");
+    opt(src, OptLevel::O2, &runs);
+}
+
+#[test]
+fn two_adjacent_words_joined_for_a_vector_are_one_vector_load() {
+    let src = r#"
+data @bytes local rodata align 1 = "0123456789abcdefghijklmnopqrstuv"
+func @block(i64) -> v128 export {
+block0(v9: i64):
+  v0 = symbol_addr @bytes
+  v1 = load.i64 notrap v0+3
+  v2 = load.i64 notrap v0+11
+  v3 = uext.i128 v1
+  v4 = uext.i128 v2
+  v5 = iconst.i128 64
+  v6 = ishl v4, v5
+  v7 = bor v6, v3
+  v8 = bitcast.v128 v7
+  return v8
+}
+"#;
+    let runs = [("block", vec![Val::i64(0)])];
+    let m = passes(src, &["instcombine", "dce"]);
+    check_runs(src, &m, &runs);
+    let t = text(&m, "block");
+    assert_has(&t, "load.v128 notrap");
+    assert_eq!(count(&t, "load"), 1, "{t}");
+    // Words that are not adjacent, or with a write between their loads.
+    for changed in [
+        src.replace("v0+11", "v0+12"),
+        src.replace("  v2 = load", "  store notrap v9, v9\n  v2 = load"),
+        src.replace("load.i64 notrap v0+11", "load.i64 volatile v0+11"),
+    ] {
+        let m = passes(&changed, &["instcombine", "dce"]);
+        assert_not(&text(&m, "block"), "load.v128");
+    }
+}
+
+/// A `u128` loop state updated by a vector add, as `ahash` keeps its keys.
+const VECTOR_STATE: &str = r#"
+func @keys(i128, v128, i64) -> i64 export {
+block0(v0: i128, v1: v128, v2: i64):
+  v3 = iconst.i64 0
+  jump block1(v0, v3)
+block1(v4: i128, v5: i64):
+  v6 = icmp ult v5, v2
+  brif v6, block2, block3
+block2:
+  v7 = bitcast.v128 v4
+  v8 = viadd.i64x2 v7, v1
+  v9 = bitcast.i128 v8
+  v10 = iconst.i64 1
+  v11 = iadd v5, v10
+  jump block1(v9, v11)
+block3:
+  v12 = trunc.i64 v4
+  v13 = iconst.i128 64
+  v14 = ushr v4, v13
+  v15 = trunc.i64 v14
+  v16 = bxor v12, v15
+  return v16
+}
+"#;
+
+fn vector_state_runs() -> Vec<(&'static str, Vec<Val>)> {
+    let step = Val::new(forge_ir::Type::V128, 0x0000_0000_0000_0003_ffff_ffff_ffff_fff0);
+    [0, 1, 5].into_iter().map(|n| ("keys", vec![Val::i128(0x1111_2222_3333_4444_5555_6666_7777_8888), step, Val::i64(n)])).collect()
+}
+
+#[test]
+fn an_i128_loop_state_used_as_a_vector_is_carried_as_one() {
+    let m = passes(VECTOR_STATE, &["slp", "dce"]);
+    check_runs(VECTOR_STATE, &m, &vector_state_runs());
+    let t = text(&m, "keys");
+    // One conversion on the way in and one on the way out, none in the loop.
+    assert_has(block_text(&t, "block0"), "bitcast.v128 v0");
+    assert_eq!(count(block_text(&t, "block1"), ": v128"), 1, "{t}");
+    assert_not(block_text(&t, "block2"), "bitcast");
+    assert_eq!(count(block_text(&t, "block3"), "bitcast.i128"), 1, "{t}");
+    opt(VECTOR_STATE, OptLevel::O3, &vector_state_runs());
+}
+
+#[test]
+fn an_i128_loop_state_that_comes_around_as_an_integer_stays_one() {
+    // The next state is computed on the integer: retyping the param would
+    // add a conversion on every iteration.
+    let src = VECTOR_STATE.replace("  v9 = bitcast.i128 v8\n", "  v90 = bitcast.i128 v8\n  v9 = iadd v90, v4\n");
+    let m = passes(&src, &["slp", "dce"]);
+    check_runs(&src, &m, &vector_state_runs());
+    assert_has(block_text(&text(&m, "keys"), "block1"), ": i128");
+    // Read as an integer inside the loop too: that read converts back.
+    let src = VECTOR_STATE.replace("  v11 = iadd v5, v10\n", "  v90 = trunc.i64 v4\n  v91 = band v90, v10\n  v11 = iadd v91, v10\n");
+    let m = passes(&src, &["slp", "dce"]);
+    check_runs(&src, &m, &vector_state_runs());
+    let t = text(&m, "keys");
+    assert_eq!(count(block_text(&t, "block1"), ": v128"), 1, "{t}");
+    assert_eq!(count(block_text(&t, "block2"), "bitcast.i128"), 1, "{t}");
+}
+
+const TRE_FIB: &str = r#"
+func @fib(i64) -> i64 export {
+block0(v0: i64):
+  v1 = iconst.i64 2
+  v2 = icmp ult v0, v1
+  brif v2, block1, block2
+block1:
+  return v0
+block2:
+  v3 = iconst.i64 1
+  v4 = isub v0, v3
+  v5 = call @fib(v4)
+  v6 = isub v0, v1
+  v7 = call @fib(v6)
+  v8 = iadd v5, v7
+  return v8
+}
+"#;
+
+fn tre_runs(name: &'static str, xs: &[i64]) -> Vec<(&'static str, Vec<Val>)> {
+    xs.iter().map(|&x| (name, vec![Val::i64(x)])).collect()
+}
+
+#[test]
+fn tre_turns_the_last_call_of_a_sum_into_a_loop() {
+    // `fib(n - 1) + fib(n - 2)`: the second call becomes a jump back with
+    // `acc + fib(n - 1)`, the base case returns `acc + n`.
+    let m = passes(TRE_FIB, &["tre"]);
+    check_runs(TRE_FIB, &m, &tre_runs("fib", &[0, 1, 2, 3, 7, 12, 20]));
+    let t = text(&m, "fib");
+    assert_eq!(count(&t, "call @fib"), 1, "{t}");
+    assert_eq!(count(&t, "iadd"), 2, "{t}");
+    assert_has(&t, "iconst.i64 0");
+    let m = opt(TRE_FIB, OptLevel::O1, &tre_runs("fib", &[0, 1, 5, 15]));
+    assert_eq!(count(&text(&m, "fib"), "call @fib"), 1);
+    let m = opt(TRE_FIB, OptLevel::O3, &tre_runs("fib", &[0, 1, 5, 15]));
+    assert_eq!(count(&text(&m, "fib"), "call @fib"), 1);
+}
+
+#[test]
+fn tre_loops_a_plain_tail_call_and_a_product() {
+    // gcd: the call's result is returned as it is.
+    let gcd = r#"
+func @gcd(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp eq v1, v2
+  brif v3, block1, block2
+block1:
+  return v0
+block2:
+  v4 = urem v0, v1
+  v5 = call @gcd(v1, v4)
+  return v5
+}
+"#;
+    let m = passes(gcd, &["tre"]);
+    let runs: Vec<(&str, Vec<Val>)> = [(48, 18), (17, 5), (0, 9), (9, 0), (1071, 462)].iter().map(|&(a, b)| ("gcd", vec![Val::i64(a), Val::i64(b)])).collect();
+    check_runs(gcd, &m, &runs);
+    assert_not(&text(&m, "gcd"), "call");
+    // factorial: `n * fact(n - 1)` (the operand first), one multiply per return.
+    let fact = r#"
+func @fact(i32) -> i32 export {
+block0(v0: i32):
+  v1 = iconst.i32 1
+  v2 = icmp ule v0, v1
+  brif v2, block1, block2
+block1:
+  return v1
+block2:
+  v3 = isub v0, v1
+  v4 = call @fact(v3)
+  v5 = imul v0, v4
+  return v5
+}
+"#;
+    let m = passes(fact, &["tre"]);
+    check_runs(fact, &m, &[0, 1, 2, 5, 12, 13, 40].iter().map(|&x| ("fact", vec![Val::new(forge_ir::Type::I32, x)])).collect::<Vec<_>>());
+    let t = text(&m, "fact");
+    assert_not(&t, "call");
+    assert_has(&t, "iconst.i32 1");
+}
+
+#[test]
+fn tre_leaves_what_it_cannot_reorder() {
+    let shapes = [
+        // Not associative.
+        ("isub", "v8 = isub v5, v7"),
+        // The result is used twice.
+        ("twice", "v8 = iadd v7, v7"),
+    ];
+    for (what, line) in shapes {
+        let src = TRE_FIB.replace("v8 = iadd v5, v7", line);
+        let m = passes(&src, &["tre"]);
+        assert_eq!(count(&text(&m, "fib"), "call @fib"), 2, "{what}: {}", text(&m, "fib"));
+    }
+    // A store after the call would run before the recursion's own.
+    let store = TRE_FIB.replace("  v8 = iadd v5, v7\n", "  store v0, v0+0\n  v8 = iadd v5, v7\n");
+    let m = passes(&store, &["tre"]);
+    assert_eq!(count(&text(&m, "fib"), "call @fib"), 2);
+    // A stack slot of the frame could be reachable from the callee.
+    let slot = TRE_FIB.replace("block0(v0: i64):\n", "  ss0 = slot 8 align 8\nblock0(v0: i64):\n  v10 = stack_addr ss0\n  store v0, v10+0\n");
+    let m = passes(&slot, &["tre"]);
+    assert_eq!(count(&text(&m, "fib"), "call @fib"), 2);
+    // Another definition may replace a weak one, its calls included.
+    let weak = TRE_FIB.replace("export {", "weak {");
+    let m = passes(&weak, &["tre"]);
+    assert_eq!(count(&text(&m, "fib"), "call @fib"), 2);
+}
+
+/// A body shared by an `#[inline(always)]` and an `#[inline(never)]`
+/// declaration must not be merged into one function: the call sites of the
+/// `never` one would be retargeted to the `always` one and inlined by the
+/// late/tiny pass, defeating the hint (and the other way around, an
+/// `always` call site could lose its guarantee).
+#[test]
+fn whole_program_merge_keeps_inline_hints_apart() {
+    let mut m = parse(r#"
+func @always_callee(i64) -> i64 local alwaysinline {
+block0(x: i64):
+  y = iadd x, x
+  return y
+}
+func @never_callee(i64) -> i64 local noinline {
+block0(x: i64):
+  y = iadd x, x
+  return y
+}
+func @hold() -> ptr export {
+block0:
+  a = symbol_addr @always_callee
+  return a
+}
+func @caller(i64) -> i64 export {
+block0(x: i64):
+  r = call @never_callee(x)
+  return r
+}
+"#);
+    m.decls.whole_program = true;
+    let orig = m.clone();
+    crate::inline::optimize_module_staged(&mut m, OptLevel::O3, None, false, InlinePolicy::Default);
+    verify_module(&m).unwrap();
+    let caller = m.body(m.decls.func_by_name("caller").unwrap()).unwrap();
+    assert!(
+        !caller.insts.iter().any(|i| matches!(i, InstData::Binary { .. })),
+        "the #[inline(never)] body was copied into its caller:\n{}",
+        function_to_string(caller, Some(&m.decls))
+    );
+    let id = orig.decls.func_by_name("caller").unwrap();
+    let args = [Val::u64(7)];
+    let before = run_outcome(&orig, id, &args, 10_000);
+    assert!(before.result.is_ok(), "{before:?}");
+    check_refines(&before, &run_outcome(&m, id, &args, 10_000)).unwrap();
+}
+
+#[test]
+fn slot_merge_unscopes_a_destination_started_after_the_source_was_built() {
+    // `StorageLive(dst)` comes after the temporary is built: its writes now
+    // go to the destination before that start, which would scramble them.
+    let src = r#"
+func @f(i64) -> i64 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  lifetime_start ss0
+  store v0, v1
+  store v0, v1+8
+  v2 = stack_addr ss1
+  lifetime_start ss1
+  v3 = iconst.i64 16
+  memcpy v2, v1, v3
+  lifetime_end ss0
+  v4 = load.i64 v2+8
+  lifetime_end ss1
+  return v4
+}
+"#;
+    let m = passes(src, &["memcpyopt"]);
+    let t = text(&m, "f");
+    assert_not(&t, "memcpy");
+    assert_not(&t, "lifetime_start ss1");
+    assert_not(&t, "lifetime_end ss1");
+    check_runs(src, &m, &[("f", vec![Val::i64(5)]), ("f", vec![Val::i64(-1)])]);
+}
+
+#[test]
+fn copy_forwarding_reads_a_temporary_past_its_end_and_unscopes_it() {
+    // `x = move t; StorageDead(t)`: reads of `x` read `t`, which then has
+    // no markers (it would be dead there).
+    let src = r#"
+decl @clobber(i64, i64) import
+func @f(i64) -> i64 export {
+  ss0 = slot 64 align 8
+  ss1 = slot 64 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  v2 = iconst.i64 64
+  lifetime_start ss0
+  call @clobber(v1, v2)
+  v3 = stack_addr ss1
+  lifetime_start ss1
+  memcpy v3, v1, v2
+  lifetime_end ss0
+  v4 = load.i64 v3+8
+  lifetime_end ss1
+  return v4
+}
+"#;
+    let m = passes(src, &["memcpyopt"]);
+    let t = text(&m, "f");
+    assert!(t.contains("load.i64 v1+8"), "{t}");
+    assert_not(&t, "lifetime_start ss0");
+    assert_not(&t, "lifetime_end ss0");
+    check_runs(src, &m, &[("f", vec![Val::i64(5)])]);
+}
+
+#[test]
+fn build_in_place_reads_a_temporary_past_its_end_and_unscopes_it() {
+    // `Some(t)` with `StorageDead(t)` before the wrapper is moved out: the
+    // copy of `t` goes straight into the destination, past `t`'s end, and
+    // `t` loses its markers.
+    let src = r#"
+decl @clobber(i64, i64) import
+func @wrap(i64, i64) local {
+  noalias_args 0
+  ss0 = slot 64 align 8
+  ss1 = slot 72 align 8
+block0(v0: i64, v1: i64):
+  v2 = stack_addr ss0
+  v3 = iconst.i64 64
+  lifetime_start ss0
+  call @clobber(v2, v3)
+  v4 = stack_addr ss1
+  store v1, v4
+  v5 = iconst.i64 8
+  v6 = iadd v4, v5
+  memcpy v6, v2, v3
+  lifetime_end ss0
+  v7 = iconst.i64 72
+  memcpy v0, v4, v7
+  return
+}
+func @run(i64) -> i64 export {
+  ss0 = slot 72 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  call @wrap(v1, v0)
+  v2 = load.i64 v1
+  v3 = load.i64 v1+16
+  v4 = load.i64 v1+64
+  v5 = iadd v2, v3
+  v6 = iadd v5, v4
+  return v6
+}
+"#;
+    let m = passes(src, &["memcpyopt"]);
+    let t = text(&m, "wrap");
+    assert_eq!(count(&t, "memcpy"), 1, "{t}");
+    assert_not(&t, "lifetime_start ss0");
+    assert_not(&t, "lifetime_end ss0");
+    check_runs(src, &m, &[("run", vec![Val::i64(5)])]);
+}
+
+#[test]
+fn inlined_frames_get_scopes_and_merged_slots_lose_theirs() {
+    // Each inlined activation's slot lives from the call to its return.
+    let src = r#"
+decl @sink_mem(i64, i64) import
+decl @clobber(i64, i64) import
+func @stage(i64) -> i64 local {
+  ss0 = slot 64 align 8
+block0(v0: i64):
+  v1 = stack_addr ss0
+  store v0, v1
+  v2 = iconst.i64 64
+  call @clobber(v1, v2)
+  call @sink_mem(v1, v2)
+  v3 = load.i64 v1+8
+  return v3
+}
+func @hot(i64) -> i64 export {
+block0(v0: i64):
+  v1 = call @stage(v0)
+  v2 = call @stage(v1)
+  v3 = iadd v1, v2
+  return v3
+}
+"#;
+    let m = opt(src, OptLevel::O2, &[("hot", vec![Val::i64(3)])]);
+    let t = text(&m, "hot");
+    assert_not(&t, "call @stage");
+    assert_eq!(count(&t, "lifetime_start"), 2, "{t}");
+    assert_eq!(count(&t, "lifetime_end"), 2, "{t}");
+    // Two arms' slots that `tailmerge` makes one: neither keeps a scope.
+    let src = r#"
+decl @sink_mem(i64, i64) import
+func @f(i64) -> i64 export {
+  ss0 = slot 16 align 8
+  ss1 = slot 16 align 8
+block0(v0: i64):
+  v1 = iconst.i64 16
+  brif v0, block1, block2
+block1:
+  v2 = stack_addr ss0
+  lifetime_start ss0
+  store v0, v2
+  store v0, v2+8
+  call @sink_mem(v2, v1)
+  lifetime_end ss0
+  jump block3
+block2:
+  v3 = stack_addr ss1
+  lifetime_start ss1
+  store v0, v3
+  store v1, v3+8
+  call @sink_mem(v3, v1)
+  lifetime_end ss1
+  jump block3
+block3:
+  return v0
+}
+"#;
+    let m = passes(src, &["merge_tails"]);
+    let t = text(&m, "f");
+    assert_not(&t, "stack_addr ss1");
+    assert_not(&t, "lifetime_");
+    check_runs(src, &m, &[("f", vec![Val::i64(0)]), ("f", vec![Val::i64(3)])]);
 }

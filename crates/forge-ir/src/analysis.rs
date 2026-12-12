@@ -287,9 +287,26 @@ impl DomTree {
     /// [`DomTree::compute`] in the vectors of `old` (a tree that is no
     /// longer needed).
     pub fn compute_in(f: &Function, cfg: &Cfg, old: DomTree) -> DomTree {
+        Self::compute_with(f, cfg, None, old)
+    }
+
+    /// [`DomTree::compute_in`] given `rpo`, the [`reverse_postorder`] of
+    /// `f` and `cfg` already at hand: it is copied instead of walked again.
+    pub fn compute_in_from_rpo(f: &Function, cfg: &Cfg, rpo: &[Block], old: DomTree) -> DomTree {
+        Self::compute_with(f, cfg, Some(rpo), old)
+    }
+
+    fn compute_with(f: &Function, cfg: &Cfg, known_rpo: Option<&[Block]>, old: DomTree) -> DomTree {
         let n = f.blocks.len();
-        let DomTree { mut idom, mut rpo_index, rpo, children: BlockLists { mut start, mut data }, mut pre, mut post } = old;
-        let rpo = reverse_postorder_in(f, cfg, rpo);
+        let DomTree { mut idom, mut rpo_index, mut rpo, children: BlockLists { mut start, mut data }, mut pre, mut post } = old;
+        let rpo = match known_rpo {
+            Some(known) => {
+                rpo.clear();
+                rpo.extend_from_slice(known);
+                rpo
+            }
+            None => reverse_postorder_in(f, cfg, rpo),
+        };
         rpo_index.clear();
         rpo_index.resize(n, u32::MAX);
         for (i, &b) in rpo.iter().enumerate() {
@@ -633,7 +650,12 @@ mod tests {
                 f.append_inst(b, term);
             }
             let cfg = Cfg::compute(&f);
-            let info = LoopInfo::compute(&f, &cfg, &DomTree::compute(&f, &cfg));
+            let dt = DomTree::compute(&f, &cfg);
+            // A tree built on a known block order, in the vectors of another
+            // tree, is the one computed from scratch.
+            let rpo = reverse_postorder(&f, &cfg);
+            assert_eq!(DomTree::compute_in_from_rpo(&f, &cfg, &rpo, dt.clone()), dt);
+            let info = LoopInfo::compute(&f, &cfg, &dt);
             for (i, l) in info.loops.iter().enumerate() {
                 let parent = info.loops.iter().enumerate()
                     .filter(|(j, outer)| *j != i && outer.blocks.contains(&l.header))

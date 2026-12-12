@@ -80,8 +80,10 @@ A value is never an option: `--out-dir --dry-run` is refused. `--flag=<value>`
 passes a value that starts with `-`.
 
 targets:
-  macos-arm64, macos-x64, linux-x64 (musl), linux-arm64 (musl), linux-x64-gnu, linux-arm64-gnu,
-  windows-x64 (msvc), windows-gnu, wasm (wasm32-unknown-unknown), wasi (wasm32-wasip1),
+  macos-arm64, macos-x64, linux-x64 / linux-x64-musl (musl), linux-arm64 / linux-arm64-musl (musl),
+  linux-x64-gnu, linux-arm64-gnu,
+  windows / windows-x64 / windows-msvc (msvc), windows-gnu,
+  wasm / wasm32 (wasm32-unknown-unknown), wasi / wasip1 (wasm32-wasip1),
   wasip2 (wasm32-wasip2, a component),
   macos / linux / linux-musl / linux-gnu (the host's architecture), host,
   all-desktop (macos-arm64, macos-x64, linux-x64, linux-arm64, windows-x64)
@@ -158,7 +160,9 @@ fn resolve_spec(spec: &str, resolver: &Resolver) -> Result<Vec<String>, String> 
     }
     if let Some((_, os)) = HOST_ARCH_ALIASES.iter().find(|(alias, _)| *alias == lower) {
         let host = (resolver.host)();
-        let arch = if host.starts_with("aarch64") || host.starts_with("arm64") { "aarch64" } else { "x86_64" };
+        // The architecture is the first component of the host's triple:
+        // `aarch64`, `x86_64`, `i686`, `armv7`, `riscv64gc`...
+        let arch = host.split('-').next().filter(|arch| !arch.is_empty()).unwrap_or("x86_64");
         return Ok(vec![format!("{arch}-{os}")]);
     }
     if !name.is_empty() && (resolver.known)(name) {
@@ -181,6 +185,14 @@ struct Target {
     requested: String,
 }
 
+impl Target {
+    /// The target for what the archive depends on (its format, the `.exe` of
+    /// its binaries): what the target is, not what its file is called.
+    fn kind(&self) -> String {
+        target_kind(&self.triple, &self.label)
+    }
+}
+
 /// The name of a target in file names. `specs/board.json` is `board`: a
 /// path never goes into the name of an artifact.
 fn target_label(triple: &str) -> String {
@@ -188,6 +200,25 @@ fn target_label(triple: &str) -> String {
         return triple.to_string();
     }
     Path::new(triple).file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The target for what the archive depends on: the triple itself, or for a
+/// target specification what its file says (`llvm-target`, or `arch` and
+/// `os`), since the name of the file says nothing. A specification that does
+/// not say falls back to its label.
+fn target_kind(triple: &str, label: &str) -> String {
+    if !triple.ends_with(".json") {
+        return triple.to_string();
+    }
+    let spec = fs::read_to_string(triple).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    spec.and_then(|spec| {
+        spec.get("llvm-target").and_then(Value::as_str).map(str::to_string).or_else(|| {
+            let arch = spec.get("arch").and_then(Value::as_str)?;
+            let os = spec.get("os").and_then(Value::as_str)?;
+            Some(format!("{arch}-unknown-{os}"))
+        })
+    })
+    .unwrap_or_else(|| label.to_string())
 }
 
 /// The targets of lists like `macos-arm64,linux-x64`, each once, in the
@@ -214,8 +245,8 @@ fn resolve_targets(specs: &[String], resolver: &Resolver) -> Result<Vec<Target>,
     Ok(targets)
 }
 
-// What follows reads the target's label: the path of a specification says
-// nothing.
+// What follows reads the target itself: a triple, or for a specification
+// what its file says. The name of the file says nothing.
 
 fn is_windows(triple: &str) -> bool {
     triple.contains("-windows")
@@ -388,10 +419,14 @@ struct Config {
 fn parse_config(metadata: &Value) -> Result<Option<Config>, String> {
     let Some(table) = metadata.pointer("/forge/dist") else { return Ok(None) };
     let table = table.as_object().ok_or("metadata.forge.dist is not a table")?;
-    let strings = |key: &str, value: &Value| -> Result<Vec<String>, String> {
+    // A list in one string, the way the command line takes it: only
+    // `targets` has such a form. An include is a path, and a path can have
+    // a comma (an array is how several are written).
+    let strings = |key: &str, value: &Value, comma_list: bool| -> Result<Vec<String>, String> {
         let wrong = || format!("metadata.forge.dist: `{key}` is not a list of strings");
         match value {
-            Value::String(list) => Ok(list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()),
+            Value::String(list) if comma_list => Ok(list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()),
+            Value::String(one) => Ok(if one.is_empty() { Vec::new() } else { vec![one.clone()] }),
             Value::Array(items) => items.iter().map(|item| item.as_str().map(str::to_string).ok_or_else(wrong)).collect(),
             _ => Err(wrong()),
         }
@@ -399,8 +434,8 @@ fn parse_config(metadata: &Value) -> Result<Option<Config>, String> {
     let mut config = Config::default();
     for (key, value) in table {
         match key.as_str() {
-            "targets" => config.targets = strings(key, value)?,
-            "include" => config.include = strings(key, value)?,
+            "targets" => config.targets = strings(key, value, true)?,
+            "include" => config.include = strings(key, value, false)?,
             "format" => config.format = Some(parse_format(value.as_str().ok_or("metadata.forge.dist: `format` is not a string")?)?),
             "out-dir" => config.out_dir = Some(value.as_str().ok_or("metadata.forge.dist: `out-dir` is not a string")?.to_string()),
             "strip" => config.strip = Some(value.as_bool().ok_or("metadata.forge.dist: `strip` is not true or false")?),
@@ -683,7 +718,7 @@ fn products(project: &Project, bins: &[String], target: &Target) -> Result<Vec<P
     if !project.bins.is_empty() {
         return Ok(of(&project.bins, Kind::Bin, true));
     }
-    if is_wasm(&target.label) && !project.cdylibs.is_empty() {
+    if is_wasm(&target.kind()) && !project.cdylibs.is_empty() {
         return Ok(of(&project.cdylibs, Kind::Cdylib, false));
     }
     Err(format!("package `{}` has no binary target to pack for {} (--package names another member of the workspace)", project.name, target.triple))
@@ -771,6 +806,7 @@ impl Plan {
         };
         let mut written: BTreeMap<String, String> = BTreeMap::new();
         for target in targets {
+            let kind = target.kind();
             let packed = products(project, &opts.bins, &target)?;
             let Target { triple, label, requested } = target;
             name_component("target", &label)?;
@@ -780,10 +816,10 @@ impl Plan {
                     plan.bins.push(name.clone());
                 }
             }
-            let format = format.for_target(&label);
+            let format = format.for_target(&kind);
             let stem = |name: &str| format!("{name}-{}-{label}", plan.version);
             let outputs: Vec<String> = match format {
-                Format::Raw => packed.iter().map(|p| stem(&p.name) + exe_suffix(&label)).collect(),
+                Format::Raw => packed.iter().map(|p| stem(&p.name) + exe_suffix(&kind)).collect(),
                 format => vec![format!("{}.{}", stem(&plan.name), format.name())],
             };
             for output in &outputs {
@@ -796,7 +832,7 @@ impl Plan {
             }
             if format != Format::Raw {
                 for product in &packed {
-                    let file = format!("{}{}", product.name, exe_suffix(&label));
+                    let file = format!("{}{}", product.name, exe_suffix(&kind));
                     if let Some(doc) = plan.docs.iter().find(|d| d.name.eq_ignore_ascii_case(&file)) {
                         return Err(format!("{}: `{}` is the name of a binary of the archive for {triple}: it cannot be packed next to it", doc.path.display(), doc.name));
                     }
@@ -962,10 +998,14 @@ fn pax_record(key: &str, value: &str) -> Vec<u8> {
     }
 }
 
+/// The largest time a ustar header holds: its 12-byte time field is 11
+/// octal digits (2242-03-16 12:56:31 UTC).
+const USTAR_MAX_TIME: u64 = (1 << 33) - 1;
+
 /// A ustar archive: no owner, one time stamp. A path ustar has no room for
-/// (a file name over 100 bytes, or directories over 155) is in a PAX
-/// extended header in front of its entry, which GNU tar, bsdtar and the
-/// others read.
+/// (a file name over 100 bytes, or directories over 155), or a time past what
+/// its octal field holds, is in a PAX extended header in front of its entry,
+/// which GNU tar, bsdtar and the others read.
 fn tar(entries: &[Entry], mtime: u64) -> Result<Vec<u8>, String> {
     /// `value` in octal, in all of the field but its last byte (a NUL).
     fn octal(field: &mut [u8], value: u64) -> Option<()> {
@@ -993,22 +1033,32 @@ fn tar(entries: &[Entry], mtime: u64) -> Result<Vec<u8>, String> {
         out.resize(out.len().next_multiple_of(512), 0);
         Some(())
     }
+    // A time past the 11 octal digits of a header's field (SOURCE_DATE_EPOCH
+    // is any u64) stays exact in a PAX record; the header keeps the largest
+    // time it holds, as GNU tar writes it.
+    let header_time = mtime.min(USTAR_MAX_TIME);
+    let time_record = (header_time != mtime).then(|| pax_record("mtime", &mtime.to_string()));
     let mut out = Vec::new();
     for entry in entries {
         let path = if entry.dir { format!("{}/", entry.path) } else { entry.path.clone() };
         let too_large = || format!("{path}: too large for a tar archive");
-        let split = match split_tar_path(&path) {
-            Some(split) => split,
-            None => {
-                // The whole path, then what fits of it for a tar that does
-                // not read PAX.
-                let base = entry.path.rsplit('/').next().unwrap_or_default();
-                let name = format!("PaxHeaders/{}", cut(base, 100 - "PaxHeaders/".len()));
-                member(&mut out, ("", &name), b'x', 0o644, &pax_record("path", &path), mtime).ok_or_else(too_large)?;
-                ("", cut(&path, 100))
-            }
-        };
-        member(&mut out, split, if entry.dir { b'5' } else { b'0' }, entry.mode, &entry.data, mtime).ok_or_else(too_large)?;
+        let split = split_tar_path(&path);
+        let mut records = Vec::new();
+        if split.is_none() {
+            records.extend_from_slice(&pax_record("path", &path));
+        }
+        if let Some(record) = &time_record {
+            records.extend_from_slice(record);
+        }
+        if !records.is_empty() {
+            let base = entry.path.rsplit('/').next().unwrap_or_default();
+            let name = format!("PaxHeaders/{}", cut(base, 100 - "PaxHeaders/".len()));
+            member(&mut out, ("", &name), b'x', 0o644, &records, header_time).ok_or_else(too_large)?;
+        }
+        // The whole path, then what fits of it for a tar that does not read
+        // PAX.
+        let split = split.unwrap_or(("", cut(&path, 100)));
+        member(&mut out, split, if entry.dir { b'5' } else { b'0' }, entry.mode, &entry.data, header_time).ok_or_else(too_large)?;
     }
     out.resize(out.len() + 1024, 0);
     Ok(out)
@@ -1035,15 +1085,21 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + (month <= 2) as i64, month, day)
 }
 
-/// The time and date of a zip entry (UTC), which start in 1980.
+/// The first and last time stamp a zip entry holds (UTC): 1980-01-01
+/// 00:00:00 and 2107-12-31 23:59:58, the ends of its seven bits of years from
+/// 1980 and its seconds in twos.
+const ZIP_FIRST: u64 = 315_532_800;
+const ZIP_LAST: u64 = 4_354_819_198;
+
+/// The time and date of a zip entry (UTC), which start in 1980 and end in
+/// 2107: a time stamp outside is clamped to the range, as reproducible builds
+/// clamp to what the format holds.
 fn dos_time(epoch: u64) -> (u16, u16) {
+    let epoch = epoch.clamp(ZIP_FIRST, ZIP_LAST);
     let (year, month, day) = civil_from_days((epoch / 86_400) as i64);
-    if year < 1980 {
-        return (0, 1 << 5 | 1);
-    }
     let secs = epoch % 86_400;
     let time = (secs / 3600) << 11 | (secs % 3600 / 60) << 5 | (secs % 60 / 2);
-    (time as u16, (((year - 1980).min(127) as u32) << 9 | month << 5 | day) as u16)
+    (time as u16, (((year - 1980) as u32) << 9 | month << 5 | day) as u16)
 }
 
 const NO_ZIP64: &str = "it would need ZIP64, which forge dist does not write: use --format tar.gz";
@@ -1444,7 +1500,7 @@ fn dist_target(plan: &Plan, target: &TargetPlan, forge: &Path, stripper: &Stripp
         let hint = if target.std_missing { format!("; the toolchain has no standard library for it: rustup target add {}", target.triple) } else { String::new() };
         return Err(format!("build failed ({code}){hint}"));
     }
-    let built = built_products(&messages, &plan.manifest, &target.products, exe_suffix(&target.label))?;
+    let built = built_products(&messages, &plan.manifest, &target.products, exe_suffix(&target_kind(&target.triple, &target.label)))?;
     let mut files = Vec::new();
     for (i, path) in &built {
         let read = || fs::read(path).map_err(|e| format!("{}: {e}", path.display()));
@@ -1811,6 +1867,18 @@ mod tests {
     }
 
     #[test]
+    fn the_help_names_every_target() {
+        // A name resolve_spec takes and --help does not show is a name only
+        // the source knows: `windows` is MSVC, not the GNU target a Windows
+        // user with MinGW might expect.
+        let named = |name: &str| HELP.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).any(|word| word == name);
+        for name in ALIASES.iter().map(|(alias, _)| *alias).chain(HOST_ARCH_ALIASES.iter().map(|(alias, _)| *alias)) {
+            assert!(named(name), "`{name}` is a target name but not in --help");
+        }
+        assert!(named("host"));
+    }
+
+    #[test]
     fn aliases_without_an_architecture_take_the_host_s() {
         assert_eq!(on(ARM_MAC, &["host"]).unwrap(), [ARM_MAC]);
         assert_eq!(on(ARM_MAC, &["linux-musl"]).unwrap(), ["aarch64-unknown-linux-musl"]);
@@ -1819,6 +1887,13 @@ mod tests {
         assert_eq!(on(ARM_MAC, &["macos"]).unwrap(), [ARM_MAC]);
         assert_eq!(on("x86_64-unknown-linux-gnu", &["linux-musl"]).unwrap(), ["x86_64-unknown-linux-musl"]);
         assert_eq!(on("x86_64-pc-windows-msvc", &["macos"]).unwrap(), ["x86_64-apple-darwin"]);
+        // The host's architecture, whichever it is: not only the two with a
+        // Forge backend.
+        for host in ["i686-unknown-linux-gnu", "armv7-unknown-linux-gnueabihf", "powerpc64le-unknown-linux-gnu"] {
+            let arch = host.split('-').next().unwrap();
+            assert_eq!(on(host, &["linux"]).unwrap(), [format!("{arch}-unknown-linux-musl")], "{host}");
+            assert_eq!(on(host, &["macos"]).unwrap(), [format!("{arch}-apple-darwin")], "{host}");
+        }
     }
 
     #[test]
@@ -1881,6 +1956,36 @@ mod tests {
         let err = plan(&format!("{board},{other}")).unwrap_err();
         assert!(err.contains("would both write `demo-1.0.0-board.tar.gz`"), "{err}");
         assert!(plan(&dots).unwrap_err().contains("cannot be the target in a file name"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_target_specification_is_read_for_the_archive_it_gets() {
+        let dir = crate::store::test_dir("dist-spec-kind");
+        fs::create_dir_all(&dir).unwrap();
+        let spec = |name: &str, json: &str| {
+            fs::write(dir.join(name), json).unwrap();
+            dir.join(name).display().to_string()
+        };
+        let win = spec("win.json", "{\"llvm-target\":\"x86_64-pc-windows-msvc\"}");
+        let wasm = spec("wasm.json", "{\"arch\":\"wasm32\",\"os\":\"unknown\"}");
+        // A specification that does not say keeps being read by its name.
+        let quiet = spec("wasm32-quiet.json", "{}");
+        let project = Project { name: "demo".into(), version: "1.0.0".into(), bins: strings(&["demo"]), ..Project::default() };
+        let resolver = Resolver { host: &|| ARM_MAC.to_string(), known: &|triple| known(triple) || Path::new(triple).is_file() };
+        let planned = |targets: &str| {
+            Plan::new(&parse_opts(&strings(&["--targets", targets])).unwrap(), &project, Path::new("/work"), &resolver, &|_| true).unwrap()
+        };
+        // The archive follows the target, not what its file is called.
+        let windows = planned(&win);
+        assert_eq!(windows.targets[0].format, Format::Zip);
+        assert_eq!(windows.targets[0].outputs, ["demo-1.0.0-win.zip"]);
+        let web = planned(&wasm);
+        assert_eq!(web.targets[0].format, Format::Raw);
+        assert_eq!(web.targets[0].outputs, ["demo-1.0.0-wasm.wasm"]);
+        let silent = planned(&quiet);
+        assert_eq!(silent.targets[0].format, Format::Raw);
+        assert_eq!(silent.targets[0].outputs, ["demo-1.0.0-wasm32-quiet.wasm"]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2019,6 +2124,11 @@ mod tests {
         // A list in one string, the way the command line takes it.
         let one = parse_config(&json!({ "forge": { "dist": { "targets": "macos-arm64, linux-x64" } } })).unwrap().unwrap();
         assert_eq!(one.targets, ["macos-arm64", "linux-x64"]);
+        // An include stays one path: a comma is a character of a file name.
+        for include in [json!("NOTES,extra.md"), json!(["NOTES,extra.md"])] {
+            let inc = parse_config(&json!({ "forge": { "dist": { "include": include } } })).unwrap().unwrap();
+            assert_eq!(inc.include, ["NOTES,extra.md"]);
+        }
         assert_eq!(parse_config(&json!({ "forge": { "dist": {} } })).unwrap(), Some(Config::default()));
         for none in [Value::Null, json!({}), json!({ "forge": {} }), json!({ "docs": { "rs": {} } })] {
             assert_eq!(parse_config(&none).unwrap(), None);
@@ -2319,6 +2429,19 @@ mod tests {
         assert_eq!(dos_time(0), (0, 1 << 5 | 1));
     }
 
+    #[test]
+    fn dos_times_clamp_to_the_zip_range() {
+        // 2108 is a leap year and 2107 is not: clamping only the year names a
+        // 29 February that never was.
+        let (_, date) = dos_time(4_359_916_800); // 2108-02-29 00:00:00 UTC
+        assert_eq!(((date >> 9) + 1980, date >> 5 & 15, date & 31), (2107, 12, 31));
+        // Zip holds 1980-01-01 00:00:00 to 2107-12-31 23:59:58: seven bits of
+        // years from 1980, five of days, and seconds in twos.
+        let last = 4_354_819_198;
+        assert_eq!(dos_time(last), (23 << 11 | 59 << 5 | 29, 127 << 9 | 12 << 5 | 31));
+        assert_eq!(dos_time(u64::MAX), dos_time(last));
+    }
+
     fn entries() -> Vec<Entry> {
         let binary: Vec<u8> = (0..70_000u32).flat_map(|i| ((i % 251) * (i % 13)).to_le_bytes()).collect();
         vec![
@@ -2334,7 +2457,7 @@ mod tests {
     fn read_tar(tar: &[u8]) -> Vec<(String, u8, u64, u64, Vec<u8>)> {
         let text = |field: &[u8]| String::from_utf8(field.iter().copied().take_while(|b| *b != 0).collect()).unwrap();
         let number = |field: &[u8]| u64::from_str_radix(text(field).trim(), 8).unwrap();
-        let (mut at, mut found, mut pax_path) = (0, Vec::new(), None);
+        let (mut at, mut found, mut pax_path, mut pax_time) = (0, Vec::new(), None, None);
         while tar[at..at + 512].iter().any(|b| *b != 0) {
             let header = &tar[at..at + 512];
             assert_eq!(&header[257..265], b"ustar\x0000");
@@ -2346,19 +2469,29 @@ mod tests {
             let data = tar[at + 512..at + 512 + size].to_vec();
             at += 512 + size.next_multiple_of(512);
             if header[156] == b'x' {
-                // One record: its length, which counts all of it.
-                let record = String::from_utf8(data).unwrap();
-                let (len, rest) = record.split_once(' ').unwrap();
-                assert_eq!(len.parse::<usize>().unwrap(), record.len(), "{record}");
+                // Records: each starts with its length, which counts all of it.
                 assert!(name.starts_with("PaxHeaders/") && name.len() <= 100, "{name}");
-                pax_path = Some(rest.strip_prefix("path=").unwrap().strip_suffix('\n').unwrap().to_string());
+                let mut rest = String::from_utf8(data).unwrap();
+                while !rest.is_empty() {
+                    let (len, _) = rest.split_once(' ').unwrap();
+                    let len: usize = len.parse().unwrap();
+                    let record = rest[..len].to_string();
+                    let body = record.split_once(' ').unwrap().1.strip_suffix('\n').unwrap();
+                    match body.split_once('=').unwrap() {
+                        ("path", value) => pax_path = Some(value.to_string()),
+                        ("mtime", value) => pax_time = Some(value.parse().unwrap()),
+                        (key, _) => panic!("unexpected PAX record {key}"),
+                    }
+                    rest = rest[len..].to_string();
+                }
                 continue;
             }
             let short = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
             let path = pax_path.take().inspect(|long: &String| assert!(long.starts_with(&short), "{short}")).unwrap_or(short);
-            found.push((path, header[156], number(&header[100..108]), number(&header[136..148]), data));
+            let mtime = pax_time.take().unwrap_or_else(|| number(&header[136..148]));
+            found.push((path, header[156], number(&header[100..108]), mtime, data));
         }
-        assert!(pax_path.is_none(), "a PAX header without its entry");
+        assert!(pax_path.is_none() && pax_time.is_none(), "a PAX header without its entry");
         assert!(tar[at..].len() >= 1024 && tar[at..].iter().all(|b| *b == 0), "two empty blocks at the end");
         found
     }
@@ -2472,6 +2605,40 @@ mod tests {
             assert_eq!(fs::read(dir.join(&deep)).unwrap(), b"deep");
             assert_eq!(fs::read(dir.join(&accents)).unwrap(), b"accents");
             assert!(dir.join(&long_dir).is_dir());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A time ustar cannot hold (its 11 octal digits end at 2242) stays
+    /// exact in a PAX record, as GNU tar writes it.
+    #[test]
+    fn tar_times_past_ustar_are_in_a_pax_header() {
+        assert_eq!(USTAR_MAX_TIME, 8_589_934_591);
+        // The largest time ustar holds, like an ordinary one, needs no PAX
+        // header: the archive is the same size whatever the time is.
+        assert_eq!(tar(&entries(), USTAR_MAX_TIME).unwrap().len(), tar(&entries(), 1).unwrap().len());
+        // One second later, and the largest u64: a PAX record, exact.
+        for late in [1 << 33, u64::MAX] {
+            let archive = tar(&entries(), late).unwrap();
+            assert_eq!(archive, tar(&entries(), late).unwrap());
+            let read = read_tar(&archive);
+            assert_eq!(read.len(), 4);
+            assert!(read.iter().all(|e| e.3 == late), "{read:?}");
+            // The headers keep the largest time they hold, the record the real one.
+            for block in archive.chunks(512).filter(|b| &b[257..265] == b"ustar\x0000") {
+                let field = String::from_utf8(block[136..147].to_vec()).unwrap();
+                assert_eq!(u64::from_str_radix(&field, 8).unwrap(), USTAR_MAX_TIME);
+            }
+        }
+        // The system's tar reads the time.
+        let late = 1 << 33;
+        let dir = crate::store::test_dir("dist-pax-time");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.tar"), tar(&entries(), late).unwrap()).unwrap();
+        if system(&dir, "tar", &["-xf", "a.tar"]).is_some() {
+            let stamp = fs::metadata(dir.join("demo-1.0.0-x/EMPTY")).unwrap().modified().unwrap();
+            assert_eq!(stamp, std::time::UNIX_EPOCH + std::time::Duration::from_secs(late));
         }
         let _ = fs::remove_dir_all(&dir);
     }

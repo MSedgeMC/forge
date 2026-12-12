@@ -18,7 +18,9 @@
 //!   around a large `value`, `Some(x)`, `Ok(x)`: the value is copied into
 //!   the temporary, a header is stored next to it, and the whole is copied
 //!   out). It moves to the final copy like the stores. A copy reads its
-//!   source there when nothing on the way can write that source.
+//!   source there when nothing on the way can write that source. A store
+//!   to bytes of the slot outside the copy (the count that an array builder
+//!   keeps next to its elements) is read by nothing and is removed.
 //! * **Slot merging.** A temporary slot `S` that is written, then copied
 //!   whole into a range of another slot `D` (`memcpy D+k, S, n`), and not
 //!   used again, is that range of `D` from the start when nothing reads or
@@ -133,9 +135,17 @@ struct Fact {
     src_loc: Loc,
     /// ...which starts at this address value.
     src: Value,
+    /// The source's slot, when a lifetime marker of it came since the
+    /// copy: reading the source past it needs the slot unscoped.
+    unscope: Option<StackSlot>,
 }
 
 const MAX_FACTS: usize = 16;
+
+/// All of slot `s`.
+fn whole_slot(f: &Function, s: StackSlot) -> Loc {
+    Loc { base: Base::Slot(s), off: 0, size: u64::from(f.slots[s.index()].size) }
+}
 
 fn const_len(f: &Function, v: Value) -> Option<u64> {
     iconst_of(f, v).map(|(_, k)| k as u64).filter(|&n| n > 0 && n < (1 << 30))
@@ -146,6 +156,14 @@ fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) ->
     let rpo = ana.rpo();
     let mut end_facts: Vec<SmallVec<[Fact; 4]>> = vec![SmallVec::new(); f.blocks.len()];
     let mut changed = false;
+    let mut unscope: SmallVec<[StackSlot; 4]> = SmallVec::new();
+    let mut used = |fa: &Fact| {
+        if let Some(s) = fa.unscope
+            && !unscope.contains(&s)
+        {
+            unscope.push(s);
+        }
+    };
     for &b in rpo {
         let preds = cfg.preds(b);
         let mut facts: SmallVec<[Fact; 4]> = match preds {
@@ -173,6 +191,7 @@ fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) ->
                                 flags = flags.without(MemFlags::NOTRAP);
                             }
                             f.insts[i.index()] = InstData::Load { ty, flags, addr: fa.src, offset: k };
+                            used(fa);
                             changed = true;
                         }
                     }
@@ -193,6 +212,7 @@ fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) ->
                             let k = sl.off - fa.dst.off;
                             let nsl = Loc { base: fa.src_loc.base, off: fa.src_loc.off + k, size: len };
                             if !alias.may_alias(&dl, &nsl) || dl == nsl {
+                                used(&fa);
                                 let ns = if k == 0 {
                                     fa.src
                                 } else {
@@ -228,7 +248,7 @@ fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) ->
                             if facts.len() == MAX_FACTS {
                                 facts.remove(0);
                             }
-                            facts.push(Fact { dst: dl, src_loc: sl, src: s });
+                            facts.push(Fact { dst: dl, src_loc: sl, src: s, unscope: None });
                         }
                     }
                 }
@@ -238,6 +258,23 @@ fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) ->
                     } else {
                         facts.retain(|fa| !alias.call_may_touch(&fa.dst) && !alias.call_may_touch(&fa.src_loc));
                     }
+                }
+                // A marker ends what its slot held. A copy into it is gone;
+                // a copy out of it still holds what the slot did, which the
+                // slot keeps when it has no markers (`x = move t;
+                // StorageDead(t)`, then reads of `x` read `t`).
+                InstData::Lifetime { slot, .. } => {
+                    let wl = whole_slot(f, slot);
+                    facts.retain(|fa| {
+                        if alias.may_alias(&fa.dst, &wl) {
+                            return false;
+                        }
+                        if fa.src_loc.base == Base::Slot(slot) {
+                            fa.unscope = Some(slot);
+                            return true;
+                        }
+                        !alias.may_alias(&fa.src_loc, &wl)
+                    });
                 }
                 // A synchronizing atomic (an acquire load, a fence) may make
                 // the writes of another thread visible: what the copy holds need
@@ -250,6 +287,9 @@ fn forward(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analyses) ->
         if !facts.is_empty() {
             end_facts[b.index()] = facts;
         }
+    }
+    if !unscope.is_empty() {
+        crate::util::drop_lifetimes_where(f, |s| unscope.contains(&s));
     }
     changed
 }
@@ -271,6 +311,7 @@ fn source_kept(
     src: &Loc,
     from: (Block, usize),
     to: (Block, usize),
+    crosses_own_marker: &std::cell::Cell<bool>,
 ) -> bool {
     let clobbers = |i: Inst| -> bool {
         match *f.inst(i) {
@@ -287,6 +328,14 @@ fn source_kept(
                     alias.call_may_touch(src)
                 }
             }
+            // Past a marker of the source's own slot (the temporary that
+            // dies right after it is moved), the source still holds its
+            // bytes once the caller unscopes it.
+            InstData::Lifetime { slot: x, .. } if src.base == Base::Slot(x) => {
+                crosses_own_marker.set(true);
+                false
+            }
+            InstData::Lifetime { slot: x, .. } => x != slot && alias.may_alias(&whole_slot(f, x), src),
             ref d => d.writes_memory() || d.is_sync_barrier(),
         }
     };
@@ -393,6 +442,8 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
     let mut changed = false;
     let mut fresh: Option<AliasInfo> = None;
     let mut fresh_stale = false;
+    // Sources read past their own lifetime markers by a committed rewrite.
+    let mut unscope: SmallVec<[StackSlot; 4]> = SmallVec::new();
     for s in 0..ns {
         if bad.contains(s) {
             continue;
@@ -417,7 +468,11 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
         // `d` directly: the same bytes at the same moment as the copy. (A
         // copy in a loop whose slot was filled before it repeats the
         // stores on every turn, with the same values.)
+        // A store to bytes of the slot that the copy leaves behind is read
+        // by nothing (the count of the elements written so far, next to
+        // the array that is moved out of its builder): it goes.
         let mut stores: Vec<(u32, usize, Inst, Block)> = Vec::new();
+        let mut unread: SmallVec<[(Inst, Block); 2]> = SmallVec::new();
         let mut ok = true;
         for &ob in &f.layout {
             for (k, &i) in f.block_insts(ob).iter().enumerate() {
@@ -428,6 +483,8 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
                     let before = if ob == b { k < mpos } else { dt.is_reachable(ob) && dt.dominates(ob, b) };
                     if before && sl.covers(&l) {
                         stores.push((dt.rpo_index[ob.index()], k, i, ob));
+                    } else if matches!(sl.base, Base::Slot(_)) && l.base == sl.base && !l.overlaps(&sl, f.ptr_32) {
+                        unread.push((i, ob));
                     } else {
                         ok = false;
                     }
@@ -439,6 +496,7 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
         }
         // The bulk write and its offset in the destination.
         let mut bulk_write: Option<(Inst, i64)> = None;
+        let mut crossed: Option<StackSlot> = None;
         if let Some((ob, mi)) = bulk_in[s] {
             let Some(k) = f.block_insts(ob).iter().position(|&x| x == mi) else { continue };
             let InstData::MemOp { kind, args: [md, ms, mn] } = *f.inst(mi) else { continue };
@@ -458,10 +516,16 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
                 } else {
                     alias
                 };
+                let crosses = std::cell::Cell::new(false);
                 if alias.may_alias(&dl, &src_loc)
-                    || !source_kept(f, cx, alias, &ana.cfg, &slot_of, StackSlot(s as u32), &src_loc, (ob, k), (b, mpos))
+                    || !source_kept(f, cx, alias, &ana.cfg, &slot_of, StackSlot(s as u32), &src_loc, (ob, k), (b, mpos), &crosses)
                 {
                     continue;
+                }
+                if crosses.get()
+                    && let Base::Slot(x) = src_loc.base
+                {
+                    crossed = Some(x);
                 }
             }
             stores.push((dt.rpo_index[ob.index()], k, mi, ob));
@@ -472,6 +536,9 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
             // (`[MaybeUninit::uninit(); N]` moved into the struct that holds
             // it: the 4 KB of stack scratch of every stable sort).
             f.blocks[b.index()].insts.retain(|&x| x != mc);
+            for &(i, ob) in &unread {
+                f.blocks[ob.index()].insts.retain(|&x| x != i);
+            }
             changed = true;
             fresh = None;
             fresh_stale = true;
@@ -493,7 +560,7 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
         if new.len() != stores.len() {
             continue;
         }
-        for &(_, _, i, ob) in &stores {
+        for (i, ob) in stores.iter().map(|&(_, _, i, ob)| (i, ob)).chain(unread.iter().copied()) {
             f.blocks[ob.index()].insts.retain(|&x| x != i);
         }
         let mut order: Vec<Inst> = Vec::with_capacity(new.len() + 2);
@@ -517,9 +584,13 @@ fn build_in_place(f: &mut Function, cx: &PassCtx, alias: &AliasInfo, ana: &Analy
         }
         let pos = f.block_insts(b).iter().position(|&x| x == mc).unwrap();
         f.blocks[b.index()].insts.splice(pos..pos + 1, order);
+        unscope.extend(crossed);
         changed = true;
         fresh = None;
         fresh_stale = true;
+    }
+    if !unscope.is_empty() {
+        crate::util::drop_lifetimes_where(f, |s| unscope.contains(&s));
     }
     changed
 }
@@ -547,7 +618,7 @@ fn narrow_copies(f: &mut Function, escaped: &BitSet, slots: &[StackSlot]) -> boo
     // Per slot, the byte ranges written anywhere in the function; `None`
     // when a write has no constant place or size. (The address of a slot
     // that does not escape is only used by this function's accesses.)
-    let mut written: Vec<Option<Vec<(i64, i64)>>> = vec![Some(Vec::new()); f.slots.len()];
+    let mut written: Vec<Option<Vec<(i128, i128)>>> = vec![Some(Vec::new()); f.slots.len()];
     let mut copies: Vec<(Block, Inst)> = Vec::new();
     for &b in &f.layout {
         for &i in f.block_insts(b) {
@@ -577,7 +648,7 @@ fn narrow_copies(f: &mut Function, escaped: &BitSet, slots: &[StackSlot]) -> boo
             match (decompose(f, addr, offset), size) {
                 ((Base::Slot(x), off), Some(n)) if x == s => {
                     if let Some(w) = &mut written[s.index()] {
-                        w.push((off, off + n as i64));
+                        w.push((i128::from(off), i128::from(off) + i128::from(n)));
                     }
                 }
                 _ => written[s.index()] = None,
@@ -594,8 +665,17 @@ fn narrow_copies(f: &mut Function, escaped: &BitSet, slots: &[StackSlot]) -> boo
         if x != s {
             continue;
         }
-        // The written bytes of the copied range, from its start.
-        let mut parts: Vec<(i64, i64)> = w.iter().map(|&(a, e)| (a.max(k) - k, e.min(k + len) - k)).filter(|&(a, e)| a < e).collect();
+        // The written bytes of the copied range, from its start. i128: a
+        // derived address may sit near either end of i64, outside the slot.
+        let (start, end) = (i128::from(k), i128::from(k) + i128::from(len));
+        let mut parts: Vec<(i64, i64)> = w
+            .iter()
+            .filter_map(|&(a, e)| {
+                let a = a.clamp(start, end) - start;
+                let e = e.clamp(start, end) - start;
+                (a < e).then_some((a as i64, e as i64))
+            })
+            .collect();
         parts.sort_unstable();
         let mut merged: SmallVec<[(i64, i64); 4]> = SmallVec::new();
         for (a, e) in parts {
@@ -673,6 +753,8 @@ fn touches_slot(f: &Function, i: Inst, ds: StackSlot, dl: &Loc, d_escaped: bool)
             hit(loc(f, d, 0, len)) || (kind != MemOpKind::Set && hit(loc(f, s, 0, len)))
         }
         InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } | InstData::Return { .. } | InstData::Trap { .. } | InstData::Invoke { .. } => false,
+        // Accesses nothing; [`merge_scan`] looks at the destination's own.
+        InstData::Lifetime { .. } => false,
         ref d if d.is_pure() => false,
         _ => {
             // A call that is given the slot, an atomic access to it.
@@ -800,6 +882,7 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
     let mut placed: rustc_hash::FxHashMap<Inst, SmallVec<[Inst; 2]>> = rustc_hash::FxHashMap::default();
     let mut touched_blocks: Vec<Block> = Vec::new();
     let mut seen_blocks = BitSet::new(f.blocks.len());
+    let mut unscope: SmallVec<[StackSlot; 2]> = SmallVec::new();
     'cand: for &(b, mpos, mc) in &cands {
         let InstData::MemOp { args: [d, src, n], .. } = *f.inst(mc) else { unreachable!() };
         let len = const_len(f, n).unwrap();
@@ -869,7 +952,8 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
         }
         // What each access becomes; reads must see bytes written before
         // them on the chain (not what an earlier run of the chain left).
-        let rel = |l: &Loc| i32::try_from(dl.off + (l.off - sl.off)).ok();
+        // i128: a derived address may sit near either end of i64.
+        let rel = |l: &Loc| i32::try_from(i128::from(dl.off) + (i128::from(l.off) - i128::from(sl.off))).ok();
         // The other operand of a copy into or out of the source.
         let other_ok = |l: Loc| match l.base {
             Base::Slot(x) => x != ss && !(x == ds && l.overlaps(&dl, f.ptr_32)),
@@ -926,7 +1010,11 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
             }
         }
         // Nothing else reads or writes the destination range from the
-        // first access to the copy...
+        // first access to the copy... A marker of the destination there
+        // (its `lifetime_start` after the source was built, the usual
+        // order) would come between the accesses that now write it and the
+        // copy: the destination is made unscoped instead.
+        let mut unscope_dst = false;
         let mut next = 0;
         for ci in first_ci..=last {
             let insts = f.block_insts(chain[ci]);
@@ -937,6 +1025,7 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
                     next += 1;
                     continue;
                 }
+                unscope_dst |= matches!(*f.inst(i), InstData::Lifetime { slot, .. } if slot == ds);
                 if touches_slot(f, i, ds, &dl, d_escaped) {
                     continue 'cand;
                 }
@@ -1006,6 +1095,9 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
         removed.push(mc);
         dirty.insert(ss.index());
         dirty.insert(ds.index());
+        if unscope_dst {
+            unscope.push(ds);
+        }
         for &(ci, _, _) in &accs {
             if !touched_blocks.contains(&chain[ci]) {
                 touched_blocks.push(chain[ci]);
@@ -1031,6 +1123,9 @@ fn merge_scan(f: &mut Function, untouched: bool) -> bool {
             new.push(i);
         }
         f.blocks[b.index()].insts = new;
+    }
+    if !unscope.is_empty() {
+        crate::util::drop_lifetimes_where(f, |s| unscope.contains(&s));
     }
     true
 }
@@ -1102,6 +1197,47 @@ block0(byte: i8, path: i64):
                 assert!(before.result.is_ok());
                 check_refines(&before, &run_outcome(&optimized, driver, &args, 1000)).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn a_store_the_copy_leaves_behind_goes_and_the_slot_is_built_in_place() {
+        // `[x; 64]` in its builder, next to the count of elements written.
+        let builder = FILL
+            .replace("middle = stack_addr ss0+8", "middle = stack_addr ss0")
+            .replace("  store marker, tmp\n", "")
+            .replace("  store marker, tmp+8\n", "")
+            .replace("size = iconst.i64 80", "size = iconst.i64 64");
+        let counts = |m: &Module| {
+            let f = m.body(m.decls.func_by_name("fill").unwrap()).unwrap();
+            let n = |op| f.layout_insts().filter(|&(_, i)| f.inst(i).opcode_name() == op).count();
+            (n("memset"), n("memcpy"), n("store"))
+        };
+        let same = |original: &Module, optimized: &Module| {
+            let driver = original.decls.func_by_name("drive").unwrap();
+            for path in [0, 1] {
+                let args = [Val::new(Type::I8, 0x6b), Val::i64(path)];
+                let before = run_outcome(original, driver, &args, 1000);
+                assert!(before.result.is_ok());
+                check_refines(&before, &run_outcome(optimized, driver, &args, 1000)).unwrap();
+            }
+        };
+        let (original, optimized, changed) = optimize(&builder);
+        assert!(changed);
+        // The fill writes `out`; the store to `tmp+72` is gone with the slot.
+        assert_eq!(counts(&optimized), (1, 0, 1));
+        same(&original, &optimized);
+        // Stores only: the one in the copy moves, the other goes.
+        let stores = builder.replace("  memset middle, byte, len\n", "  store marker, tmp+8\n");
+        let (original, optimized, changed) = optimize(&stores);
+        assert!(changed);
+        assert_eq!(counts(&optimized), (0, 0, 2));
+        same(&original, &optimized);
+        // A store across the end of the copy, a load of what is left behind.
+        for kept in [builder.replace("store marker, tmp+72", "store marker, tmp+60"), builder.replace("new = load.i64 out+8", "new = load.i64 tmp+72")] {
+            let (original, optimized, _) = optimize(&kept);
+            assert_eq!(counts(&optimized), (1, 1, 2));
+            same(&original, &optimized);
         }
     }
 

@@ -168,6 +168,9 @@ fn parse_comparator(s: &str) -> Option<Option<Comparator>> {
     if matches!(rest, "*" | "x" | "X") {
         return (op.is_none()).then_some(None);
     }
+    // Build metadata follows a complete version (`1.2.3+b`), as Cargo's
+    // parser has it: `1.2+b` is not a shorter way to write `1.2`.
+    let has_build = rest.contains('+');
     let rest = strip_build(rest)?;
     let (core, pre) = match rest.split_once('-') {
         Some((c, p)) => (c, parse_pre(p)?),
@@ -198,7 +201,7 @@ fn parse_comparator(s: &str) -> Option<Option<Comparator>> {
             patch = Some(num(p)?);
         }
     }
-    if !pre.is_empty() && patch.is_none() {
+    if (has_build || !pre.is_empty()) && patch.is_none() {
         return None;
     }
     let op = match (op, wildcard) {
@@ -435,6 +438,10 @@ mod tests {
             assert!(Version::parse(bad).is_none(), "{bad}");
         }
         assert!(VersionReq::parse(">= 1.2.3+").is_none());
+        // Build metadata needs a full version, as in Cargo.
+        assert!(VersionReq::parse("1+b").is_none());
+        assert!(VersionReq::parse("1.2+b").is_none());
+        assert!(VersionReq::parse("1.2.3+b").is_some());
         let mut list: Vec<Version> = ["1.0.0", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "0.9.9"]
             .iter()
             .map(|s| v(s))

@@ -1,7 +1,9 @@
 // AVX512-BF16 (`_mm*_cvtne2ps_pbh`, `_mm*_cvtneps_pbh` with and without a
 // mask, `_mm*_dpbf16_ps`) against a scalar model of the SDM pseudo-code.
 // Forge emulates the instructions, so `--emulated` runs them whatever the
-// CPU; otherwise they only run when the CPU has AVX512-BF16.
+// CPU has (its default build still needs AVX-512F for the `zmm` registers of
+// the 512-bit forms, its `FORGE_NO_V512=1` build nothing); otherwise they
+// only run when the CPU has AVX512-BF16.
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::{arch::x86_64::*, hint::black_box, mem::transmute};

@@ -186,6 +186,8 @@ fn commands_run_through_forge() {
     let project = Project::new("forge");
     let (code, stdout, stderr) = project.watch(&["--once", "-x", "--version", "--", "--version", "--verbose"]).finish();
     assert_eq!(code, Some(0), "{stderr}");
+    // Forge's version, then cargo's, each time.
+    assert_eq!(stdout.lines().filter(|line| line.starts_with("forge ")).count(), 2, "{stdout}");
     assert_eq!(stdout.matches("cargo ").count(), 2, "{stdout}");
     assert!(stdout.contains("release: "), "{stdout}");
     assert!(stderr.contains("[1/2] forge --version") && stderr.contains("[2/2] forge --version --verbose"), "{stderr}");
@@ -253,6 +255,25 @@ fn a_change_restarts_and_an_interrupt_stops() {
     wait_for("the second run to be gone", || !alive(pids[2]) && !alive(pids[3]));
 }
 
+/// A second interrupt ends the run at once: the first one only asked the
+/// command to stop, and one that ignores SIGTERM would outlive it.
+#[test]
+fn a_second_interrupt_ends_the_command() {
+    let project = Project::new("second");
+    // (The command and what it started ignore SIGTERM.)
+    let watch = project.watch(&["-i", "/log", "-s", "trap '' TERM; echo $$ >> log; sleep 300 & echo $! >> log; wait"]);
+    wait_for("the first run", || project.log().lines().count() == 2);
+    let pids: Vec<String> = project.log().lines().map(str::to_owned).collect();
+    watch.signal("-INT");
+    std::thread::sleep(Duration::from_millis(300));
+    watch.signal("-INT");
+    // (Before `finish`, which reads the output to its end: what is left
+    // would keep it open until `sleep` ends.)
+    wait_for("the command to be gone", || pids.iter().all(|pid| !alive(pid)));
+    let (code, _, stderr) = watch.finish();
+    assert_eq!(code, Some(130), "{stderr}");
+}
+
 /// What a command writes while it is being stopped is part of the same
 /// restart: the next run starts once, on the tree as it is then.
 #[test]
@@ -284,6 +305,18 @@ fn a_step_that_ends_takes_its_children_with_it() {
     let (code, _, stderr) = project.watch(&["--once", "-s", "sleep 300 & echo $! > log", "-s", seen]).finish();
     assert_eq!(code, Some(0), "{stderr}");
     assert_eq!(fs::read_to_string(project.0.join("seen")).unwrap(), "gone\n", "{stderr}");
+}
+
+/// A signal that stops a running command keeps its number in the exit
+/// code, as it does when nothing runs.
+#[test]
+fn a_busy_watch_ends_on_sigterm_with_its_number() {
+    let project = Project::new("busy-term");
+    let watch = project.watch(&["-i", "/log", "-s", "echo run >> log; sleep 300 & wait"]);
+    wait_for("the first run", || project.log().lines().count() >= 1);
+    watch.signal("-TERM");
+    let (code, _, stderr) = watch.finish();
+    assert_eq!(code, Some(128 + 15), "{stderr}");
 }
 
 /// With nothing running, an interrupt is the default one.

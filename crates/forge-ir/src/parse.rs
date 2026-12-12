@@ -621,6 +621,12 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
                 "no_trap_after_noreturn" => m.decls.no_trap_after_noreturn = true,
                 "unreachable_traps" => m.decls.unreachable_traps = true,
                 "commute_float_nans" => m.decls.commute_float_nans = true,
+                "home" => {
+                    while !p.at_eol() {
+                        m.decls.home.push(p.integer("home module")?);
+                    }
+                }
+                "whole_program" => m.decls.whole_program = true,
                 "personality" => personality = Some(p.sym()?.to_string()),
                 "debug" => {
                     let (producer, name, comp_dir) = (p.string()?, p.string()?, p.string()?);
@@ -729,8 +735,7 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
             if zeroed || bytes.len().saturating_sub(offset as usize) < m.decls.ptr_bytes() as usize {
                 return p.err("relocation has no initialized pointer-sized slot");
             }
-            let name = p.sym()?;
-            let target = lookup_sym(&m, name).map_or_else(|| p.err(format!("unknown symbol @{name}")), Ok)?;
+            let target = symbol_ref(&mut p, &m.decls)?;
             let addend = p.offset()?;
             relocs.push(DataReloc { offset, target, addend });
         }
@@ -779,11 +784,37 @@ pub fn parse_module(src: &str) -> Result<Module, ParseError> {
     Ok(m)
 }
 
-fn lookup_sym(m: &Module, name: &str) -> Option<Symbol> {
-    if let Some(f) = m.decls.func_by_name(name) {
+/// Parses a symbol reference: `@name`, or `data @name` / `func @name` when
+/// a function and a data object share the name. Functions and data have
+/// separate name spaces (a merged whole program can hold both), so the bare
+/// form keeps meaning the function, and the printer writes the kind when
+/// that would be wrong.
+fn symbol_ref(p: &mut P<'_>, decls: &ModuleDecls) -> R<Symbol> {
+    enum Kind {
+        Func,
+        Data,
+    }
+    let kind = if p.eat_ident("data") {
+        Some(Kind::Data)
+    } else if p.eat_ident("func") {
+        Some(Kind::Func)
+    } else {
+        None
+    };
+    let name = p.sym()?;
+    let found = match kind {
+        Some(Kind::Data) => decls.data_by_name(name).map(Symbol::Data),
+        Some(Kind::Func) => decls.func_by_name(name).map(Symbol::Func),
+        None => lookup_sym(decls, name),
+    };
+    found.map_or_else(|| p.err(format!("unknown symbol @{name}")), Ok)
+}
+
+fn lookup_sym(decls: &ModuleDecls, name: &str) -> Option<Symbol> {
+    if let Some(f) = decls.func_by_name(name) {
         return Some(Symbol::Func(f));
     }
-    m.decls.data_by_name(name).map(Symbol::Data)
+    decls.data_by_name(name).map(Symbol::Data)
 }
 
 /// The names of a body (slices of the source).
@@ -1104,13 +1135,7 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
         let s = p.ident()?;
         AtomicOrdering::ALL.iter().copied().find(|o| o.name() == s).map_or_else(|| p.err("bad ordering"), Ok)
     };
-    let symref = |p: &mut P<'_>| -> R<Symbol> {
-        let name = p.sym()?;
-        if let Some(fid) = decls.func_by_name(name) {
-            return Ok(Symbol::Func(fid));
-        }
-        decls.data_by_name(name).map(Symbol::Data).map_or_else(|| p.err(format!("unknown symbol @{name}")), Ok)
-    };
+    let symref = |p: &mut P<'_>| -> R<Symbol> { symbol_ref(p, decls) };
 
     if let Some(shape) = suffix.and_then(VecShape::from_name) {
         let lane_u8 = |p: &mut P<'_>| -> R<u8> {
@@ -1125,7 +1150,7 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             }
             "vbitmask" => {
                 let arg = val!();
-                f.make_inst(InstData::VBitmask { shape, arg }, &[Type::I32])
+                f.make_inst(InstData::VBitmask { shape, arg }, &[shape.bitmask_ty()])
             }
             "extractlane" => {
                 let arg = val!();
@@ -1194,7 +1219,9 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             let lo = val!();
             comma!();
             let hi = val!();
-            return Ok(f.make_inst(InstData::VConcat { args: [lo, hi] }, &[Type::V256]));
+            // A badly typed operand is left to the verifier.
+            let ty = f.value_type(lo).double_vector().unwrap_or(Type::V256);
+            return Ok(f.make_inst(InstData::VConcat { args: [lo, hi] }, &[ty]));
         }
         "vhalf" => {
             let hi = match suffix {
@@ -1203,7 +1230,8 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
                 _ => return p.err(format!("{opname}: expected vhalf.lo or vhalf.hi")),
             };
             let arg = val!();
-            return Ok(f.make_inst(InstData::VHalf { hi, arg }, &[Type::V128]));
+            let ty = f.value_type(arg).half_vector().unwrap_or(Type::V128);
+            return Ok(f.make_inst(InstData::VHalf { hi, arg }, &[ty]));
         }
         "shuffle" => {
             let a = val!();
@@ -1230,7 +1258,12 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
     let inst = match base {
         "iconst" => {
             let ty = suffix_ty(p)?;
-            let v = p.int()? as i64;
+            let v = p.int()?;
+            // Wider than 64 bits the immediate is sign-extended, so it must fit an i64.
+            if i64::try_from(v).is_err() && (ty.bits() > 64 || u64::try_from(v).is_err()) {
+                return p.err("iconst immediate out of range");
+            }
+            let v = v as i64;
             let imm = if ty.bits() < 64 { (v as u64 & ty.mask()) as i64 } else { v };
             f.make_inst(InstData::Iconst { ty, imm }, &[ty])
         }
@@ -1288,6 +1321,15 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             }
             let offset = p.offset()?;
             f.make_inst(InstData::StackAddr { slot: StackSlot::new(slot), offset }, &[f.ptr_ty()])
+        }
+        "lifetime_start" | "lifetime_end" => {
+            let s = p.ident()?;
+            let slot = s.strip_prefix("ss").and_then(|n| n.parse::<usize>().ok()).map_or_else(|| p.err("bad stack slot"), Ok)?;
+            if slot >= f.slots.len() {
+                return p.err("undefined stack slot");
+            }
+            let kind = if opname == "lifetime_start" { LifetimeKind::Start } else { LifetimeKind::End };
+            f.make_inst(InstData::Lifetime { kind, slot: StackSlot::new(slot) }, &[])
         }
         "symbol_addr" => {
             let sym = symref(p)?;
@@ -1431,11 +1473,6 @@ fn parse_inst<'a>(p: &mut P<'a>, f: &mut Function, cx: &mut FnCtx<'a>, decls: &M
             let code = if p.at_eol() { 0 } else { p.integer("trap code")? };
             f.make_inst(InstData::Trap { code: TrapCode(code) }, &[])
         }
-        "lifetime_start" | "lifetime_end" => {
-            let start = base == "lifetime_start";
-            let addr = val!();
-            f.make_inst(InstData::Lifetime { addr, start }, &[])
-        }
         _ => {
             if let Some(&op) = UnaryOp::ALL.iter().find(|o| o.name() == base) {
                 let ty = suffix_ty(p)?;
@@ -1514,6 +1551,17 @@ mod metadata_tests {
                 format!("func @f(i64) export {{\nblock0(v0: i64):\n  {item}\n  return\n}}\n")
             } else { src };
             assert!(parse_module(&src).is_err(), "{item}");
+        }
+    }
+
+    #[test]
+    fn iconst_immediates_must_fit_their_type() {
+        let parse = |c: &str| parse_module(&format!("func @f() export {{\nblock0:\n  v0 = {c}\n  return\n}}\n"));
+        for c in ["iconst.i128 18446744073709551615", "iconst.i128 0x10000000000000000", "iconst.i64 18446744073709551616"] {
+            assert!(parse(c).is_err(), "{c}");
+        }
+        for c in ["iconst.i128 -1", "iconst.i64 0x8000000000000000", "iconst.i64 -9223372036854775808"] {
+            assert!(parse(c).is_ok(), "{c}");
         }
     }
 

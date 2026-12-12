@@ -93,8 +93,9 @@ impl Drop for PrivateDir {
 /// Refuses a parent another user could rename entries out of: on Unix it
 /// must be a directory owned by the current user that no other user can
 /// write to (only root's group, gid 0, and on Linux this user's private
-/// group may: see `trust.rs`), or a sticky directory owned by root or the
-/// current user. Symlinks to the parent are followed.
+/// group may, and in a Linux user namespace no group: see `trust.rs`), or a
+/// sticky directory owned by root or the current user. Symlinks to the
+/// parent are followed.
 #[cfg(unix)]
 fn check_parent(parent: &Path) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;

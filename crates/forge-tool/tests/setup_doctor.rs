@@ -89,12 +89,183 @@ fn script(path: &Path, text: &str) {
     common::write_executable(path, &format!("#!/bin/sh\n{text}\n"));
 }
 
+/// The `SHA256SUMS.txt.sig` of the `v0.2.0` release: the release key's
+/// signature of other sums.
+const V020_SUMS_SIG: &str = "-----BEGIN SSH SIGNATURE-----
+U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg/EpwvFPIRIHTfDkFG98yHBzLRu
+YNXKBI+jogf9SW7Z8AAAAEZmlsZQAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUx
+OQAAAEClGIvjJSkuc0FbXvwxUE36LyRQarXExsu02MD/PkivkWQ2MiTPELSCExauDFyq/y
+V53cUfQz38sR8S2rs7bLoB
+-----END SSH SIGNATURE-----
+";
+
+/// The release archive of `tag` in `release`, with `plugin` as its backend
+/// and `manifest`, and the `SHA256SUMS.txt` that lists it.
+fn publish(release: &Path, tag: &str, plugin: &str, manifest: &str) -> String {
+    let tree = release.join("tree");
+    fs::create_dir_all(tree.join("bin")).unwrap();
+    fs::create_dir_all(tree.join("backend")).unwrap();
+    fs::write(tree.join("bin/forge"), "").unwrap();
+    fs::write(tree.join("backend").join(PLUGIN), plugin).unwrap();
+    fs::write(tree.join("manifest.json"), manifest).unwrap();
+    let asset = format!("forge-{tag}-{HOST}.tar.gz");
+    let packed = Command::new("tar").arg("-czf").arg(release.join(&asset)).arg("-C").arg(&tree).args(["bin", "backend", "manifest.json"]).status().unwrap();
+    assert!(packed.success());
+    fs::remove_dir_all(&tree).unwrap();
+    let hash = if cfg!(target_os = "macos") { "shasum -a 256" } else { "sha256sum" };
+    let sums = Command::new("sh").args(["-c", &format!("{hash} {asset}")]).current_dir(release).output().unwrap();
+    assert!(sums.status.success());
+    fs::write(release.join("SHA256SUMS.txt"), sums.stdout).unwrap();
+    asset
+}
+
+/// Whether `forge setup` left a download behind in the Forge home.
+fn download_left(home: &Path) -> bool {
+    fs::read_dir(home).is_ok_and(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("forge-setup-download-")))
+}
+
+/// A Forge install with no plugin (a tool manager installs `forge` alone):
+/// `forge setup` downloads the backend of a release, checks it, and installs
+/// it as it would one next to `forge`. Then it has one, and downloads nothing.
+#[test]
+#[cfg(any(all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "macos", target_arch = "aarch64")))]
+fn setup_without_a_plugin_downloads_the_backend_of_a_release() {
+    let f = Fixture::new("download");
+    let release = f.mirror();
+    // This forge is a build from source: the nightly is asked for, the one
+    // release a test can publish (the others are signed).
+    let plugin = stand_in("0011223344556677", "nightly plugin");
+    let manifest = format!("{{\"version\":\"nightly\",\"rustc_toolchain\":\"{PINNED}\"}}");
+    let asset = publish(&release, "nightly", &plugin, &manifest);
+    let out = f.forge(&["setup", "--version", "nightly"], &[]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(f.downloads(), ["SHA256SUMS.txt", asset.as_str()]);
+    assert!(out.stdout.contains(&format!("release    {asset} (SHA-256 checked; nightly releases are not signed)\n")), "{}", out.stdout);
+    assert_eq!(fs::read_to_string(f.home().join("backend").join(PLUGIN)).unwrap(), plugin);
+    assert!(fs::read_to_string(f.marker()).unwrap().ends_with(&format!("toolchain: {PINNED}\n")));
+    assert_eq!(fs::read_to_string(f.home().join("manifest.json")).unwrap(), manifest);
+    assert_eq!(fs::read(f.home().join("bin/forge")).unwrap(), fs::read(f.exe()).unwrap());
+    assert!(!download_left(&f.home()));
+
+    let doctor = f.doctor(&[]);
+    assert!(line(&doctor, "pass", "plugin").contains("built for this rustc"), "{}", doctor.stdout);
+    // The `forge` on PATH is the tool manager's, which runs: no need to put
+    // the copy in ~/.forge/bin first.
+    let managed = format!("{}:{}:/usr/bin:/bin", f.exe().parent().unwrap().display(), f.0.join("path").display());
+    let doctor = f.forge(&["doctor"], &[("PATH", &managed)]);
+    assert!(line(&doctor, "pass", "PATH").contains(&format!("{} (this forge; ", f.exe().display())), "{}", doctor.stdout);
+    assert!(line(&doctor, "pass", "plugin").contains("built for this rustc"), "{}", doctor.stdout);
+    // Installed now: setup finds it, as it finds one it is given.
+    let again = f.forge(&["setup"], &[]);
+    assert_eq!(again.code, 0, "{}{}", again.stdout, again.stderr);
+    assert!(!again.stdout.contains("release "), "{}", again.stdout);
+    f.setup();
+    assert_eq!(f.downloads().len(), 2);
+    // `--download` replaces what is installed.
+    fs::write(f.home().join("backend").join(PLUGIN), stand_in("0011223344556677", "older")).unwrap();
+    let out = f.forge(&["setup", "--version", "nightly", "--download"], &[]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(fs::read_to_string(f.home().join("backend").join(PLUGIN)).unwrap(), plugin);
+    assert_eq!(f.downloads().len(), 4);
+}
+
+/// A release whose signature or SHA-256 does not hold is not installed, and
+/// with a bad signature its archive is not even downloaded.
+#[test]
+#[cfg(any(all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "macos", target_arch = "aarch64")))]
+fn setup_installs_no_release_it_cannot_verify() {
+    let f = Fixture::new("download-unverified");
+    let release = f.mirror();
+    let asset = publish(&release, "v1.2.3", &stand_in("0011223344556677", ""), "{}");
+    let refused = |out: Out, why: &str| {
+        assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+        assert!(out.stderr.contains(why) && out.stderr.contains("Nothing was installed"), "{}", out.stderr);
+        assert!(!f.home().join("backend").exists() && !f.home().join("bin").exists() && !f.home().join("manifest.json").exists());
+        assert!(!download_left(&f.home()));
+    };
+    // Not signed.
+    refused(f.forge(&["setup", "--version", "v1.2.3"], &[]), "the v1.2.3 release has no signature (SHA256SUMS.txt.sig)");
+    // Signed with the release key, but not these sums.
+    fs::write(release.join("SHA256SUMS.txt.sig"), V020_SUMS_SIG).unwrap();
+    refused(f.forge(&["setup", "--version", "v1.2.3"], &[]), "SHA256SUMS.txt of the v1.2.3 release: BAD signature");
+    assert!(!f.downloads().contains(&asset), "{:?}", f.downloads());
+    // An archive that is not the one listed (the nightly, unsigned, is
+    // still checked against its SHA-256).
+    let nightly = publish(&release, "nightly", &stand_in("0011223344556677", ""), "{}");
+    fs::write(release.join(&nightly), "tampered").unwrap();
+    refused(f.forge(&["setup", "--version", "nightly"], &[]), "SHA-256 mismatch");
+}
+
+/// With no plugin and nothing to download, `forge setup` says what to do,
+/// without a request it was told not to make.
+#[test]
+#[cfg(any(all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "macos", target_arch = "aarch64")))]
+fn setup_without_a_plugin_says_what_to_do() {
+    let f = Fixture::new("download-none");
+    f.mirror();
+    // A build from source: no release is known to match it.
+    let out = f.forge(&["setup"], &[]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    for hint in ["built from source", "cargo build --release -p rustc_codegen_forge", "forge setup --backend", "forge setup --version vX.Y.Z", "#install"] {
+        assert!(out.stderr.contains(hint), "{hint}: {}", out.stderr);
+    }
+    let refused = |args: &[&str], env: &[(&str, &str)], why: &str| {
+        let out = f.forge(args, env);
+        assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert!(out.stderr.contains(why), "{args:?}: {}", out.stderr);
+    };
+    refused(&["setup", "--no-download"], &[], "--no-download is set");
+    refused(&["setup", "--offline"], &[], "--no-download is set");
+    refused(&["setup", "--version", "v1.2.3"], &[("FORGE_OFFLINE", "1")], "not downloading a backend: FORGE_OFFLINE is set");
+    refused(&["setup"], &[("FORGE_OFFLINE", "1")], "and FORGE_OFFLINE is set");
+    refused(&["setup"], &[("FORGE_BACKEND", "/nonexistent/plugin")], "FORGE_BACKEND: /nonexistent/plugin is not a file");
+    for args in [&["setup", "--no-download", "--download"][..], &["setup", "--backend", "x", "--version", "v1.2.3"], &["setup", "--version", "latest"]] {
+        let out = f.forge(args, &[]);
+        assert!(out.code == 2 && out.stderr.contains("usage: forge setup"), "{args:?}: {}", out.stderr);
+    }
+    assert_eq!(f.downloads(), Vec::<String>::new());
+    // A release that is not there.
+    let out = f.forge(&["setup", "--version", "v9.9.9"], &[]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("could not get the backend of the v9.9.9 release") && out.stderr.contains("404"), "{}", out.stderr);
+    assert!(out.stderr.contains("Nothing was installed") && out.stderr.contains("forge setup --backend"), "{}", out.stderr);
+    assert_eq!(f.downloads(), ["SHA256SUMS.txt"]);
+    assert!(!download_left(&f.home()));
+}
+
+/// The backend of a release needs its rustc: setup installs it with rustup
+/// first, as install.sh does, and says what to do when that did not work.
+#[test]
+#[cfg(any(all(target_os = "linux", target_env = "gnu", any(target_arch = "aarch64", target_arch = "x86_64")), all(target_os = "macos", target_arch = "aarch64")))]
+fn setup_installs_the_toolchain_a_downloaded_backend_needs() {
+    let f = Fixture::new("download-toolchain");
+    let release = f.mirror();
+    let log = f.0.join("rustup.log");
+    script(&f.0.join("path/rustup"), &format!("[ \"$1\" = toolchain ] || exit 1\necho \"$@\" >> \"{}\"", log.display()));
+    let asset = publish(&release, "nightly", &stand_in("abcdefabcdefabcd", ""), r#"{"rustc_toolchain":"1.100.1"}"#);
+    let out = f.forge(&["setup", "--version", "nightly"], &[]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(fs::read_to_string(&log).unwrap(), "toolchain install 1.100.1 --profile minimal --component llvm-tools --component clippy --component rustfmt\n");
+    assert!(out.stderr.contains("installing the 1.100.1 toolchain the backend needs (rustup)"), "{}", out.stderr);
+    let why = format!("backend/{PLUGIN} of {asset} was built for a rustc that is not installed (rustc_driver-abcdefabcdefabcd)");
+    assert!(out.stderr.contains(&why), "{}", out.stderr);
+    assert!(out.stderr.contains("(rustup toolchain install 1.100.1 --profile minimal), then run `forge setup --version nightly`"), "{}", out.stderr);
+    assert!(!f.home().join("backend").join(PLUGIN).exists() && !download_left(&f.home()));
+}
+
 impl Fixture {
     /// A plugin that links against `nightly-2026-11-13`, that toolchain, and
     /// a newer `nightly`.
     fn new(name: &str) -> Fixture {
         let dir = std::env::temp_dir().join(format!("forge-doctor-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // On macOS a new file takes its directory's group: under
+        // `/private/tmp`, `wheel` (gid 0), which every trust check accepts
+        // and the user may not `chown` back to. The fixture's files are in
+        // the user's primary group, as in a home directory.
+        let primary = String::from_utf8(Command::new("id").arg("-g").output().unwrap().stdout).unwrap().trim().parse().unwrap();
+        std::os::unix::fs::chown(&dir, None, Some(primary)).unwrap();
         fs::create_dir_all(dir.join("project/src")).unwrap();
         let f = Fixture(dir.canonicalize().unwrap());
         fs::write(f.0.join("project/Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
@@ -146,6 +317,28 @@ impl Fixture {
 
     fn marker(&self) -> PathBuf {
         self.home().join("backend").join(PLUGIN).with_extension("rustc-version")
+    }
+
+    /// `curl` serves the files of the returned directory by name (any
+    /// release, any repository), and notes each name it is asked for.
+    fn mirror(&self) -> PathBuf {
+        let release = self.0.join("release");
+        fs::create_dir_all(&release).unwrap();
+        script(
+            &self.0.join("path/curl"),
+            &format!(
+                "for url do :; done\nname=${{url##*/}}\necho \"$name\" >> \"{}\"\n[ -f \"{}/$name\" ] || {{ echo 'curl: (22) The requested URL returned error: 404' >&2; exit 22; }}\ncat \"{}/$name\"",
+                self.0.join("curl.log").display(),
+                release.display(),
+                release.display()
+            ),
+        );
+        release
+    }
+
+    /// The names `curl` was asked for.
+    fn downloads(&self) -> Vec<String> {
+        fs::read_to_string(self.0.join("curl.log")).unwrap_or_default().lines().map(String::from).collect()
     }
 
     fn forge(&self, args: &[&str], env: &[(&str, &str)]) -> Out {
@@ -1182,7 +1375,7 @@ fn forge_offline_blocks_self_update_without_invoking_network_tools() {
     // `--help` still succeeds offline.
     let help = f.forge(&["self-update", "--help"], &[("FORGE_OFFLINE", "1")]);
     assert_eq!(help.code, 0, "{}", help.stderr);
-    assert!(help.stderr.contains("FORGE_OFFLINE"), "{}", help.stderr);
+    assert!(help.stdout.contains("FORGE_OFFLINE"), "{}", help.stdout);
 }
 
 #[test]
@@ -1727,8 +1920,11 @@ fn no_llvm_fallback_refuses_units_llvm_would_compile() {
 
     // wasm32 unwinds by default; with panic = "abort" its units are Forge's.
     let wasm = ["build", "--target", "wasm32-unknown-unknown"];
-    refused(&run(&wasm, &[]), "wasm32 units without -Cpanic=abort use LLVM");
+    refused(&run(&wasm, &[]), "wasm32 units without -Cpanic=abort or -Ctarget-feature=+exception-handling use LLVM");
     built(&run(&wasm, &[("CARGO_PROFILE_DEV_PANIC", "abort")]));
+    // With exception handling they are Forge's when they unwind too.
+    built(&run(&wasm, &[("RUSTFLAGS", "-Ctarget-feature=+exception-handling")]));
+    refused(&run(&wasm, &[("RUSTFLAGS", "-Ctarget-feature=-exception-handling")]), "wasm32 units without -Cpanic=abort or -Ctarget-feature=+exception-handling use LLVM");
 
     // Doc tests whose rustdocflags select another backend; Forge's own is Forge.
     let cranelift = ("RUSTDOCFLAGS", "-Zcodegen-backend=cranelift");
@@ -1876,7 +2072,7 @@ fn no_llvm_fallback_refuses_units_rustflags_take_from_forge() {
     refused(
         &["build", "--target", "wasm32-unknown-unknown", "--no-llvm-fallback"],
         &[("CARGO_PROFILE_DEV_PANIC", "abort"), ("DEMO_FLAGS", "--target wasm32-unknown-unknown -C panic=abort -C panic=unwind")],
-        "would be compiled with LLVM, as it unwinds (-C panic=unwind) and Forge compiles wasm32 code only with -Cpanic=abort",
+        "would be compiled with LLVM, as it unwinds (-C panic=unwind) and Forge compiles wasm32 code that unwinds only with -Ctarget-feature=+exception-handling",
     );
     // Without the option: the backend the flags select.
     let out = f.forge(&["build"], &[cranelift]);

@@ -1,7 +1,9 @@
 // AVX-VNNI, AVX-VNNI-INT8, AVX-VNNI-INT16 and AVX512-VNNI dot products
 // (`_mm*_dp*_epi32`) against a scalar model of the SDM pseudo-code. Forge
-// emulates the instructions, so `--emulated` runs them whatever the CPU;
-// otherwise each group only runs when the CPU has the feature.
+// emulates the instructions, so `--emulated` runs them whatever the CPU has
+// (its default build still needs AVX-512F for the `zmm` registers of the
+// 512-bit forms, its `FORGE_NO_V512=1` build nothing); otherwise each group
+// only runs when the CPU has the feature.
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::{arch::x86_64::*, hint::black_box};

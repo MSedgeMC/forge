@@ -124,6 +124,8 @@ fn libraries_are_where_cargo_puts_them() {
 
 #[test]
 fn runs() {
+    // The build script's CARGO_PKG_NAME does not win over cargo's.
+    assert_eq!(std::env::var("CARGO_PKG_NAME").unwrap(), "demo");
     println!("ran by {}", std::env::var("RAN_BY").unwrap_or_default());
 }
 "#;
@@ -134,6 +136,8 @@ fn main() {
     std::fs::create_dir_all(format!("{out}/libs")).unwrap();
     println!("cargo:rustc-link-search=native={out}/libs");
     println!("cargo:rustc-link-search=/usr/lib/forge-test-not-there");
+    // Cargo sets its own variables after a build script's: this does not win.
+    println!("cargo:rustc-env=CARGO_PKG_NAME=from-script");
 }
 "#;
 

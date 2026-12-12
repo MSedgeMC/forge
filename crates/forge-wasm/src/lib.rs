@@ -3,6 +3,13 @@
 //!
 //! Compiles `forge-ir` directly into relocatable WebAssembly object files
 //! (`.o` / Linking Convention v2) understood by `wasm-ld` and `rust-lld -flavor wasm`.
+//!
+//! A module that unwinds (`decls.unwind`, with the `exception-handling`
+//! feature) uses WebAssembly 3.0 exception handling: an invoke is its call
+//! in a `try_table` whose clause branches to the landing pad, a throw is
+//! `throw` of the `__cpp_exception` tag, and a resume is `throw_ref`
+//! ([`lower`]). The tag is imported as in LLVM's objects ([`object`]). The
+//! assembly that defines it needs no assembler ([`tag_asm`]).
 
 pub mod abi;
 pub mod cfg;
@@ -12,6 +19,7 @@ mod locals;
 pub mod lower;
 pub mod object;
 pub mod shrink;
+pub mod tag_asm;
 
 #[cfg(test)]
 mod tests;
@@ -45,7 +53,7 @@ impl TargetIsa for WasmIsa {
     }
 
     fn cache_features(&self) -> Option<u64> {
-        Some(5)
+        Some(6)
     }
 
     fn pointer_bytes(&self) -> u32 {

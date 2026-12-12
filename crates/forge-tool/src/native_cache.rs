@@ -205,7 +205,7 @@ fn respects_path_in(cache: &Path, path: &OsStr, cache_dir: &Path) -> bool {
         }
         let body = format!("{}\n", entries.join("\n"));
         let tmp = cache_dir.join(format!("{RESPECTS_CACHE_FILE}.tmp.{}", std::process::id()));
-        if crate::store::with_parent(&tmp, || fs::write(&tmp, &body)).is_ok() {
+        if crate::store::with_private_parent(&tmp, || fs::write(&tmp, &body)).is_ok() {
             let _ = fs::rename(&tmp, &cache_file);
         }
     }
@@ -242,7 +242,7 @@ fn make_wrappers(path: &[PathBuf], cache: &Path) -> Option<PathBuf> {
         .join("cache")
         .join(WRAPPER_DIR)
         .join(hash.hex());
-    let fresh = match crate::store::with_parent(&dir, || fs::DirBuilder::new().mode(0o700).create(&dir)) {
+    let fresh = match crate::store::with_private_parent(&dir, || fs::DirBuilder::new().mode(0o700).create(&dir)) {
         Ok(()) => true,
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
         Err(_) => return None,

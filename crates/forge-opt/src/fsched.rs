@@ -16,18 +16,24 @@
 //!   of them uses it (transitively, in the block); ready heads go first,
 //!   ties keep the original order;
 //! * register pressure: while `CAP` or more values defined in the block are
-//!   still waiting for in-block users, only ready instructions using one of
-//!   them are picked (when there is one).
+//!   still waiting for in-block users and no head is ready, only ready
+//!   instructions using one of them are picked (when there is one). A ready
+//!   head always goes first: the divisions and square roots share one
+//!   unit that is not fully pipelined, so every chain that reaches it
+//!   late leaves it idle, which costs more than the spills.
 //!
 //! Lowering follows IR order, so this is the machine order. Measured on
 //! nbody (M4): 514M -> ~450M cycles for the same instructions; a cap of
-//! 5-6 is best (larger spills, smaller serializes the chains).
+//! 5-6 is best for the instructions that feed no division (larger spills,
+//! smaller serializes the chains). Letting heads past the cap: Zen 4
+//! 161 -> 137 ms (the fifth square root no longer waits for the first
+//! four pairs' updates), M4 unchanged (428M cycles).
 
 use forge_ir::*;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use crate::PassCtx;
+use crate::{OptLevel, PassCtx};
 
 #[derive(Default)]
 struct FschedScratch {
@@ -72,20 +78,215 @@ fn expensive(d: &InstData) -> bool {
     )
 }
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
+/// Scalar floating-point arithmetic that [`schedule_recurrence`] reorders.
+fn fp_arith(d: &InstData) -> bool {
+    matches!(d, InstData::Binary { op: BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul, .. })
+}
+
+/// Cycles from an instruction's start to its result, roughly (additions and
+/// multiplications take three or four cycles on current cores, divisions
+/// and square roots over ten). Only the ratios matter.
+fn latency(d: &InstData) -> i64 {
+    if fp_arith(d) || matches!(d, InstData::VBinary { op: BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul, .. }) {
+        3
+    } else if expensive(d) {
+        13
+    } else if matches!(d, InstData::Load { .. }) {
+        4
+    } else {
+        1
+    }
+}
+
+/// Largest loop header [`schedule_recurrence`] looks at.
+const MAX_LOOP_INSTS: usize = 64;
+
+/// Shortest recurrence (cycles per iteration) [`schedule_recurrence`]
+/// reorders for: two dependent floating-point operations or more.
+const MIN_RECURRENCE: i64 = 6;
+
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
+    // At O1, only the reordering of the blocks that qualify: the sinking
+    // walks every value of every function, for less.
+    if cx.level < OptLevel::O2 {
+        return schedule_blocks(f);
+    }
     let mut sc = FSCHED_SCRATCH.try_with(|s| std::mem::take(&mut *s.borrow_mut())).unwrap_or_default();
     let mut changed = sink_constants(f, &mut sc);
     changed |= sink_increments(f, &mut sc);
+    changed |= schedule_blocks(f);
+    recycle_scratch(sc);
+    changed
+}
+
+/// [`schedule`] on the blocks with divisions or square roots to start
+/// early, [`schedule_recurrence`] on the loop headers bound by a
+/// floating-point recurrence.
+fn schedule_blocks(f: &mut Function) -> bool {
+    let mut changed = false;
+    let mut incoming: Option<(crate::util::IncomingEdges, FxHashMap<Inst, Block>)> = None;
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
         let insts = f.block_insts(b);
-        if insts.len() < 8 || insts.len() > MAX_INSTS || insts.iter().filter(|&&i| expensive(f.inst(i))).count() < 2 {
+        if insts.len() > MAX_INSTS {
             continue;
         }
-        changed |= schedule(f, b);
+        if insts.len() >= 8 && insts.iter().filter(|&&i| expensive(f.inst(i))).count() >= 2 {
+            changed |= schedule(f, b);
+        } else if insts.len() <= MAX_LOOP_INSTS
+            && !f.block_params(b).is_empty()
+            && insts.iter().filter(|&&i| fp_arith(f.inst(i))).count() >= 3
+        {
+            let (inc, tb) = incoming.get_or_insert_with(|| {
+                let tb: FxHashMap<Inst, Block> = f.layout.iter().filter_map(|&x| Some((f.terminator(x)?, x))).collect();
+                (crate::util::incoming_edges(f), tb)
+            });
+            changed |= schedule_recurrence(f, b, inc, tb);
+        }
     }
-    recycle_scratch(sc);
     changed
+}
+
+/// Orders the floating-point arithmetic of a loop header whose iterations
+/// are bound by a recurrence through its parameters (Mandelbrot's
+/// `zi = 2 * zr * zi + ci; zr = tr - ti + cr; tr = zr * zr; ti = zi * zi`):
+/// each operation goes where it starts in the steady state, so the chains
+/// that carry a value to the next iteration are not queued behind ones that
+/// only end in this one.
+///
+/// The steady state: with `II` the length of the longest recurrence per
+/// iteration (the latencies around a cycle through the back edge, divided
+/// by the iterations it spans), an operation starts at the longest path to
+/// it, where an edge from an instruction to a user costs the instruction's
+/// latency, and an edge through the back edge `II` less. Each maximal run
+/// of floating-point arithmetic in the block is reordered by those start
+/// times (among equals, an operation using the one just placed first, so a
+/// chain stays together, then the original order); everything else stays
+/// where it is. Only the order changes, never an operation.
+fn schedule_recurrence(f: &mut Function, b: Block, inc: &crate::util::IncomingEdges, tb: &FxHashMap<Inst, Block>) -> bool {
+    let Some(term) = f.terminator(b) else { return false };
+    // The back edge: from the block itself, or from a block entered only
+    // from it.
+    let mut back: Option<ValueList> = None;
+    for &(t, k) in &inc[b.index()] {
+        let is_back = t == term
+            || tb.get(&t).is_some_and(|&l| {
+                let into = &inc[l.index()];
+                !into.is_empty() && into.iter().all(|&(u, _)| u == term)
+            });
+        if is_back {
+            if back.is_some() {
+                return false;
+            }
+            back = Some(crate::util::edge(f, t, k as usize).args);
+        }
+    }
+    let Some(args) = back else { return false };
+    let insts: Vec<Inst> = f.block_insts(b).to_vec();
+    let n = f.end_insert_pos(b);
+    if n == 0 || insts[..n].iter().any(|&i| matches!(f.inst(i), InstData::LandingPad)) {
+        return false;
+    }
+    let pos: FxHashMap<Inst, usize> = insts[..n].iter().enumerate().map(|(k, &i)| (i, k)).collect();
+    let params: SmallVec<[Value; 8]> = f.block_params(b).iter().copied().collect();
+    let next: SmallVec<[Value; 8]> = f.list(args).iter().map(|&v| f.resolve(v)).collect();
+    if next.len() != params.len() {
+        return false;
+    }
+    let lat: Vec<i64> = insts[..n].iter().map(|&i| latency(f.inst(i))).collect();
+    let in_block = |v: Value| f.value_inst(v).and_then(|d| pos.get(&d).copied());
+    // (from, to, iterations crossed)
+    let mut deps: Vec<(usize, usize, i64)> = Vec::new();
+    let mut last_effect: Option<usize> = None;
+    for (k, &i) in insts[..n].iter().enumerate() {
+        f.for_each_arg(i, |v| {
+            let v = f.resolve(v);
+            if let Some(p) = in_block(v) {
+                deps.push((p, k, 0));
+            } else if let Some(q) = params.iter().position(|&p| p == v)
+                && let Some(p) = in_block(next[q])
+            {
+                deps.push((p, k, 1));
+            }
+        });
+        if !f.inst(i).is_pure() {
+            if let Some(e) = last_effect {
+                deps.push((e, k, 0));
+            }
+            last_effect = Some(k);
+        }
+    }
+    // Earliest starts at `ii` cycles per iteration; `None` when a
+    // recurrence needs more.
+    let starts = |ii: i64| -> Option<Vec<i64>> {
+        let mut t = vec![0i64; n];
+        for _ in 0..=n {
+            let mut moved = false;
+            for &(p, k, d) in &deps {
+                let at = t[p] + lat[p] - ii * d;
+                if at > t[k] {
+                    t[k] = at;
+                    moved = true;
+                }
+            }
+            if !moved {
+                return Some(t);
+            }
+        }
+        None
+    };
+    // The longest recurrence: the fewest cycles per iteration that fit.
+    let (mut lo, mut hi) = (0i64, lat.iter().sum::<i64>());
+    if starts(lo).is_some() {
+        return false;
+    }
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if starts(mid).is_some() {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    if hi < MIN_RECURRENCE {
+        return false;
+    }
+    let Some(t) = starts(hi) else { return false };
+    let mut order: Vec<usize> = (0..n).collect();
+    let mut k = 0;
+    while k < n {
+        if !fp_arith(f.inst(insts[k])) {
+            k += 1;
+            continue;
+        }
+        let s = k;
+        while k < n && fp_arith(f.inst(insts[k])) {
+            k += 1;
+        }
+        if k - s < 3 {
+            continue;
+        }
+        let run = s..k;
+        let mut placed = vec![false; k - s];
+        let mut last: Option<usize> = None;
+        for slot in run.clone() {
+            let ready = |r: usize| deps.iter().all(|&(p, u, d)| u != r || d != 0 || !run.contains(&p) || placed[p - s]);
+            let uses_last = |r: usize| last.is_some_and(|l| deps.iter().any(|&(p, u, d)| p == l && u == r && d == 0));
+            let Some(pick) = run.clone().filter(|&r| !placed[r - s] && ready(r)).min_by_key(|&r| (t[r], !uses_last(r), r)) else {
+                return false;
+            };
+            placed[pick - s] = true;
+            order[slot] = pick;
+            last = Some(pick);
+        }
+    }
+    if order.iter().enumerate().all(|(a, &k)| a == k) {
+        return false;
+    }
+    let mut out: Vec<Inst> = order.iter().map(|&k| insts[k]).collect();
+    out.extend_from_slice(&insts[n..]);
+    f.blocks[b.index()].insts = out;
+    true
 }
 
 fn schedule(f: &mut Function, b: Block) -> bool {
@@ -149,7 +350,7 @@ fn schedule(f: &mut Function, b: Block) -> bool {
     let mut order: Vec<usize> = Vec::with_capacity(n);
     while !ready.is_empty() {
         let consumes = |k: usize| preds[k].iter().any(|&p| users[p].contains(&k) && remaining_users[p] > 0);
-        let restrict = live >= CAP && ready.iter().any(|&k| consumes(k));
+        let restrict = live >= CAP && !ready.iter().any(|&k| head[k]) && ready.iter().any(|&k| consumes(k));
         let mut best: Option<usize> = None;
         for (ri, &k) in ready.iter().enumerate() {
             if restrict && !consumes(k) {
@@ -620,6 +821,74 @@ fn sink_constants(f: &mut Function, sc: &mut FschedScratch) -> bool {
 mod tests {
     use super::*;
     use forge_ir::parse::parse_module;
+
+    /// `fsched` at `level` on `@f` of `src`.
+    fn sched(src: &str, level: OptLevel) -> Module {
+        let mut m = parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let decls = m.decls.clone();
+        let cx = PassCtx { decls: &decls, level, attrs: None };
+        crate::run_pass("fsched", m.bodies[id.index()].as_mut().unwrap(), &cx);
+        forge_ir::verify::verify_module(&m).unwrap();
+        m
+    }
+
+    /// At O1 the pass only reorders blocks: the loop header bound by
+    /// Mandelbrot's recurrence takes the order it takes at O2, and the
+    /// constant only the exit uses stays where it is (O2 sinks it there).
+    #[test]
+    fn o1_orders_a_recurrence_and_sinks_nothing() {
+        use forge_interp::{Val, check_refines, run_outcome};
+        let src = r#"
+func @f(f64, f64, i64) -> f64 export {
+block0(cr: f64, ci: f64, k: i64):
+  z = fconst.f64 0x0
+  n0 = iconst.i32 0
+  big = iconst.i64 99
+  jump block1(n0, z, z, z, z)
+block1(i: i32, tr: f64, ti: f64, zr: f64, zi: f64):
+  a = fadd zr, zr
+  b = fmul a, zi
+  zi2 = fadd b, ci
+  c = fsub tr, ti
+  zr2 = fadd c, cr
+  tr2 = fmul zr2, zr2
+  ti2 = fmul zi2, zi2
+  one = iconst.i32 1
+  i2 = iadd i, one
+  lim = iconst.i32 50
+  more = icmp slt i2, lim
+  brif more, block2, block3
+block2:
+  s = fadd tr2, ti2
+  four = fconst.f64 0x4010000000000000
+  inside = fcmp le s, four
+  brif inside, block1(i2, tr2, ti2, zr2, zi2), block3
+block3:
+  r = fadd tr2, ti2
+  wide = icmp ugt k, big
+  out = select wide, r, cr
+  return out
+}
+"#;
+        let orig = parse_module(src).unwrap();
+        let (o1, o2) = (sched(src, OptLevel::O1), sched(src, OptLevel::O2));
+        let id = orig.decls.func_by_name("f").unwrap();
+        let fp_order = |m: &Module| -> Vec<Inst> {
+            let f = m.body(id).unwrap();
+            f.block_insts(f.layout[1]).iter().copied().filter(|&i| fp_arith(f.inst(i))).collect()
+        };
+        let o1_text = forge_ir::print::function_to_string(o1.body(id).unwrap(), Some(&o1.decls));
+        assert_ne!(fp_order(&o1), fp_order(&orig), "O1 should order the recurrence:\n{o1_text}");
+        assert_eq!(fp_order(&o1), fp_order(&o2), "O1 should order the recurrence as O2 does:\n{o1_text}");
+        let entry = |m: &Module| m.body(id).unwrap().block_insts(m.body(id).unwrap().layout[0]).to_vec();
+        assert_eq!(entry(&o1), entry(&orig), "O1 should sink no constant:\n{o1_text}");
+        assert_ne!(entry(&o2), entry(&orig), "O2 sinks the constant the exit uses");
+        for args in [[Val::f64(-0.5), Val::f64(0.25), Val::u64(7)], [Val::f64(0.3), Val::f64(0.6), Val::u64(100)], [Val::f64(-2.0), Val::f64(1.0), Val::u64(0)]] {
+            check_refines(&run_outcome(&orig, id, &args, 100_000), &run_outcome(&o1, id, &args, 100_000)).unwrap();
+        }
+    }
 
     /// The unwinder enters a pad with the exception pointer in a fixed
     /// register that only `landingpad` reads: scheduling may not move an

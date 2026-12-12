@@ -20,8 +20,13 @@ for opt in $OPTS; do
         "$HOME/.cargo/bin/rustc" +$TOOLCHAIN --edition=2021 --target "$TARGET" -Copt-level="$opt" -Cforce-frame-pointers=yes "$@" \
             "$ROOT/tests/rust/inline_asm_x86_inplace.rs" -o "$OUT/inplace-$backend-$opt"
         "$OUT/inplace-$backend-$opt"
+        # `label` operands, and `sym` and `const` operands that name a symbol.
+        "$HOME/.cargo/bin/rustc" +$TOOLCHAIN --edition=2021 --target "$TARGET" -Copt-level="$opt" "$@" \
+            "$ROOT/tests/rust/inline_asm_goto.rs" -o "$OUT/goto-$backend-$opt"
+        "$OUT/goto-$backend-$opt" > "$OUT/goto-$backend-$opt.txt"
     done
     cmp "$OUT/llvm-$opt.txt" "$OUT/forge-$opt.txt"
+    cmp "$OUT/goto-llvm-$opt.txt" "$OUT/goto-forge-$opt.txt"
     echo "inline asm $TARGET O$opt: LLVM and Forge match"
 done
 # Out of line, this template would read a wrapper's rsp: Forge must refuse it.

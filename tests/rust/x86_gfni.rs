@@ -1,7 +1,9 @@
 // GFNI (`_mm*_gf2p8mul_epi8`, `_mm*_gf2p8affine_epi64_epi8`,
 // `_mm*_gf2p8affineinv_epi64_epi8`) against a scalar model of the SDM
 // pseudo-code. Forge emulates the instructions, so `--emulated` runs them
-// whatever the CPU; otherwise they only run when the CPU has GFNI.
+// whatever the CPU has (its default build still needs AVX-512F for the `zmm`
+// registers of the 512-bit forms, its `FORGE_NO_V512=1` build nothing);
+// otherwise they only run when the CPU has GFNI.
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::{arch::x86_64::*, hint::black_box};

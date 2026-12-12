@@ -128,6 +128,33 @@ fn fuzz_pipeline_levels() {
     fuzz_levels(2000..2150);
 }
 
+/// Programs whose slots live in scopes (lifetime markers): each pass alone
+/// and the pipelines.
+#[test]
+fn fuzz_scoped_slots() {
+    let seqs: Vec<Vec<&str>> = PASSES.iter().map(|p| vec![p.name]).collect();
+    let seqs: Vec<&[&str]> = seqs.iter().map(|v| v.as_slice()).collect();
+    let mut scoped = 0;
+    for seed in 3000..3080 {
+        let cfg = GenConfig { scopes: true, ..gen_cfg(seed) };
+        let p = progen::generate(seed, &cfg);
+        scoped += (p.module.bodies.iter().flatten())
+            .filter(|f| crate::util::scoped_slots(f).contains(&true))
+            .count();
+        let base = outcomes(&p.module, &p.cases);
+        for seq in &seqs {
+            let new = apply_passes(seed, &p.module, seq, OptLevel::O2);
+            compare(&format!("{seq:?}"), seed, &p.module, &new, &p.cases, &base);
+        }
+        for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+            let mut m = p.module.clone();
+            optimize_module(&mut m, level);
+            compare(&format!("{level:?}"), seed, &p.module, &m, &p.cases, &base);
+        }
+    }
+    assert!(scoped > 40, "only {scoped} functions with scopes");
+}
+
 #[test]
 #[ignore]
 fn fuzz_long() {
@@ -259,10 +286,10 @@ fn o1_pipeline_runs_licm_dse_memcpyopt_and_skips_expensive_passes() {
     use forge_ir::parse::parse_module;
 
     let o1_all = crate::pipeline(OptLevel::O1);
-    for required in ["ro_args", "memcpyopt", "dse", "licm", "ifconv", "loop_idiom", "rotate", "promote", "slice_cmp", "small_copy"] {
+    for required in ["ro_args", "memcpyopt", "dse", "licm", "ifconv", "loop_idiom", "loop_loads", "rotate", "promote", "slice_cmp", "small_copy", "fsched"] {
         assert!(o1_all.contains(&required), "expected `{required}` in O1 pipeline: {o1_all:?}");
     }
-    for excluded in ["unroll", "runroll", "loop_vectorize", "slp", "peel", "tagsplit", "branch_dup", "heap2stack", "heapfwd", "fsched"] {
+    for excluded in ["unroll", "runroll", "loop_vectorize", "slp", "peel", "tagsplit", "branch_dup", "heap2stack", "heapfwd"] {
         assert!(!o1_all.contains(&excluded), "expensive pass `{excluded}` must stay out of O1: {o1_all:?}");
     }
 
@@ -335,6 +362,72 @@ block0(src: i64, dst: i64):
     let memops = f.layout_insts().filter(|(_, i)| matches!(f.inst(*i), InstData::MemOp { .. })).count();
     let uses_slot = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. }));
     assert!(!uses_slot && memops <= 1, "expected O1 memcpyopt to forward copy past stack slot:\n{}", print::function_to_string(f, Some(&opt.decls)));
+}
+
+/// A `while` loop whose body starts by loading a location it stores last
+/// (`*b += i & 7; acc += *b * *b` through a `Box`) is rotated at O1 too
+/// (`loop_loads`), and `promote` then keeps the location in a register for
+/// the whole loop: no turn waits on the store of the turn before.
+#[test]
+fn o1_keeps_a_location_a_while_loop_carries_in_a_register() {
+    use forge_ir::analysis::{Cfg, DomTree, LoopInfo};
+    use forge_ir::parse::parse_module;
+
+    let src = r#"
+func @bump(i64, i64) -> i64 local noinline {
+block0(p: i64, n: i64):
+  zero = iconst.i64 0
+  jump block1(zero, zero)
+block1(i: i64, acc: i64):
+  more = icmp ult i, n
+  brif more, block2, block3
+block2:
+  seven = iconst.i64 7
+  k = band i, seven
+  x = load.i64 notrap p
+  y = iadd x, k
+  store notrap y, p
+  sq = imul y, y
+  acc2 = iadd acc, sq
+  one = iconst.i64 1
+  i2 = iadd i, one
+  jump block1(i2, acc2)
+block3:
+  return acc
+}
+func @f(i64, i64) -> i64 export {
+  ss0 = slot 8 align 8
+block0(x: i64, n: i64):
+  p = stack_addr ss0
+  store x, p
+  r = call @bump(p, n)
+  y = load.i64 p
+  s = iadd r, y
+  return s
+}
+"#;
+    let orig = parse_module(src).unwrap();
+    verify_module(&orig).unwrap();
+    let mut opt = orig.clone();
+    optimize_module(&mut opt, OptLevel::O1);
+    verify_module(&opt).unwrap();
+    let f = opt.body(opt.decls.func_by_name("bump").unwrap()).unwrap();
+    let text = print::function_to_string(f, Some(&opt.decls));
+    let cfg = Cfg::compute(f);
+    let dt = DomTree::compute(f, &cfg);
+    let li = LoopInfo::compute(f, &cfg, &dt);
+    assert!(!li.loops.is_empty(), "{text}");
+    for l in &li.loops {
+        for &b in &l.blocks {
+            let mem = f.block_insts(b).iter().any(|&i| matches!(f.inst(i), InstData::Load { .. } | InstData::Store { .. }));
+            assert!(!mem, "expected O1 to keep *p in a register in the loop:\n{text}");
+        }
+    }
+    let id = orig.decls.func_by_name("f").unwrap();
+    for (x, n) in [(3u64, 0u64), (3, 1), (5, 9), (u64::MAX, 4)] {
+        let args = [forge_interp::Val::u64(x), forge_interp::Val::u64(n)];
+        check_refines(&run_outcome(&orig, id, &args, STEPS), &run_outcome(&opt, id, &args, STEPS)).unwrap_or_else(|e| panic!("f({x}, {n}): {e}\n{text}"));
+    }
 }
 
 #[test]
@@ -702,5 +795,209 @@ block3:
             });
             assert!(!has_mem_v256, "expected SROA to promote whole-V256 slots at {level:?}:\n{sroa_fn}");
         }
+    }
+}
+
+/// The optimizer leaves 512-bit vectors alone where it has no rule for
+/// them: every pass, alone and in the pipelines, keeps what the
+/// interpreter computes.
+#[test]
+fn v512_interp_and_opt_differential() {
+    use forge_interp::Val;
+    use forge_ir::parse::parse_module;
+
+    let src = r#"
+data @ro_v512 local rodata align 64 = "\01\02\03\04\05\06\07\08\09\0a\0b\0c\0d\0e\0f\10\11\12\13\14\15\16\17\18\19\1a\1b\1c\1d\1e\1f\20\21\22\23\24\25\26\27\28\29\2a\2b\2c\2d\2e\2f\30\31\32\33\34\35\36\37\38\39\3a\3b\3c\3d\3e\3f\40"
+
+func @helper_v512(v512, v512) -> v512 local inlinehint {
+block0(a: v512, b: v512):
+  lo_a = vhalf.lo a
+  hi_a = vhalf.hi a
+  swapped = vconcat hi_a, lo_a
+  s = viadd.i32x16 swapped, b
+  return s
+}
+
+func @whole_slot_v512(v512, i64) -> v512 export {
+  ss0 = slot 64 align 64
+  ss1 = slot 64 align 64
+block0(v0: v512, n: i64):
+  p0 = stack_addr ss0
+  p1 = stack_addr ss1
+  store v0, p0
+  len = iconst.i64 64
+  memcpy p1, p0, len
+  loaded = load.v512 p1
+  c = iconst.i64 0
+  k = icmp sgt n, c
+  brif k, block1(loaded), block2(v0)
+block1(x: v512):
+  r1 = call @helper_v512(x, v0)
+  jump block3(r1)
+block2(y: v512):
+  r2 = vbxor.i64x8 y, v0
+  jump block3(r2)
+block3(res: v512):
+  return res
+}
+
+func @mixed_slot_and_dse_guard(v512, i64) -> i64 export {
+  ss0 = slot 64 align 64
+  ss1 = slot 64 align 64
+block0(v0: v512, tag: i64):
+  ; A v512 and an i64 overlap in ss0: the slot stays in memory.
+  p0 = stack_addr ss0
+  store v0, p0
+  store tag, p0+8
+  v1 = load.v512 p0
+  hi_lane = extractlane.i64x8 v1, 1
+
+  ; Stores of lanes 0 and 1 of a v512 are two 8-byte stores, not one wide one.
+  p1 = stack_addr ss1
+  sentinel = iconst.i64 0x1122334455667788
+  store sentinel, p1+16
+  store sentinel, p1+24
+  l0 = extractlane.i64x8 v1, 0
+  l1 = extractlane.i64x8 v1, 1
+  store l0, p1
+  store l1, p1+8
+  check1 = load.i64 p1+16
+  check2 = load.i64 p1+24
+  r = bxor check1, check2
+  r2 = iadd r, hi_lane
+  r3 = iadd r2, check1
+  return r3
+}
+
+func @unwritten_slot_and_rodata(v512) -> v512 export {
+  ss0 = slot 64 align 64
+block0(v0: v512):
+  p0 = stack_addr ss0
+  store v0, p0
+  back = load.v512 p0
+  dp = symbol_addr @ro_v512
+  ro = load.v512 dp
+  t = viadd.i8x64 back, ro
+  res = vbxor.i64x8 t, v0
+  return res
+}
+
+func @halves_fold(v256, v256) -> v256, v256, v512 export {
+block0(a: v256, b: v256):
+  ; Splitting what was just joined, and joining what was just split.
+  j = vconcat a, b
+  lo = vhalf.lo j
+  hi = vhalf.hi j
+  again = vconcat lo, hi
+  qa = vhalf.lo a
+  qb = vhalf.hi a
+  ja = vconcat qa, qb
+  jj = vconcat ja, hi
+  x = vbxor.i64x8 again, jj
+  n = vbnot.i64x8 x
+  nn = vbnot.i64x8 n
+  return lo, hi, nn
+}
+
+func @wide_ops_and_loop(v512, i64) -> v512, i64, i64 export {
+block0(v0: v512, n: i64):
+  i0 = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(v0, i0)
+block1(acc: v512, i: i64):
+  cond = icmp slt i, n
+  brif cond, block2, block3
+block2:
+  ; All six 512-bit shapes, both mask widths, a reduction, a select,
+  ; float arithmetic and conversions.
+  b8 = iconst.i8 -127
+  s8 = splat.i8x64 b8
+  x8 = viadd.i8x64 acc, s8
+  m64 = vbitmask.i8x64 x8
+  b16 = iconst.i16 3
+  s16 = splat.i16x32 b16
+  x16 = visub.i16x32 x8, s16
+  m32 = vbitmask.i16x32 x16
+  x32 = insertlane.i32x16 x16, m32, 15
+  x64 = insertlane.i64x8 x32, m64, 2
+  f32v = vstof.f32x16 x64
+  c32 = fconst.f32 0x3fc00000
+  sf32 = splat.f32x16 c32
+  f32p = vfadd.f32x16 f32v, sf32
+  f32m = vfcmp.f32x16 gt f32p, sf32
+  i32c = vftos_sat.i32x16 f32p
+  sel = vselect f32m, i32c, x64
+  c64 = fconst.f64 0x3ff4000000000000
+  sf64 = splat.f64x8 c64
+  f64r = vreduce_fadd.f64x8 sf64
+  f64b = bitcast.i64 f64r
+  next_acc = insertlane.i64x8 sel, f64b, 7
+  zero = iconst.i32 0
+  z = splat.i32x16 zero
+  same = viadd.i32x16 next_acc, z
+  next_acc2 = call @helper_v512(same, acc)
+  i1 = iadd i, one
+  jump block1(next_acc2, i1)
+block3:
+  mask = vbitmask.i8x64 acc
+  sum = vreduce_iadd.i64x8 acc
+  return acc, mask, sum
+}
+"#;
+
+    let orig = parse_module(src).unwrap_or_else(|e| panic!("parse failed: {e}"));
+    verify_module(&orig).unwrap_or_else(|e| panic!("verify failed: {e}"));
+
+    let v_a = Val::v512([
+        0x8001_8203_8405_8607_8809_8a0b_8c0d_8e0f,
+        0x9011_9213_9415_9617_9819_9a1b_9c1d_9e1f,
+        0xa021_a223_a425_a627_a829_aa2b_ac2d_ae2f,
+        0xb031_b233_b435_b637_b839_ba3b_bc3d_be3f,
+    ]);
+    let v_b = Val::v512([
+        0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
+        0x0f1e_2d3c_4b5a_6978_8796_a5b4_c3d2_e1f0,
+        0xffff_ffff_0000_0000_7fff_ffff_8000_0000,
+        0x0000_0000_0000_0001_ffff_ffff_ffff_fffe,
+    ]);
+    let h_a = Val::v256(v_a.as_v512()[0], v_a.as_v512()[3]);
+    let h_b = Val::v256(v_b.as_v512()[1], v_b.as_v512()[2]);
+
+    let f_whole = orig.decls.func_by_name("whole_slot_v512").unwrap();
+    let f_mixed = orig.decls.func_by_name("mixed_slot_and_dse_guard").unwrap();
+    let f_ro = orig.decls.func_by_name("unwritten_slot_and_rodata").unwrap();
+    let f_halves = orig.decls.func_by_name("halves_fold").unwrap();
+    let f_loop = orig.decls.func_by_name("wide_ops_and_loop").unwrap();
+
+    let cases = vec![
+        (f_whole, vec![v_a, Val::i64(1)]),
+        (f_whole, vec![v_b, Val::i64(0)]),
+        (f_mixed, vec![v_a, Val::i64(0xdead_beef_cafe_babeu64 as i64)]),
+        (f_ro, vec![v_b]),
+        (f_halves, vec![h_a, h_b]),
+        (f_loop, vec![v_a, Val::i64(3)]),
+        (f_loop, vec![v_b, Val::i64(0)]),
+    ];
+
+    let base = outcomes(&orig, &cases);
+    for (idx, o) in base.iter().enumerate() {
+        assert!(o.result.is_ok(), "case {idx} trapped at O0: {:?}", o.result);
+    }
+    // The values themselves, where they are easy to state.
+    let expected_mixed = 0x1122334455667788u64.wrapping_add(0xdead_beef_cafe_babeu64);
+    assert_eq!(base[2].result, Ok(vec![Val::i64(expected_mixed as i64)]));
+    assert_eq!(base[4].result, Ok(vec![h_a, h_b, Val::zero(Type::V512)]));
+    assert_eq!(base[6].result.as_ref().unwrap()[0], v_b);
+
+    // Each pass on its own, verified after every one.
+    let full_passes = pipeline(OptLevel::O3);
+    let step_opt = apply_passes(0, &orig, &full_passes, OptLevel::O3);
+    compare("v512 per-pass O3", 0, &orig, &step_opt, &cases, &base);
+
+    for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+        let mut m = orig.clone();
+        optimize_module(&mut m, level);
+        verify_module(&m).unwrap_or_else(|e| panic!("{level:?}: {e}"));
+        compare(&format!("v512 {level:?}"), 0, &orig, &m, &cases, &base);
     }
 }

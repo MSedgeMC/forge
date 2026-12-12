@@ -245,36 +245,46 @@ fn body<'a>(dis: &'a str, name: &str) -> Option<&'a str> {
     Some(&rest[..end])
 }
 
-/// On AArch64, the calls whose target is known are `bl`, or gone into
-/// their caller; the others stay `blr`, one in each function that has one.
+/// At O1 as at O2, the calls whose target is known are direct (AArch64
+/// `bl`, x86-64 `call`), or gone into their caller; the others stay
+/// indirect (`blr`, `call *`), one in each function that has one.
 #[test]
 fn known_targets_are_direct_calls() {
-    if !common::aarch64() || !common::native() {
+    let arm = common::aarch64();
+    if !common::native() || !(arm || common::test_triple().starts_with("x86_64")) {
         return;
     }
-    let obj = common::tmpdir().join(format!("devirt-dis-{}.o", std::process::id()));
-    std::fs::write(&obj, common::compile_ir(IR, forge::OptLevel::O2)).unwrap();
-    let dis = common::disasm(&obj);
-    let _ = std::fs::remove_file(&obj);
-    if dis.is_empty() {
-        eprintln!("skipping: no disassembler");
-        return;
+    let indirect = |b: &str| {
+        if arm {
+            b.matches("\tblr\t").count() + b.matches("\tbr\t").count()
+        } else {
+            b.lines().filter(|l| (l.contains("\tcall") || l.contains("\tjmp")) && l.contains('*')).count()
+        }
+    };
+    for opt in [forge::OptLevel::O1, forge::OptLevel::O2] {
+        let obj = common::tmpdir().join(format!("devirt-dis-{opt:?}-{}.o", std::process::id()));
+        std::fs::write(&obj, common::compile_ir(IR, opt)).unwrap();
+        let dis = common::disasm_any(&obj);
+        let _ = std::fs::remove_file(&obj);
+        if dis.is_empty() {
+            eprintln!("skipping: no disassembler");
+            return;
+        }
+        let mut seen = 0;
+        for direct in ["same_join", "agree_join", "via_helper", "via_apply", "returned", "helper", "helper.slow", "apply"] {
+            let Some(b) = body(&dis, direct) else { continue };
+            seen += 1;
+            assert_eq!(indirect(b), 0, "{opt:?} {direct}:\n{b}");
+        }
+        assert!(seen >= 4, "{opt:?}:\n{dis}");
+        // `helper_rw` is not split by `fastpath`: its loop comes back to the
+        // test the fast way would keep.
+        for kept in ["differ_join", "rw_join", "dynamic", "helper_rw"] {
+            let b = body(&dis, kept).unwrap_or_else(|| panic!("{opt:?}: no {kept} in:\n{dis}"));
+            assert_eq!(indirect(b), 1, "{opt:?} {kept}:\n{b}");
+        }
+        assert_eq!(indirect(&dis), 4, "{opt:?}:\n{dis}");
     }
-    let indirect = |b: &str| b.matches("\tblr\t").count() + b.matches("\tbr\t").count();
-    let mut seen = 0;
-    for direct in ["same_join", "agree_join", "via_helper", "via_apply", "returned", "helper", "helper.slow", "apply"] {
-        let Some(b) = body(&dis, direct) else { continue };
-        seen += 1;
-        assert_eq!(indirect(b), 0, "{direct}:\n{b}");
-    }
-    assert!(seen >= 4, "{dis}");
-    // `helper_rw` is not split by `fastpath`: its loop comes back to the
-    // test the fast way would keep.
-    for kept in ["differ_join", "rw_join", "dynamic", "helper_rw"] {
-        let b = body(&dis, kept).unwrap_or_else(|| panic!("no {kept} in:\n{dis}"));
-        assert_eq!(indirect(b), 1, "{kept}:\n{b}");
-    }
-    assert_eq!(indirect(&dis), 4, "{dis}");
 }
 
 /// A C++ exception thrown by a callee that was called through a vtable:

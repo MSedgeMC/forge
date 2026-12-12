@@ -56,6 +56,9 @@ pub struct GenConfig {
     pub wide: bool,
     /// Use v128 values and the vector instructions.
     pub vectors: bool,
+    /// Slots that live for a few statements only, between lifetime markers
+    /// (off by default: the programs of a seed stay what they were).
+    pub scopes: bool,
 }
 
 impl Default for GenConfig {
@@ -70,6 +73,7 @@ impl Default for GenConfig {
             loops: true,
             wide: true,
             vectors: true,
+            scopes: false,
         }
     }
 }
@@ -223,6 +227,7 @@ pub fn rand_val(rng: &mut Rng, ty: Type) -> Val {
         Type::F32 => Val::f32(interesting_float(rng) as f32),
         Type::F64 => Val::f64(interesting_float(rng)),
         Type::V256 => Val::v256(interesting_int(rng, Type::V128), interesting_int(rng, Type::V128)),
+        Type::V512 => Val::v512(std::array::from_fn(|_| interesting_int(rng, Type::V128))),
         _ => Val::new(ty, interesting_int(rng, ty)),
     }
 }
@@ -615,6 +620,10 @@ impl FnGen<'_, '_> {
 
     fn stmt(&mut self, nest: usize) {
         let can_nest = nest < self.cfg.max_nest;
+        if self.cfg.scopes && self.cfg.memory && can_nest && self.rng.chance(1, 6) {
+            self.scoped_slot(nest);
+            return;
+        }
         let k = self.rng.below(if self.cfg.vectors { 37 } else { 33 });
         match k {
             33..=34 => {
@@ -660,6 +669,33 @@ impl FnGen<'_, '_> {
                 let v = self.expr(t, 0);
                 self.b.def_var(var, v);
             }
+        }
+    }
+
+    /// A slot that lives for the statements of a scope (MIR's `StorageLive`
+    /// .. `StorageDead`): started, filled, used by them like the others
+    /// (escaping to `sink_mem` and `clobber`), and ended where they do not
+    /// leave the function. Nothing uses it afterwards.
+    fn scoped_slot(&mut self, nest: usize) {
+        let size = 16 + 8 * self.rng.below(7) as u32;
+        let s = self.b.func.create_stack_slot(size, 8);
+        self.b.lifetime(LifetimeKind::Start, s);
+        let a = self.b.stack_addr(s, 0);
+        if self.rng.chance(1, 2) {
+            let z = self.b.iconst(Type::I8, self.rng.below(256) as i64);
+            let l = self.b.iconst(Type::I64, size as i64);
+            self.b.memop(MemOpKind::Set, a, z, l);
+        } else {
+            for k in 0..size / 8 {
+                let v = self.expr(Type::I64, 1);
+                self.b.store(MemFlags::trusted(), v, a, (k * 8) as i32);
+            }
+        }
+        self.slots.push((s, size));
+        self.stmts(nest + 1);
+        self.slots.retain(|&(x, _)| x != s);
+        if !self.b.is_filled() {
+            self.b.lifetime(LifetimeKind::End, s);
         }
     }
 
@@ -1206,7 +1242,13 @@ impl FnGen<'_, '_> {
                     | VecShape::I32x8
                     | VecShape::I64x4
                     | VecShape::F32x8
-                    | VecShape::F64x4 => unreachable!("progen only generates 128-bit vector shapes"),
+                    | VecShape::F64x4
+                    | VecShape::I8x64
+                    | VecShape::I16x32
+                    | VecShape::I32x16
+                    | VecShape::I64x8
+                    | VecShape::F32x16
+                    | VecShape::F64x8 => unreachable!("progen only generates 128-bit vector shapes"),
                 };
                 let op = *self.rng.pick(ops);
                 let a = self.vexpr(d);

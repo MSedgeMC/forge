@@ -19,8 +19,11 @@
 //!   for cleanups and terminate pads: a catch handler in cleanup code that
 //!   takes the exception or can continue is refused. A cleanup ends by
 //!   resuming (`call _Unwind_Resume`): to the caller, or to the pad that
-//!   resume is invoked to. [`split_colors`] clones code that runs in
-//!   several funclets.
+//!   resume is invoked to. Cleanup code that reaches code of the parent or
+//!   of a catch funclet (tail merging leaves one panic for the normal code
+//!   and a cleanup that fail alike) runs a copy of it, unless that code can
+//!   return, which a cleanup cannot. [`split_colors`] clones code that runs
+//!   in several funclets.
 //! * *States* ([`analyze`]): each cleanup pad and each try block gets
 //!   states numbered as LLVM numbers them, so `UnwindMap`, `TryBlockMap`
 //!   and the state of every call follow.
@@ -28,6 +31,7 @@
 //!   cleanup code become functions of their own, which share the parent's
 //!   frame; see the [`outline`](mod@outline) module.
 
+use forge_ir::analysis::{Cfg, DomTree};
 use forge_ir::{Block, BlockCall, Function, Inst, InstData, ModuleDecls, Value};
 
 pub mod outline;
@@ -244,6 +248,27 @@ fn dead_ends(f: &Function, decls: &ModuleDecls) -> Vec<bool> {
     dead
 }
 
+/// Per block (by index): can code from it reach a `return` without unwind
+/// edges? Code that cannot ends in a `trap`, a resume or a loop, so cleanup
+/// code may run a copy of it.
+fn returns(f: &Function) -> Vec<bool> {
+    let mut preds: Vec<SmallVec<[Block; 2]>> = vec![SmallVec::new(); f.blocks.len()];
+    for &b in &f.layout {
+        for s in normal_successors(f, b) {
+            preds[s.index()].push(b);
+        }
+    }
+    let mut returns = vec![false; f.blocks.len()];
+    let mut stack: Vec<Block> =
+        f.layout.iter().copied().filter(|&b| matches!(f.terminator(b).map(|t| f.inst(t)), Some(InstData::Return { .. }))).collect();
+    while let Some(b) = stack.pop() {
+        if !std::mem::replace(&mut returns[b.index()], true) {
+            stack.extend(preds[b.index()].iter().copied());
+        }
+    }
+    returns
+}
+
 /// Can the handler of the catch pad `pad` continue: return, resume, or
 /// join code that something else reaches? One that cannot is a terminate
 /// pad.
@@ -282,6 +307,7 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
     }
     let used = read_values(f);
     let dead = dead_ends(f, decls);
+    let returns = returns(f);
     let mut catch_pad = FxHashMap::default();
     for &b in &f.layout {
         if let Some((_, _, pad, catch)) = invoke(f, b) {
@@ -299,17 +325,29 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
             if colors.contains(&color) {
                 continue;
             }
-            // Code that ends in a `trap` is copied into every funclet that
-            // reaches it.
-            let copied = dead[b.index()];
-            if color != Color::Parent && colors.contains(&Color::Parent) && !copied {
-                if color == Color::Cleanup {
-                    return Err(format!("{b}: cleanup code continues in the function's normal code"));
+            if color == Color::Cleanup {
+                // A cleanup ends by resuming, never in the code of another
+                // funclet: code of the parent or of a catch funclet that it
+                // reaches is copied into it ([`split_colors`]), unless that
+                // code can return.
+                if let Some(&other) = colors.iter().find(|&&c| c != Color::Cleanup)
+                    && returns[b.index()]
+                {
+                    return Err(match other {
+                        Color::Catch(p) => format!("{b}: cleanup code continues in the code of catch handler {p}"),
+                        _ => format!("{b}: cleanup code continues in the function's normal code"),
+                    });
                 }
-                continue;
-            }
-            if b != start && stop.iter().any(|s| colors.contains(s)) && !copied {
-                continue;
+            } else {
+                // Code that ends in a `trap` is copied into every funclet
+                // that reaches it.
+                let copied = dead[b.index()];
+                if color != Color::Parent && colors.contains(&Color::Parent) && !copied {
+                    continue;
+                }
+                if b != start && stop.iter().any(|s| colors.contains(s)) && !copied {
+                    continue;
+                }
             }
             let at = colors.partition_point(|&c| c < color);
             colors.insert(at, color);
@@ -381,8 +419,11 @@ pub fn colors(f: &Function, decls: &ModuleDecls) -> Result<Colors, String> {
 
 /// Gives every block one color: code that runs in several funclets is
 /// cloned for each color after the first, and so are the pads the clones
-/// unwind to (each pad keeps a single unwind edge). Returns whether `f`
-/// changed.
+/// unwind to (each pad keeps a single unwind edge). In copies made for
+/// cleanup code, invokes other than resumes are plain calls, as
+/// [`outline()`] makes those of [`Colors::dropped`]: their pads stay with
+/// the code copied, and so does the code those pads reach. Returns whether
+/// `f` changed.
 pub fn split_colors(f: &mut Function, decls: &ModuleDecls) -> Result<bool, String> {
     let mut changed = false;
     // Each round clones the code shared with one color, then colors again:
@@ -407,7 +448,11 @@ pub fn split_colors(f: &mut Function, decls: &ModuleDecls) -> Result<bool, Strin
             .map(|(pad, c)| (pad, if let Some(c @ Color::Catch(_)) = c { c } else { Color::Parent }))
             .collect();
         let mut extra: Vec<Color> = shared.iter().flat_map(|b| c.of[b.index()][1..].iter().copied()).collect();
-        extra.sort_unstable();
+        // The cleanup round last: its copies turn invokes into plain calls,
+        // and code whose first color is the cleanup's continues in them. A
+        // catch funclet that shares such code gets its own copy first, or it
+        // would continue in the cleanup's copy and lose its unwind edges.
+        extra.sort_unstable_by_key(|&c| (c == Color::Cleanup, c));
         extra.dedup();
         for color in extra.into_iter().take(1) {
             // The blocks to copy for `color`.
@@ -415,9 +460,11 @@ pub fn split_colors(f: &mut Function, decls: &ModuleDecls) -> Result<bool, Strin
             // The pads their invokes reach go with them, with the code those
             // reach up to the parent or `color` (where their catch funclets
             // return): the copies keep dominating their uses and every pad
-            // keeps a single unwind edge.
+            // keeps a single unwind edge. In cleanup code only the pads of
+            // resumes: its other invokes become plain calls.
             let mut seen: rustc_hash::FxHashSet<Block> = set.iter().copied().collect();
-            let mut stack: Vec<Block> = set.iter().filter_map(|&b| invoke(f, b).map(|i| i.2)).collect();
+            let kept = |i: &(Inst, Block, Block, bool)| color != Color::Cleanup || is_resume(f, decls, i.0);
+            let mut stack: Vec<Block> = set.iter().filter_map(|&b| invoke(f, b).filter(kept).map(|i| i.2)).collect();
             while let Some(b) = stack.pop() {
                 // Copies made for another color this round: the next
                 // round colors them.
@@ -428,7 +475,41 @@ pub fn split_colors(f: &mut Function, decls: &ModuleDecls) -> Result<bool, Strin
                 set.push(b);
                 stack.extend(f.successors(b));
             }
+            // The pads of the invokes that become plain calls stay with the
+            // originals, and so does the code they reach before the copied
+            // code: it runs after an original and keeps reading its values.
+            // It continues in a copy only where no other copied block
+            // dominates the block it enters, so no value of the copies is
+            // live there. Elsewhere it keeps the original, which the next
+            // round copies with the values of the originals.
+            let mut after: rustc_hash::FxHashSet<Block> = rustc_hash::FxHashSet::default();
+            let mut entries: rustc_hash::FxHashSet<Block> = rustc_hash::FxHashSet::default();
+            if color == Color::Cleanup {
+                let mut stack: Vec<Block> = set.iter().filter_map(|&b| invoke(f, b).filter(|i| !kept(i)).map(|i| i.2)).collect();
+                while let Some(b) = stack.pop() {
+                    if !seen.contains(&b) && after.insert(b) {
+                        stack.extend(f.successors(b));
+                    }
+                }
+                if !after.is_empty() {
+                    let dt = DomTree::compute(f, &Cfg::compute(f));
+                    entries = set.iter().copied().filter(|&s| !set.iter().any(|&d| d != s && dt.dominates(d, s))).collect();
+                }
+            }
             let (bmap, vmap) = clone_blocks(f, &set);
+            if color == Color::Cleanup {
+                // An exception that leaves cleanup code terminates (`colors`
+                // checked the catch pads these reach).
+                for &b in &set {
+                    let nb = bmap[&b];
+                    let Some(t) = f.terminator(nb) else { continue };
+                    if let InstData::Invoke { normal, .. } = *f.inst(t)
+                        && f.invoking_call(nb).is_none_or(|call| !is_resume(f, decls, call))
+                    {
+                        *f.inst_mut(t) = InstData::Jump { dest: normal };
+                    }
+                }
+            }
             // The code that runs in `color` from now on goes to the copies,
             // and so do the catch funclets that return to `color` (their
             // continuation is the code of `color` they reach).
@@ -440,15 +521,21 @@ pub fn split_colors(f: &mut Function, decls: &ModuleDecls) -> Result<bool, Strin
             let users: Vec<Block> = f.layout.iter().copied().filter(|&b| b.index() < c.of.len() && stays(b)).collect();
             for b in users {
                 let own = c.of[b.index()].first().copied();
+                let after = after.contains(&b);
                 let insts = f.block_insts(b).to_vec();
                 for i in insts {
-                    f.map_args(i, |v| vmap.get(&v).copied().unwrap_or(v));
+                    if !after {
+                        f.map_args(i, |v| vmap.get(&v).copied().unwrap_or(v));
+                    }
                     if f.inst(i).is_terminator() {
                         f.for_each_dest_mut(i, |bc| {
                             // A block included only because its catch funclet returns to
                             // `color` keeps edges to blocks that belong to its own color
                             // (e.g., shared dead-end code ending in a `trap`).
                             if own != Some(color) && own.is_some_and(|o| c.of.get(bc.block.index()).is_some_and(|cs| cs.contains(&o))) {
+                                return;
+                            }
+                            if after && !entries.contains(&bc.block) {
                                 return;
                             }
                             if let Some(&to) = bmap.get(&bc.block) {

@@ -386,8 +386,9 @@ const MAX_FROZEN_ZEROED: usize = 256;
 /// and what they guarded goes: std's alloc-error `HOOK` (never set: the
 /// default hook is called directly), `Backtrace`'s and `std_detect`'s
 /// caches on wasm. The atomic loads of such a static become plain loads:
-/// no store publishes anything through it. Returns how many statics
-/// changed.
+/// no store publishes anything through it (except in a module with the
+/// wasm32 `atomics` feature, where every atomic access is kept). Returns
+/// how many statics changed.
 pub(crate) fn freeze_unwritten_statics<S: std::hash::BuildHasher>(
     m: &mut ir::Module,
     private: &std::collections::HashSet<String, S>,
@@ -471,6 +472,11 @@ pub(crate) fn freeze_unwritten_statics<S: std::hash::BuildHasher>(
     }
     if count == 0 {
         return 0;
+    }
+    // With wasm32 `atomics` an atomic access stays one, whatever it reads:
+    // the memory may be shared, and no pass decides otherwise there.
+    if m.decls.wasm_features.contains(ir::WasmFeatures::ATOMICS) {
+        return count;
     }
     for f in m.bodies.iter_mut().flatten() {
         let loads: Vec<_> = f
@@ -1393,7 +1399,7 @@ pub(crate) fn native_object(module: &Path, base: &crate::backend::CompileOptions
     let mut key = Key::new();
     key.field(scan.raw_bytes());
     key.field(base.triple.as_bytes());
-    key.field(&[base.verify as u8, base.function_sections as u8, inline_policy as u8, base.static_reloc as u8, base.no_unique_section_names as u8]);
+    key.field(&[base.verify as u8, base.function_sections as u8, inline_policy as u8, base.static_reloc as u8, base.no_unique_section_names as u8, base.fold_identical as u8]);
     key_pgo_into(&base.pgo, &mut key);
     // The configuration includes the plugin identity and backend flags.
     // Outside the Forge driver no such identity is available.
@@ -1553,7 +1559,7 @@ pub(crate) fn write_as_with_digest(
     use std::fmt::Write as _;
     use std::io::Write as _;
     let level_tag = format_opt_level(level, opt_size);
-    let text_mode = crate::env_flag("FORGE_LTO_TEXT");
+    let text_mode = text_sidecar_fits(crate::env_flag("FORGE_LTO_TEXT"), module, private, asm_syms);
     let mut id = String::new();
     let tmp = path.with_extension(format!("forge-lto.tmp{}", std::process::id()));
     if text_mode {
@@ -1756,6 +1762,33 @@ fn is_mangled(name: &str) -> bool {
 fn sym_at(s: &str) -> &str {
     let end = s.bytes().position(|c| matches!(c, b' ' | b'\t' | b'\n' | b'(' | b')' | b',' | b'+' | b'-' | b'\r')).unwrap_or(s.len());
     &s[..end]
+}
+
+/// Whether the text sidecar cannot carry `name` back: it writes one name per
+/// line and [`sym_at`] stops at a delimiter, so a name holding one reads back
+/// shorter (or empty). An empty name has no text form either.
+fn text_name_unrepresentable(name: &str) -> bool {
+    name.is_empty() || name.contains([' ', '\t', '\n', '(', ')', ',', '+', '-', '\r'])
+}
+
+/// Whether the text sidecar can carry the module back: `FORGE_LTO_TEXT` asks
+/// for text, but it writes names unquoted, one per line, and the text reader
+/// stops a name at a delimiter. A module with such a name takes the binary
+/// sidecar instead of a file the reader cannot read back.
+fn text_sidecar_fits(
+    text: bool,
+    module: &ir::Module,
+    private: &[String],
+    asm_syms: &[String],
+) -> bool {
+    text && module
+        .decls
+        .funcs
+        .iter()
+        .map(|f| f.name.as_str())
+        .chain(module.decls.datas.iter().map(|d| d.name.as_str()))
+        .chain(private.iter().chain(asm_syms).map(String::as_str))
+        .all(|n| !text_name_unrepresentable(n))
 }
 
 fn intern<'a>(table: &mut rustc_hash::FxHashMap<&'a str, u32>, syms: &mut Vec<Sym>, name: &'a str) -> u32 {
@@ -2837,6 +2870,93 @@ fn sidecar_roundtrips_opt_size_in_wire_text_deferred_and_pruned() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a_text_sidecar_is_not_written_for_a_symbol_name_it_cannot_read_back() {
+    // A name from assembly or a C export can hold anything; the text format
+    // writes it unquoted after `@` and ends it at the first delimiter.
+    for name in [
+        "asm(tab)", "x)", "a b", "a-b", "a+b", "a,b", "a\tb", "a\nb", "a\rb", "a ",
+    ] {
+        assert!(text_name_unrepresentable(name), "{name}");
+        let cut = sym_at(name);
+        assert!(
+            cut.len() < name.len() && cut != name,
+            "{name}: the text reader reads {cut:?}"
+        );
+    }
+    for name in ["_RNvC6_123foo3barE", "_RNvNtC3std3mem1x", "x_1", "main"] {
+        assert!(!text_name_unrepresentable(name), "{name}");
+        assert_eq!(sym_at(name), name);
+    }
+    let mut m =
+        ir::parse::parse_module("func @f(i64) -> i64 export {\nblock0(v0: i64):\n  return v0\n}\n")
+            .unwrap();
+    assert!(text_sidecar_fits(true, &m, &[], &[]));
+    assert!(
+        !text_sidecar_fits(false, &m, &[], &[]),
+        "text must be asked for"
+    );
+    assert!(
+        !text_sidecar_fits(true, &m, &["a b".to_string()], &[]),
+        "a header name"
+    );
+    assert!(
+        !text_sidecar_fits(true, &m, &[], &["a-b".to_string()]),
+        "an asm name"
+    );
+    m.decls.funcs[0].name = "a(b".to_string();
+    assert!(
+        !text_sidecar_fits(true, &m, &[], &[]),
+        "a name in the module body"
+    );
+
+    // What the text writer would write for "a b": the header keeps the name,
+    // but the reader of the body stops it at the space, so the module comes
+    // back with a different symbol.
+    let bad = "a b".to_string();
+    let text = format!(
+        "{MAGIC} 1 0 2\n{bad}\nfunc @{bad}(i64) -> i64 export {{\nblock0(v0: i64):\n  return v0\n}}\n"
+    );
+    let s = scan_text(Path::new("text.forge-lto"), text, false).unwrap();
+    assert_eq!(s.private, std::slice::from_ref(&bad));
+    assert_ne!(
+        s.syms[s.funcs[0].sym as usize].hash,
+        name_hash(&bad),
+        "the text body cut the name"
+    );
+
+    // `FORGE_LTO_TEXT` is the process environment, which a test cannot set
+    // without racing every other test: the same write with the text sidecar
+    // taken must still produce a sidecar that reads the name back whole.
+    let dir = std::env::temp_dir().join(format!("forge-lto-text-sym-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("liba.forge-lto");
+    let m =
+        ir::parse::parse_module("func @f(i64) -> i64 export {\nblock0(v0: i64):\n  return v0\n}\n")
+            .unwrap();
+    let (id, digest) = write_as_with_digest(
+        &path,
+        &m,
+        std::slice::from_ref(&bad),
+        &[],
+        2,
+        ir::OptSize::None,
+        Some("aarch64-apple-darwin"),
+        true,
+    )
+    .unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let header = std::str::from_utf8(bytes.split(|&b| b == b'\n').next().unwrap()).unwrap();
+    assert!(header.starts_with(MAGIC_WIRE), "{header}");
+    assert_eq!(id.len(), 32);
+    assert!(digest.is_some(), "the binary sidecar publishes its digest");
+    let s = scan(&path, true).unwrap();
+    assert_eq!(s.private, [bad], "the name reads back whole");
+    assert!(s.into_module().is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(feature = "backend")]
 #[test]
 fn the_archive_index_identifies_a_stub_even_without_its_module() {
@@ -3128,6 +3248,28 @@ fn statics_nothing_live_writes_become_read_only() {
     // The atomic load of a constant is a plain load.
     let text = ir::print::module_to_string(&m);
     assert!(text.contains("v1 = load.i8 notrap aligned v0"), "{text}");
+}
+
+/// With the wasm32 `atomics` feature the statics are frozen all the same,
+/// but an atomic load stays one: `memory.atomic.wait32` and the other
+/// threads' instances are not in the module.
+#[test]
+fn statics_frozen_with_wasm_atomics_keep_their_atomic_loads() {
+    let text = concat!(
+        "data @used local bss align 4 zero 4\n",
+        "func @main() -> i32 export {\nblock0:\n",
+        "  v0 = symbol_addr @used\n  v1 = atomic_load.i32 seqcst v0\n  return v1\n}\n",
+    );
+    for (atomics, load) in [(false, "v1 = load.i32 notrap aligned v0"), (true, "v1 = atomic_load.i32 seqcst v0")] {
+        let prefix = if atomics { "ptr32\nwasm_atomics\n" } else { "ptr32\n" };
+        let mut m = ir::parse::parse_module(&format!("{prefix}{text}")).unwrap();
+        assert_eq!(m.decls.wasm_features.contains(ir::WasmFeatures::ATOMICS), atomics);
+        let none = std::collections::HashSet::<String>::new();
+        assert_eq!(freeze_unwritten_statics(&mut m, &none, &none, None), 1);
+        assert_eq!(m.decls.data(m.decls.data_by_name("used").unwrap()).kind, ir::DataKind::ReadOnly);
+        let text = ir::print::module_to_string(&m);
+        assert!(text.contains(load), "atomics {atomics}: {text}");
+    }
 }
 
 /// `tests/run_forge_dylib_lto.sh` with the plugin `FORGE_BACKEND` names

@@ -617,7 +617,7 @@ int main(void) {
 ///   `cmp; csel; b.cc`, the repeated compare dropped, no `cset`;
 /// - a select on an overflow flag (`saturating_sub`, `saturating_add`):
 ///   `subs; csel`, not `subs; cset; tst; csel`;
-/// - the carry into the high half of an `i128` sum: `adds; cinc`.
+/// - the carry into the high half of an `i128` sum: `adds; adc`.
 #[test]
 fn flags_feed_selects_and_increments_without_a_cset() {
     require_cc!();
@@ -710,11 +710,221 @@ int main(void) {
         assert!(!dis.contains("cset\t"), "no 0/1 value is made:\n{dis}");
         assert!(!dis.contains("tst\t"), "no 0/1 value is tested:\n{dis}");
         let n = |a: &str, b: &str| dis.matches(a).count() + dis.matches(b).count();
-        assert_eq!(n("cinc\t", "csinc\t"), 2, "part and carry:\n{dis}");
+        assert_eq!(n("cinc\t", "csinc\t"), 1, "part:\n{dis}");
+        assert_eq!(dis.matches("adc\t").count(), 1, "carry:\n{dis}");
         // One compare each in `part` and `selbr`: the repeated one is dropped.
         assert_eq!(dis.matches("cmp\t").count(), 2, "{dis}");
         assert_eq!(dis.matches("subs\t").count(), 2, "satsub, satsub3:\n{dis}");
         assert_eq!(dis.matches("adds\t").count(), 2, "satadd, carry:\n{dis}");
+    }
+}
+
+/// `x.saturating_add(1)` passed to a jump (the start of a range loop) while
+/// the wrapped sum `x + 1` is also read before the jump. The select is sunk
+/// to the jump; the add it reads the carry of must not move there with it
+/// when an instruction before the jump reads the sum: the sum would be
+/// read before it is defined ("vreg used before its definition").
+/// - `between`: the sum read by an instruction of its own;
+/// - `sibling`: by another jump argument, sunk to the jump ahead of the select;
+/// - `onlyjump`: by the jump itself only (the add may move: no read before it);
+/// - `range`: a loop from the saturated start, the sum read in its body.
+#[test]
+fn saturating_add_sunk_into_a_jump_keeps_its_sum_defined_before_its_reads() {
+    require_cc!();
+    let ir = r#"
+func @between(i32, i32) -> i32 export {
+block0(a: i32, n: i32):
+  one = iconst.i32 1
+  v, o = uadd_overflow a, one
+  m = iconst.i32 -1
+  s = select o, m, v
+  d = isub n, v
+  jump block1(s)
+block1(x: i32):
+  r = bxor x, d
+  return r
+}
+func @sibling(i32, i32) -> i32 export {
+block0(a: i32, n: i32):
+  one = iconst.i32 1
+  v, o = uadd_overflow a, one
+  m = iconst.i32 -1
+  s = select o, m, v
+  d = isub n, v
+  jump block1(d, s)
+block1(x: i32, y: i32):
+  k = iconst.i32 3
+  y3 = imul y, k
+  r = bxor x, y3
+  return r
+}
+func @onlyjump(i32, i32) -> i32 export {
+block0(a: i32, n: i32):
+  one = iconst.i32 1
+  v, o = uadd_overflow a, one
+  m = iconst.i32 -1
+  s = select o, m, v
+  jump block1(s, v)
+block1(x: i32, y: i32):
+  k = iconst.i32 3
+  y3 = imul y, k
+  r = bxor x, y3
+  r2 = iadd r, n
+  return r2
+}
+func @range(i32, i32) -> i32 export {
+block0(a: i32, n: i32):
+  one = iconst.i32 1
+  v, o = uadd_overflow a, one
+  m = iconst.i32 -1
+  s = select o, m, v
+  d = isub n, v
+  z = iconst.i32 0
+  jump block1(s, z)
+block1(i: i32, acc: i32):
+  c = icmp ult i, n
+  brif c, block2, block3
+block2:
+  t = iadd acc, d
+  u = bxor t, i
+  i2 = iadd i, one
+  jump block1(i2, u)
+block3:
+  return acc
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+uint32_t between(uint32_t, uint32_t);
+uint32_t sibling(uint32_t, uint32_t);
+uint32_t onlyjump(uint32_t, uint32_t);
+uint32_t range(uint32_t, uint32_t);
+static uint32_t sat(uint32_t a) { return a == 0xffffffffu ? a : a + 1; }
+static uint32_t r_between(uint32_t a, uint32_t n) { return sat(a) ^ (n - (a + 1)); }
+static uint32_t r_sibling(uint32_t a, uint32_t n) { return (n - (a + 1)) ^ (sat(a) * 3); }
+static uint32_t r_onlyjump(uint32_t a, uint32_t n) { return (sat(a) ^ ((a + 1) * 3)) + n; }
+static uint32_t r_range(uint32_t a, uint32_t n) {
+  uint32_t d = n - (a + 1), acc = 0;
+  for (uint32_t i = sat(a); i < n; i++) acc = (acc + d) ^ i;
+  return acc;
+}
+int main(void) {
+  static const uint32_t in[][2] = {{1, 10}, {0xffffffffu, 5}, {0xfffffffeu, 0}, {7, 40}, {0, 0}, {0x7fffffffu, 3}, {0xfffffffeu, 0xffffffffu}};
+  int bad = 0;
+  for (unsigned k = 0; k < sizeof in / sizeof in[0]; k++) {
+    uint32_t a = in[k][0], n = in[k][1];
+    if (between(a, n) != r_between(a, n)) { printf("between %x %x: %x\n", a, n, between(a, n)); bad = 1; }
+    if (sibling(a, n) != r_sibling(a, n)) { printf("sibling %x %x: %x\n", a, n, sibling(a, n)); bad = 1; }
+    if (onlyjump(a, n) != r_onlyjump(a, n)) { printf("onlyjump %x %x: %x\n", a, n, onlyjump(a, n)); bad = 1; }
+    if (range(a, n) != r_range(a, n)) { printf("range %x %x: %x\n", a, n, range(a, n)); bad = 1; }
+  }
+  printf(bad ? "bad\n" : "ok\n");
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("satjump", ir, c, opt), "ok\n", "{opt:?}");
+    }
+}
+
+/// Both words of a 64-bit product passed to a jump, one of them also read
+/// by a jump argument sunk ahead of the other. Both words come from one
+/// `mul` only when that does not define a word after a read of it ("vreg
+/// used before its definition").
+/// - `hifirst`/`lofirst`: the high/low word read by `w + 1`, sunk first;
+/// - `shifirst`/`slofirst`: the same with the signed high word;
+/// - `onlyjump`: both words read by the jump only (one `mul`).
+#[test]
+fn product_words_sunk_into_a_jump_are_defined_before_their_reads() {
+    require_cc!();
+    let ir = r#"
+func @hifirst(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  hi = umulhi a, b
+  one = iconst.i64 1
+  s = iadd hi, one
+  lo = imul a, b
+  jump block1(s, lo)
+block1(x: i64, y: i64):
+  r = bxor x, y
+  return r
+}
+func @lofirst(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  lo = imul a, b
+  one = iconst.i64 1
+  s = iadd lo, one
+  hi = umulhi a, b
+  jump block1(s, hi)
+block1(x: i64, y: i64):
+  r = bxor x, y
+  return r
+}
+func @shifirst(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  hi = smulhi a, b
+  one = iconst.i64 1
+  s = iadd hi, one
+  lo = imul a, b
+  jump block1(s, lo)
+block1(x: i64, y: i64):
+  r = bxor x, y
+  return r
+}
+func @slofirst(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  lo = imul a, b
+  one = iconst.i64 1
+  s = iadd lo, one
+  hi = smulhi a, b
+  jump block1(s, hi)
+block1(x: i64, y: i64):
+  r = bxor x, y
+  return r
+}
+func @onlyjump(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  hi = umulhi a, b
+  lo = imul a, b
+  jump block1(lo, hi)
+block1(x: i64, y: i64):
+  k = iconst.i64 3
+  y3 = imul y, k
+  r = bxor x, y3
+  return r
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+uint64_t hifirst(uint64_t, uint64_t);
+uint64_t lofirst(uint64_t, uint64_t);
+uint64_t shifirst(uint64_t, uint64_t);
+uint64_t slofirst(uint64_t, uint64_t);
+uint64_t onlyjump(uint64_t, uint64_t);
+static uint64_t uhi(uint64_t a, uint64_t b) { return (uint64_t)(((unsigned __int128)a * b) >> 64); }
+static uint64_t shi(uint64_t a, uint64_t b) { return (uint64_t)(((__int128)(int64_t)a * (int64_t)b) >> 64); }
+int main(void) {
+  static const uint64_t in[][2] = {
+    {3, 5}, {0xffffffffffffffffu, 0xffffffffffffffffu}, {0x8000000000000000u, 2}, {0x123456789abcdef0u, 0xfedcba9876543210u},
+    {0, 7}, {0xffffffffffffffffu, 3}, {0x7fffffffffffffffu, 0x7fffffffffffffffu}, {0x8000000000000000u, 0x8000000000000000u},
+  };
+  int bad = 0;
+  for (unsigned k = 0; k < sizeof in / sizeof in[0]; k++) {
+    uint64_t a = in[k][0], b = in[k][1], lo = a * b;
+    if (hifirst(a, b) != ((uhi(a, b) + 1) ^ lo)) { printf("hifirst %llx %llx\n", (unsigned long long)a, (unsigned long long)b); bad = 1; }
+    if (lofirst(a, b) != ((lo + 1) ^ uhi(a, b))) { printf("lofirst %llx %llx\n", (unsigned long long)a, (unsigned long long)b); bad = 1; }
+    if (shifirst(a, b) != ((shi(a, b) + 1) ^ lo)) { printf("shifirst %llx %llx\n", (unsigned long long)a, (unsigned long long)b); bad = 1; }
+    if (slofirst(a, b) != ((lo + 1) ^ shi(a, b))) { printf("slofirst %llx %llx\n", (unsigned long long)a, (unsigned long long)b); bad = 1; }
+    if (onlyjump(a, b) != (lo ^ (uhi(a, b) * 3))) { printf("onlyjump %llx %llx\n", (unsigned long long)a, (unsigned long long)b); bad = 1; }
+  }
+  printf(bad ? "bad\n" : "ok\n");
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {
+        assert_eq!(common::run_opt("mulwordsjump", ir, c, opt), "ok\n", "{opt:?}");
     }
 }
 

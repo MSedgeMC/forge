@@ -21,6 +21,9 @@ tokio = { version = "1", default-features = false, features = ["rt", "time", "ne
 futures-util = { version = "0.3", default-features = false }
 bytes = { version = "1", default-features = false }
 zstd = { version = "0.14", default-features = false }
+# Release signatures (`sshsig.rs`): both already come with object_store.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 forge-x86_64.workspace = true

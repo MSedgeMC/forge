@@ -30,7 +30,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use crate::audit::{Lockfile, Paint, cargo_home, find_upwards, pad, parse_lockfile, valid_crate_name};
+use crate::audit::{Lockfile, Paint, cargo_home, find_upwards, is_crates_io_registry_dir, pad, parse_lockfile, valid_crate_name};
 use crate::semver::{Version, VersionReq};
 
 // ---------------------------------------------------------------- manifests
@@ -155,10 +155,14 @@ fn parse_dep(key: &str, item: &toml_edit::Item, kind: Kind, target: Option<&str>
     if t.get("workspace").and_then(|v| v.as_bool()) == Some(true)
         && let Some(w) = ws.and_then(|w| w.deps.get(key))
     {
+        // Cargo inherits the workspace entry as it is: a member may only add
+        // features, default-features and optional, so its own version, path,
+        // git, registry and package keys are ignored.
         dep.package = w.package.clone();
         dep.req = w.req.clone();
         dep.source = w.source.clone();
         dep.path = w.path.clone();
+        return dep;
     }
     if let Some(p) = s("package") {
         dep.package = p;
@@ -166,15 +170,31 @@ fn parse_dep(key: &str, item: &toml_edit::Item, kind: Kind, target: Option<&str>
     if let Some(v) = s("version") {
         dep.req = Some(v);
     }
+    // The source: a path or git checkout, or a registry. Cargo reserves
+    // `crates-io` for the default registry and accepts its index URLs, so
+    // naming either explicitly is still crates.io, not an alternative.
     if let Some(p) = s("path") {
         dep.source = Source::Path;
         dep.path = Some(workspace_path(base, Path::new(&p)));
     } else if t.get("git").is_some() {
         dep.source = Source::Git;
-    } else if t.get("registry").is_some() || t.get("registry-index").is_some() {
+    } else if let Some(name) = s("registry")
+        && name != "crates-io"
+    {
+        dep.source = Source::OtherRegistry;
+    } else if let Some(url) = s("registry-index")
+        && !is_crates_io_index(&url)
+    {
         dep.source = Source::OtherRegistry;
     }
     dep
+}
+
+/// Whether a `registry-index` URL is crates.io's: the git index or the
+/// sparse one (Cargo accepts either, with or without `sparse+`).
+fn is_crates_io_index(url: &str) -> bool {
+    let url = url.strip_prefix("sparse+").unwrap_or(url).trim_end_matches('/');
+    url == "https://github.com/rust-lang/crates.io-index" || url == "https://index.crates.io"
 }
 
 fn dep_tables(doc: &toml_edit::Document<String>) -> Vec<(Kind, Option<String>, &dyn toml_edit::TableLike)> {
@@ -222,6 +242,16 @@ fn table_deps(text: &str, table: &dyn toml_edit::TableLike, kind: Kind, target: 
         .collect()
 }
 
+/// The tables of `key`: `[[key]]`, or the inline `key = [{ ... }]` Cargo
+/// also accepts.
+fn item_tables<'a>(doc: &'a toml_edit::Document<String>, key: &str) -> Vec<&'a dyn toml_edit::TableLike> {
+    match doc.get(key) {
+        Some(toml_edit::Item::ArrayOfTables(a)) => a.iter().map(|t| t as &dyn toml_edit::TableLike).collect(),
+        Some(item) => item.as_array().map(|a| a.iter().filter_map(|v| v.as_inline_table()).map(|t| t as &dyn toml_edit::TableLike).collect()).unwrap_or_default(),
+        None => Vec::new(),
+    }
+}
+
 pub fn load_package(manifest: &Path, ws: Option<&Workspace>) -> Result<Package, String> {
     let (text, doc) = read_doc(manifest)?;
     let pkg = doc.get("package").ok_or_else(|| format!("{}: no [package]", shown(manifest)))?;
@@ -242,42 +272,113 @@ pub fn load_package(manifest: &Path, ws: Option<&Workspace>) -> Result<Package, 
     };
     let mut dev_targets = Vec::new();
     for section in ["test", "bench", "example"] {
-        if let Some(list) = doc.get(section).and_then(|t| t.as_array_of_tables()) {
-            dev_targets.extend(list.iter().filter_map(|t| t.get("path").and_then(|p| p.as_str())).map(|p| dir.join(p)));
+        for t in item_tables(&doc, section) {
+            if let Some(p) = t.get("path").and_then(|p| p.as_str()) {
+                dev_targets.push(dir.join(p));
+            }
         }
     }
     let version = pkg.get("version").and_then(|v| v.as_str()).map(str::to_string);
     Ok(Package { name, version, manifest: manifest.to_path_buf(), deps, build_script, dev_targets, ignored })
 }
 
-/// A `members` pattern: `*` and `?` match within one path component.
+/// A `members` pattern: `*`, `?` and `[...]` match within one path
+/// component, `**` any number of them.
 fn glob(root: &Path, pattern: &str) -> Vec<PathBuf> {
+    /// A `[...]` class at the start of `p`: whether `c` is in it, and the
+    /// pattern after the closing `]`. `None` for a malformed class, which
+    /// then matches a literal `[`.
+    fn class(p: &[u8], c: u8) -> Option<(bool, &[u8])> {
+        let in_set = |set: &[u8]| {
+            let mut hit = false;
+            let mut i = 0;
+            while i < set.len() {
+                if i + 3 <= set.len() && set[i + 1] == b'-' {
+                    hit |= set[i] <= c && c <= set[i + 2];
+                    i += 3;
+                } else {
+                    hit |= set[i] == c;
+                    i += 1;
+                }
+            }
+            hit
+        };
+        // As the glob crate Cargo uses: `[abc]`, `[a-z]`, `[!abc]`; the first
+        // character may be `]` and `^` is not a negation.
+        if let Some(body) = p.strip_prefix(b"!") {
+            let j = body.get(1..)?.iter().position(|&b| b == b']')?;
+            Some((!in_set(&body[..1 + j]), &body[2 + j..]))
+        } else {
+            let j = p.get(1..)?.iter().position(|&b| b == b']')?;
+            Some((in_set(&p[..1 + j]), &p[2 + j..]))
+        }
+    }
     fn matches(p: &[u8], s: &[u8]) -> bool {
         match (p.first(), s.first()) {
             (None, None) => true,
             (Some(b'*'), _) => matches(&p[1..], s) || (!s.is_empty() && matches(p, &s[1..])),
             (Some(b'?'), Some(_)) => matches(&p[1..], &s[1..]),
+            (Some(b'['), Some(c)) => match class(&p[1..], *c) {
+                Some((hit, rest)) => hit && matches(rest, &s[1..]),
+                None => *c == b'[' && matches(&p[1..], &s[1..]),
+            },
             (Some(a), Some(b)) if a == b => matches(&p[1..], &s[1..]),
             _ => false,
         }
     }
+    /// Every directory below `dir`, in name order. A link back to an ancestor
+    /// is not followed, so a directory cycle ends.
+    fn below(dir: &Path, ancestors: &mut Vec<PathBuf>, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        let mut found: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        found.sort();
+        for path in found {
+            out.push(path.clone());
+            let id = path.canonicalize().unwrap_or_else(|_| path.clone());
+            if ancestors.contains(&id) {
+                continue;
+            }
+            ancestors.push(id);
+            below(&path, ancestors, out);
+            ancestors.pop();
+        }
+    }
+    let parts: Vec<&str> = pattern.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
     let mut dirs = vec![root.to_path_buf()];
-    for part in pattern.split('/').filter(|p| !p.is_empty() && *p != ".") {
+    for (i, part) in parts.iter().enumerate() {
         let mut next = Vec::new();
-        for d in &dirs {
-            if part.contains(['*', '?']) {
-                let Ok(entries) = fs::read_dir(d) else { continue };
-                // `is_dir` follows links: Cargo keeps a member behind a symlinked directory.
-                let mut found: Vec<PathBuf> = entries.flatten().filter(|e| e.path().is_dir() && matches(part.as_bytes(), e.file_name().as_encoded_bytes())).map(|e| e.path()).collect();
-                found.sort();
-                next.extend(found);
-            } else {
-                next.push(d.join(part));
+        if *part == "**" {
+            // As the glob crate Cargo uses: `**` matches zero or more whole
+            // components, and a trailing `**` every directory below the one it
+            // starts at, not that directory itself.
+            let last = i + 1 == parts.len();
+            for d in &dirs {
+                if !last {
+                    next.push(d.clone());
+                }
+                let mut ancestors = vec![d.canonicalize().unwrap_or_else(|_| d.clone())];
+                below(d, &mut ancestors, &mut next);
+            }
+            next.sort();
+            next.dedup();
+        } else {
+            for d in &dirs {
+                if part.contains(['*', '?', '[']) {
+                    let Ok(entries) = fs::read_dir(d) else { continue };
+                    // `is_dir` follows links: Cargo keeps a member behind a symlinked directory.
+                    let mut found: Vec<PathBuf> = entries.flatten().filter(|e| e.path().is_dir() && matches(part.as_bytes(), e.file_name().as_encoded_bytes())).map(|e| e.path()).collect();
+                    found.sort();
+                    next.extend(found);
+                } else {
+                    next.push(d.join(part));
+                }
             }
         }
         dirs = next;
     }
-    dirs
+    // Cargo falls back to the pattern as a literal path when it matches
+    // nothing: a directory may be named like the pattern, brackets and all.
+    if dirs.is_empty() { vec![root.join(pattern)] } else { dirs }
 }
 
 fn load_workspace(manifest: &Path, with_members: bool) -> Result<Workspace, String> {
@@ -432,6 +533,13 @@ fn scan_comments(src: &str) -> (String, Vec<std::ops::Range<usize>>) {
     let blank = |out: &mut Vec<u8>, s: &[u8]| out.extend(s.iter().map(|&c| if c == b'\n' { b'\n' } else { b' ' }));
     while i < b.len() {
         let c = b[i];
+        // Raw strings may have a byte or C-string prefix (`br`, `cr`).
+        let raw_prefix = match c {
+            b'r' => 1,
+            b'b' | b'c' if b.get(i + 1) == Some(&b'r') => 2,
+            _ => 0,
+        };
+        let raw = raw_prefix > 0 && matches!(b.get(i + raw_prefix), Some(b'"' | b'#')) && (i == 0 || !is_ident(b[i - 1]));
         if c == b'/' && b.get(i + 1) == Some(&b'/') {
             let end = b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |p| i + p);
             let doc = (b.get(i + 2) == Some(&b'/') && b.get(i + 3) != Some(&b'/')) || b.get(i + 2) == Some(&b'!');
@@ -475,18 +583,18 @@ fn scan_comments(src: &str) -> (String, Vec<std::ops::Range<usize>>) {
                 blank(&mut out, &b[i..j]);
             }
             i = j;
-        } else if c == b'"' || (c == b'r' && matches!(b.get(i + 1), Some(b'"' | b'#')) && (i == 0 || !is_ident(b[i - 1]))) {
-            // String literal (raw strings: r"..", r#".."#).
+        } else if c == b'"' || raw {
+            // String literal (raw strings: r"..", r#".."#, br"..", br#".."#, cr"..", cr#".."#).
             let start = i;
-            if c == b'r' {
-                let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
-                if b.get(i + 1 + hashes) != Some(&b'"') {
+            if raw {
+                let hashes = b[i + raw_prefix..].iter().take_while(|&&c| c == b'#').count();
+                if b.get(i + raw_prefix + hashes) != Some(&b'"') {
                     out.push(c);
                     i += 1;
                     continue;
                 }
                 let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
-                let body = i + 2 + hashes;
+                let body = i + raw_prefix + 1 + hashes;
                 i = b[body..].windows(close.len()).position(|w| w == close.as_slice()).map_or(b.len(), |p| body + p + close.len());
             } else {
                 i += 1;
@@ -499,7 +607,7 @@ fn scan_comments(src: &str) -> (String, Vec<std::ops::Range<usize>>) {
         } else if c == b'\'' {
             // A char literal ('x', '\n', '\u{..}'), or a lifetime.
             let end = if b.get(i + 1) == Some(&b'\\') {
-                b[i + 2..].iter().position(|&c| c == b'\'').map(|p| i + 3 + p)
+                b[i + 2..].iter().skip(1).position(|&c| c == b'\'').map(|p| i + 4 + p)
             } else {
                 let ch_len = src[i + 1..].chars().next().map_or(1, char::len_utf8);
                 (b.get(i + 1 + ch_len) == Some(&b'\'')).then_some(i + 2 + ch_len)
@@ -520,14 +628,15 @@ fn scan_comments(src: &str) -> (String, Vec<std::ops::Range<usize>>) {
 fn item_end(b: &[u8], mut i: usize) -> usize {
     let mut depth = 0usize;
     while i < b.len() {
+        if let Some(end) = skip_string(b, i) {
+            i = end;
+            continue;
+        }
         match b[i] {
-            b'"' => {
-                i += 1;
-                while i < b.len() && b[i] != b'"' {
-                    i += if b[i] == b'\\' { 2 } else { 1 };
-                }
+            b'\'' => {
+                i = skip_char(b, i);
+                continue;
             }
-            b'\'' if b.get(i + 2) == Some(&b'\'') => i += 2,
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' => depth = depth.saturating_sub(1),
             b'}' => {
@@ -545,8 +654,10 @@ fn item_end(b: &[u8], mut i: usize) -> usize {
 }
 
 /// The parts of a library or binary source that only tests compile: the
-/// items under `#[cfg(test)]` (or a `cfg` that needs `test`) and the doc
-/// comments (doctests). Everything else is blanked, offsets kept.
+/// items under `#[cfg(test)]` (or a `cfg` that only test builds satisfy) and
+/// the doc comments (doctests). Everything else is blanked, offsets kept.
+/// A kept item keeps its nested items too, even ones a test build disables,
+/// so names are over-approximated (never lost).
 pub fn test_only_text(src: &str) -> String {
     let (stripped, docs) = scan_comments(src);
     let b = stripped.as_bytes();
@@ -585,7 +696,13 @@ pub fn test_only_text(src: &str) -> String {
             end += 1;
         }
         let attr: String = stripped[j + 1..end.min(b.len())].chars().filter(|c| !c.is_whitespace()).collect();
-        let needs_test = attr.starts_with("cfg(") && !attr.contains("not(") && attr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| w == "test");
+        // Test-only means no normal build can have this configuration:
+        // `cfg(test)` or `cfg(all(test, ...))`, not `cfg(any(test, unix))`.
+        let needs_test = attr
+            .strip_prefix("cfg(")
+            .and_then(|a| a.strip_suffix(')'))
+            .and_then(parse_cfg)
+            .is_some_and(|cfg| possible(std::slice::from_ref(&cfg), true) && !possible(&[cfg], false));
         if !needs_test {
             continue;
         }
@@ -719,27 +836,483 @@ pub fn referenced_names(src: &str, into: &mut HashMap<String, usize>) {
 
 /// The `.rs` files of a package, nested packages and `target` left out.
 fn rust_files(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&d) else { continue };
-        for e in entries.flatten() {
-            let path = e.path();
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            let Ok(ty) = e.file_type() else { continue };
-            if ty.is_dir() {
-                if name.starts_with('.') || name == "target" || path.join("Cargo.toml").is_file() {
-                    continue;
+    /// Walks `d`, following links as rustc does, but never back into a
+    /// directory already on this path (a link cycle).
+    fn walk(d: &Path, ancestors: &mut Vec<PathBuf>, out: &mut Vec<PathBuf>) {
+        let id = d.canonicalize().unwrap_or_else(|_| d.to_path_buf());
+        if ancestors.contains(&id) {
+            return;
+        }
+        ancestors.push(id);
+        if let Ok(entries) = fs::read_dir(d) {
+            for e in entries.flatten() {
+                let path = e.path();
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                if path.is_dir() {
+                    if name.starts_with('.') || name == "target" || path.join("Cargo.toml").is_file() {
+                        continue;
+                    }
+                    walk(&path, ancestors, out);
+                } else if name.ends_with(".rs") {
+                    out.push(path);
                 }
-                stack.push(path);
-            } else if name.ends_with(".rs") {
-                out.push(path);
+            }
+        }
+        ancestors.pop();
+    }
+    let mut out = Vec::new();
+    walk(dir, &mut Vec::new(), &mut out);
+    out.sort();
+    out
+}
+
+/// A `mod name;` declaration: the module name, and the inline modules
+/// (`mod outer { ... }`) and `#[cfg(...)]` predicates it is nested in.
+struct ModuleDecl {
+    inline: Vec<String>,
+    name: String,
+    cfgs: Vec<Cfg>,
+}
+
+/// Skips a string literal at `i`, with its `b`, `c`, `r`, `br` or `cr`
+/// prefix: a plain string honors escapes, a raw one ends at `"` plus its
+/// `#`s. `None` when no literal starts there.
+fn skip_string(b: &[u8], i: usize) -> Option<usize> {
+    let mut j = i;
+    if matches!(b.get(j), Some(b'b' | b'c')) {
+        j += 1;
+    }
+    if b.get(j) == Some(&b'r') {
+        j += 1;
+    }
+    let hashes = b[j..].iter().take_while(|&&c| c == b'#').count();
+    if b.get(j + hashes) != Some(&b'"') {
+        return None;
+    }
+    let start = j + hashes + 1;
+    if hashes == 0 {
+        let mut k = start;
+        while k < b.len() {
+            match b[k] {
+                b'\\' => k += 2,
+                b'"' => return Some(k + 1),
+                _ => k += 1,
+            }
+        }
+        return Some(b.len());
+    }
+    let close: Vec<u8> = std::iter::once(b'"').chain(std::iter::repeat_n(b'#', hashes)).collect();
+    Some(b[start..].windows(close.len()).position(|w| w == close.as_slice()).map_or(b.len(), |p| start + p + close.len()))
+}
+
+/// Skips a char literal or a lifetime at `i`.
+fn skip_char(b: &[u8], i: usize) -> usize {
+    if b.get(i + 1) == Some(&b'\\') {
+        // The escaped character may be a quote (`'\''`): find the closing
+        // quote after it.
+        return b[i + 3..].iter().position(|&c| c == b'\'').map_or(i + 1, |p| i + 4 + p);
+    }
+    let rest = b.get(i + 1..).and_then(|s| std::str::from_utf8(s).ok()).unwrap_or_default();
+    let len = rest.chars().next().map_or(1, char::len_utf8);
+    if b.get(i + 1 + len) == Some(&b'\'') { i + 2 + len } else { i + 1 }
+}
+
+/// A parsed `cfg` predicate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Cfg {
+    /// A bare name (`unix`, `test`).
+    Atom(String),
+    /// `name = "value"` (`feature = "x"`).
+    KeyValue(String, String),
+    All(Vec<Cfg>),
+    Any(Vec<Cfg>),
+    Not(Box<Cfg>),
+}
+
+/// Parses a `cfg` expression (`any(test, unix)`).
+fn parse_cfg(text: &str) -> Option<Cfg> {
+    struct Parser<'a> {
+        b: &'a [u8],
+        i: usize,
+    }
+    impl Parser<'_> {
+        fn ws(&mut self) {
+            while self.b.get(self.i).is_some_and(u8::is_ascii_whitespace) {
+                self.i += 1;
+            }
+        }
+        fn eat(&mut self, c: u8) -> bool {
+            self.ws();
+            let found = self.b.get(self.i) == Some(&c);
+            if found {
+                self.i += 1;
+            }
+            found
+        }
+        fn ident(&mut self) -> Option<String> {
+            self.ws();
+            let start = self.i;
+            while self.b.get(self.i).is_some_and(|&c| is_ident(c) || c == b'-') {
+                self.i += 1;
+            }
+            std::str::from_utf8(&self.b[start..self.i]).ok().filter(|s| !s.is_empty()).map(str::to_string)
+        }
+        fn string(&mut self) -> Option<String> {
+            self.ws();
+            if self.b.get(self.i) != Some(&b'"') {
+                return None;
+            }
+            self.i += 1;
+            let start = self.i;
+            while self.b.get(self.i).is_some_and(|&c| c != b'"') {
+                self.i += 1;
+            }
+            let s = std::str::from_utf8(&self.b[start..self.i]).ok()?.to_string();
+            self.i += 1;
+            Some(s)
+        }
+        fn expr(&mut self) -> Option<Cfg> {
+            let word = self.ident()?;
+            match word.as_str() {
+                "all" | "any" => {
+                    self.eat(b'(').then_some(())?;
+                    let mut list = Vec::new();
+                    loop {
+                        if self.eat(b')') {
+                            break;
+                        }
+                        list.push(self.expr()?);
+                        if self.eat(b',') {
+                            continue;
+                        }
+                        if self.eat(b')') {
+                            break;
+                        }
+                        return None;
+                    }
+                    Some(if word == "all" { Cfg::All(list) } else { Cfg::Any(list) })
+                }
+                "not" => {
+                    self.eat(b'(').then_some(())?;
+                    let inner = self.expr()?;
+                    let _ = self.eat(b',');
+                    self.eat(b')').then_some(Cfg::Not(Box::new(inner)))
+                }
+                name => {
+                    if self.eat(b'=') {
+                        Some(Cfg::KeyValue(name.to_string(), self.string()?))
+                    } else {
+                        Some(Cfg::Atom(name.to_string()))
+                    }
+                }
             }
         }
     }
-    out.sort();
+    let mut p = Parser { b: text.as_bytes(), i: 0 };
+    let cfg = p.expr()?;
+    p.ws();
+    (p.i == p.b.len()).then_some(cfg)
+}
+
+/// The attribute's `cfg(...)` predicate, if it has one.
+fn cfg_attr(attr: &str) -> Option<Cfg> {
+    let attr = attr.trim();
+    let inner = attr.strip_prefix("cfg")?.trim_start().strip_prefix('(')?.strip_suffix(')')?;
+    parse_cfg(inner)
+}
+
+/// Adds every non-`test` atom of `cfg` to `keys`.
+fn cfg_keys<'a>(cfg: &'a Cfg, keys: &mut Vec<(&'a str, Option<&'a str>)>) {
+    let add = |key: (&'a str, Option<&'a str>), keys: &mut Vec<(&'a str, Option<&'a str>)>| {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    };
+    match cfg {
+        Cfg::Atom(n) if n != "test" => add((n, None), keys),
+        Cfg::Atom(_) => {}
+        Cfg::KeyValue(k, v) => add((k, Some(v)), keys),
+        Cfg::All(cs) | Cfg::Any(cs) => cs.iter().for_each(|c| cfg_keys(c, keys)),
+        Cfg::Not(c) => cfg_keys(c, keys),
+    }
+}
+
+fn holds(cfg: &Cfg, test: bool, atom: &dyn Fn(&str, Option<&str>) -> bool) -> bool {
+    match cfg {
+        Cfg::Atom(n) if n == "test" => test,
+        Cfg::Atom(n) => atom(n, None),
+        Cfg::KeyValue(k, v) => atom(k, Some(v)),
+        Cfg::All(cs) => cs.iter().all(|c| holds(c, test, atom)),
+        Cfg::Any(cs) => cs.iter().any(|c| holds(c, test, atom)),
+        Cfg::Not(c) => !holds(c, test, atom),
+    }
+}
+
+/// Whether all of `cfgs` can hold at once when `cfg(test)` is `test`.
+/// Every other cfg is free to be either way.
+fn possible(cfgs: &[Cfg], test: bool) -> bool {
+    let mut keys = Vec::new();
+    for cfg in cfgs {
+        cfg_keys(cfg, &mut keys);
+    }
+    // Too many unknowns to try them all: assume they can hold.
+    if keys.len() > 12 {
+        return true;
+    }
+    (0..1u32 << keys.len()).any(|mask| {
+        let atom = |name: &str, value: Option<&str>| {
+            if name == "test" && value.is_none() {
+                return test;
+            }
+            keys.iter().position(|&(k, v)| k == name && v == value).is_some_and(|p| mask >> p & 1 == 1)
+        };
+        cfgs.iter().all(|c| holds(c, test, &atom))
+    })
+}
+
+/// The `mod name;` declarations of `text`, with the inline modules and
+/// `#[cfg(...)]` predicates they are nested in. Literals are skipped;
+/// comments are expected to be stripped. A declaration a macro expands to is
+/// not seen.
+fn module_decls(text: &str) -> Vec<ModuleDecl> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    // The brace stack: `true` for an inline module (module scope continues).
+    let mut braces: Vec<bool> = Vec::new();
+    // Open inline modules: their name, the cfgs they added, and their depth.
+    let mut inline: Vec<(String, usize, usize)> = Vec::new();
+    let mut inline_cfgs: Vec<Cfg> = Vec::new();
+    // The `#[cfg(...)]`s of the item that follows.
+    let mut pending: Vec<Cfg> = Vec::new();
+    // A `mod name {` whose brace has not been counted yet.
+    let mut open_inline: Option<(String, Vec<Cfg>)> = None;
+    let mut depth = 0usize;
+    let mut i = 0;
+    let scope = |braces: &[bool]| braces.iter().all(|&inline| inline);
+    while i < b.len() {
+        if let Some(end) = skip_string(b, i) {
+            i = end;
+            continue;
+        }
+        match b[i] {
+            b'\'' => i = skip_char(b, i),
+            b'#' if scope(&braces) => {
+                if b.get(i + 1) == Some(&b'[')
+                    && let Some(end) = attr_end(b, i + 1)
+                {
+                    if let Some(cfg) = cfg_attr(&text[i + 2..end]) {
+                        pending.push(cfg);
+                    }
+                    i = end + 1;
+                    continue;
+                }
+                i += 1;
+            }
+            b'{' => {
+                let item = open_inline.take();
+                braces.push(item.is_some());
+                depth += 1;
+                if let Some((name, cfgs)) = item {
+                    inline.push((name, cfgs.len(), depth));
+                    inline_cfgs.extend(cfgs);
+                }
+                pending.clear();
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if braces.pop() == Some(true)
+                    && let Some((_, added, _)) = inline.pop()
+                {
+                    inline_cfgs.truncate(inline_cfgs.len() - added);
+                }
+                pending.clear();
+                i += 1;
+            }
+            b';' if scope(&braces) => {
+                pending.clear();
+                i += 1;
+            }
+            c if is_ident(c) => {
+                let start = i;
+                while b.get(i).is_some_and(|&c| is_ident(c)) {
+                    i += 1;
+                }
+                if &b[start..i] != b"mod" || !scope(&braces) {
+                    continue;
+                }
+                let mut j = i;
+                while b.get(j).is_some_and(u8::is_ascii_whitespace) {
+                    j += 1;
+                }
+                // A raw identifier names the module without its `r#`.
+                if b.get(j) == Some(&b'r') && b.get(j + 1) == Some(&b'#') && b.get(j + 2).is_some_and(|&c| is_ident(c)) {
+                    j += 2;
+                }
+                let name_start = j;
+                while b.get(j).is_some_and(|&c| is_ident(c)) {
+                    j += 1;
+                }
+                let Some(name) = text.get(name_start..j) else { continue };
+                while b.get(j).is_some_and(u8::is_ascii_whitespace) {
+                    j += 1;
+                }
+                match b.get(j) {
+                    Some(b';') if !name.is_empty() => {
+                        let mut cfgs = inline_cfgs.clone();
+                        cfgs.extend(pending.iter().cloned());
+                        out.push(ModuleDecl { inline: inline.iter().map(|(n, _, _)| n.clone()).collect(), name: name.to_string(), cfgs });
+                        pending.clear();
+                        i = j + 1;
+                    }
+                    Some(b'{') if !name.is_empty() => {
+                        // The brace itself is counted on the next pass.
+                        open_inline = Some((name.to_string(), std::mem::take(&mut pending)));
+                        i = j;
+                    }
+                    _ => {}
+                }
+            }
+            _ => i += 1,
+        }
+    }
     out
+}
+
+/// The index of the `]` that closes the attribute whose `[` is at `i`.
+fn attr_end(b: &[u8], mut i: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    while i < b.len() {
+        if let Some(end) = skip_string(b, i) {
+            i = end;
+            continue;
+        }
+        match b[i] {
+            b'\'' => {
+                i = skip_char(b, i);
+                continue;
+            }
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The files a `mod name;` declaration can name under `base`, after its
+/// inline modules.
+fn resolve_module(base: &Path, decl: &ModuleDecl) -> Vec<PathBuf> {
+    let mut dir = base.to_path_buf();
+    for part in &decl.inline {
+        dir.push(part);
+    }
+    [dir.join(format!("{}.rs", decl.name)), dir.join(&decl.name).join("mod.rs")].into_iter().filter(|p| p.is_file()).collect()
+}
+
+/// The directories a source's `mod name;` declarations resolve against: its
+/// own module directory (beside a crate root or `mod.rs`, in `<stem>/` for
+/// any other file), and the file's directory when Cargo also compiles it as a
+/// target of its own (every `.rs` directly in `tests/`, `benches/`,
+/// `examples/` and `src/bin/`).
+fn module_bases(file: &Path, root: &Path) -> Vec<PathBuf> {
+    let dir = file.parent().unwrap_or(Path::new("."));
+    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if matches!(name, "lib.rs" | "main.rs" | "build.rs" | "mod.rs") {
+        return vec![dir.to_path_buf()];
+    }
+    let mut bases = vec![dir.join(file.file_stem().unwrap_or_default())];
+    let bin_dir = root.join("src").join("bin");
+    let target_dir = (dir.parent() == Some(root) && matches!(dir.file_name().and_then(|d| d.to_str()), Some("tests" | "benches" | "examples")))
+        || dir == bin_dir;
+    if target_dir {
+        bases.push(dir.to_path_buf());
+    }
+    bases
+}
+
+/// The source files compiled only for tests: reachable from a crate root when
+/// `cfg(test)` is set, but not when it is not. Their names are
+/// dev-dependency uses. A `#[path]` override is not followed.
+fn test_only_files(files: &[PathBuf], root: &Path) -> HashSet<PathBuf> {
+    let mut test_edges: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    let mut normal_edges: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    for f in files {
+        let Ok(src) = fs::read_to_string(f) else { continue };
+        let bases = module_bases(f, root);
+        let mut test = Vec::new();
+        let mut normal = Vec::new();
+        // Doctests may use dev-dependencies, but their examples are not
+        // module declarations of the crate being scanned.
+        let (code, docs) = scan_comments(&src);
+        let mut code = code.into_bytes();
+        for range in docs {
+            for c in &mut code[range] {
+                if *c != b'\n' {
+                    *c = b' ';
+                }
+            }
+        }
+        let code = String::from_utf8(code).unwrap_or_default();
+        for decl in module_decls(&code) {
+            let in_test = possible(&decl.cfgs, true);
+            let in_normal = possible(&decl.cfgs, false);
+            for base in &bases {
+                for path in resolve_module(base, &decl) {
+                    if in_test && !test.contains(&path) {
+                        test.push(path.clone());
+                    }
+                    if in_normal && !normal.contains(&path) {
+                        normal.push(path.clone());
+                    }
+                }
+            }
+        }
+        test_edges.insert(f.clone(), test);
+        normal_edges.insert(f.clone(), normal);
+    }
+    let reach = |edges: &HashMap<PathBuf, Vec<PathBuf>>, from: Vec<PathBuf>| {
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let mut queue = from;
+        while let Some(f) = queue.pop() {
+            if !seen.insert(f.clone()) {
+                continue;
+            }
+            if let Some(next) = edges.get(&f) {
+                queue.extend(next.iter().filter(|n| !seen.contains(*n)).cloned());
+            }
+        }
+        seen
+    };
+    // Cargo compiles the library, the binaries and (for a build) the build
+    // scripts; `cargo test` compiles the first two with the test harness too.
+    // Integration test roots in tests/ and the like are dev targets.
+    let src_dir = root.join("src");
+    let bin_dir = src_dir.join("bin");
+    let lib = src_dir.join("lib.rs");
+    let main = src_dir.join("main.rs");
+    let build = root.join("build.rs");
+    // Only Cargo's conventional target paths are roots; a module may itself
+    // be named main.rs or lib.rs. Custom [[bin]] paths are not inferred.
+    let target = |f: &&PathBuf| {
+        let path = f.as_path();
+        path == lib.as_path()
+            || path == main.as_path()
+            || path.parent() == Some(bin_dir.as_path())
+            || (path.file_name().and_then(|n| n.to_str()) == Some("main.rs") && path.parent().and_then(Path::parent) == Some(bin_dir.as_path()))
+    };
+    let test_roots: Vec<PathBuf> = files.iter().filter(target).cloned().collect();
+    let normal_roots: Vec<PathBuf> = files.iter().filter(|f| target(f) || f.as_path() == build.as_path()).cloned().collect();
+    let normal = reach(&normal_edges, normal_roots);
+    let tests = reach(&test_edges, test_roots);
+    tests.difference(&normal).cloned().collect()
 }
 
 /// The `[lib] name` of a crate in Cargo's registry sources, when it is not
@@ -800,11 +1373,18 @@ fn file_kind(pkg: &Package, dir: &Path, file: &Path) -> Kind {
 pub fn find_unused(pkg: &Package) -> Vec<&Dep> {
     let dir = pkg.manifest.parent().unwrap_or(Path::new("."));
     let mut used: HashMap<Kind, HashMap<String, usize>> = HashMap::new();
-    for f in rust_files(dir) {
+    let files = rust_files(dir);
+    let test_only = test_only_files(&files, dir);
+    for f in files {
         let Ok(src) = fs::read_to_string(&f) else { continue };
-        let kind = file_kind(pkg, dir, &f);
+        let is_test_only = test_only.contains(&f);
+        let kind = if is_test_only { Kind::Dev } else { file_kind(pkg, dir, &f) };
         referenced_names(&src, used.entry(kind).or_default());
-        if kind == Kind::Normal {
+        if is_test_only {
+            // An out-of-line `#[cfg(test)]` module has the normal
+            // dependencies in scope too, like an inline one.
+            referenced_names(&src, used.entry(Kind::Normal).or_default());
+        } else if kind == Kind::Normal {
             referenced_names(&test_only_text(&src), used.entry(Kind::Dev).or_default());
         }
     }
@@ -868,7 +1448,7 @@ pub fn unused_cmd(args: &[String]) -> i32 {
             "--workspace" | "--all" => o.workspace = true,
             "--json" => o.json = true,
             "-h" | "--help" => {
-                eprintln!("{UNUSED_USAGE}");
+                println!("{UNUSED_USAGE}");
                 return 0;
             }
             _ => return usage_error(UNUSED_USAGE, &format!("unknown option {a}")),
@@ -1060,7 +1640,7 @@ pub fn parse_cargo_cache(data: &[u8]) -> Option<String> {
 fn cargo_cache_files(name: &str) -> Vec<PathBuf> {
     let Some(rel) = index_path(name) else { return Vec::new() };
     fs::read_dir(cargo_home().join("registry/index"))
-        .map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("index.crates.io-")).map(|e| e.path().join(".cache").join(&rel)).filter(|p| p.is_file()).collect())
+        .map(|d| d.flatten().filter(|e| is_crates_io_registry_dir(&e.file_name().to_string_lossy())).map(|e| e.path().join(".cache").join(&rel)).filter(|p| p.is_file()).collect())
         .unwrap_or_default()
 }
 
@@ -1170,7 +1750,7 @@ fn fetch_index(names: &[String]) -> Result<(), String> {
         }
         let Some(dest) = forge_cache(n) else { continue };
         if let Some(p) = dest.parent() {
-            let _ = fs::create_dir_all(p);
+            let _ = crate::store::create_private_dir_all(p);
         }
         let staged = dest.with_extension(format!("tmp-{}", std::process::id()));
         if fs::write(&staged, &text).is_ok() && fs::rename(&staged, &dest).is_err() {
@@ -1267,7 +1847,7 @@ pub fn outdated_cmd(args: &[String]) -> i32 {
             "--offline" | "-o" => o.offline = true,
             "--json" => o.json = true,
             "-h" | "--help" => {
-                eprintln!("{OUTDATED_USAGE}");
+                println!("{OUTDATED_USAGE}");
                 return 0;
             }
             _ => return usage_error(OUTDATED_USAGE, &format!("unknown option {a}")),
@@ -1350,7 +1930,12 @@ fn outdated(o: &OutdatedOpts) -> Result<i32, String> {
             if let Some(version) = &project {
                 transitive.remove(&(d.package.clone(), version.clone()));
             }
-            rows.push(Row { package: Some(p.name.clone()), kind: Some(d.kind), target: d.target.clone(), result: classify(&d.key, project, &req, releases) });
+            let mut result = classify(&d.key, project, &req, releases);
+            if lock.is_none() {
+                // Without a lock file, the version cargo would lock.
+                result.project.clone_from(&result.compat);
+            }
+            rows.push(Row { package: Some(p.name.clone()), kind: Some(d.kind), target: d.target.clone(), result });
         }
     }
     for (name, v) in &transitive {
@@ -1489,6 +2074,13 @@ async fn main() {
         // A path split across lines at `::` still treats only the first segment as root.
         assert_eq!(names("foo\n::bar::baz();\n"), set(&["foo"]));
         assert_eq!(names("a::\n inner::f();\n"), set(&["a"]));
+    }
+
+    #[test]
+    fn byte_raw_strings_and_escaped_quotes_do_not_hide_code() {
+        assert_eq!(names("let a = br#\"<a href=\"http://x\">\"#; dep_b::f();\n"), set(&["dep_b"]));
+        assert_eq!(names("let a = cr\"C:\\\"; let u = \"http://x\"; dep_c::f();\n"), set(&["dep_c"]));
+        assert_eq!(names("let q = ['\\'','\"'];\nlet u = \"http://x\"; dep_q::f();\n"), set(&["dep_q"]));
     }
 
     #[test]
@@ -1723,6 +2315,425 @@ fx-lib-in-build = "1"
     }
 
     #[test]
+    fn cfg_test_file_modules_use_dev_dependencies() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-cfg-file-test").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "cfg-files"
+version = "0.1.0"
+
+[dev-dependencies]
+fx-unit = "1"
+fx-nested = "1"
+fx-mod-rs = "1"
+"#,
+        );
+        // A `#[cfg(test)] mod tests;` file module, and the files it declares:
+        // src/tests/helpers.rs resolves its own modules in src/tests/helpers/.
+        write("src/lib.rs", "mod nested;\n\npub fn f() {}\n\n#[cfg(test)]\nmod tests;\n");
+        write("src/tests.rs", "mod helpers;\n\n#[test]\nfn t() { fx_unit::x(); }\n");
+        write("src/tests/helpers.rs", "mod data;\n");
+        write("src/tests/helpers/data.rs", "fn d() { fx_nested::x(); }\n");
+        // `mod.rs` looks for its modules beside it.
+        write("src/nested/mod.rs", "#[cfg(test)]\nmod tests;\n");
+        write("src/nested/tests.rs", "fn t() { fx_mod_rs::x(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn cfg_test_file_modules_use_normal_dependencies_too() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-cfg-file-normal").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "cfg-files-normal"
+version = "0.1.0"
+
+[dependencies]
+fx-normal = "1"
+
+[dev-dependencies]
+fx-dev = "1"
+"#,
+        );
+        // A normal dependency used only inside an out-of-line test module is
+        // used, as it would be in an inline `#[cfg(test)] mod tests`.
+        write("src/lib.rs", "pub fn f() {}\n\n#[cfg(test)]\nmod tests;\n");
+        write("src/tests.rs", "#[test]\nfn t() { fx_normal::x(); fx_dev::x(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn skip_char_skips_a_quote_escaped_in_a_char_literal() {
+        assert_eq!(skip_char(b"'\\''", 0), 4);
+        assert_eq!(skip_char(b"'\\\\'", 0), 4);
+        assert_eq!(skip_char(b"'\\n'", 0), 4);
+        assert_eq!(skip_char(b"'x'", 0), 3);
+    }
+
+    #[test]
+    fn cfg_test_bin_module_files_resolve_like_rustc() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-cfg-bin-test").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "cfg-bin"
+version = "0.1.0"
+
+[dev-dependencies]
+fx-bin-data = "1"
+"#,
+        );
+        // A bin target whose test module sits in src/bin/tool/tests/.
+        write("src/bin/tool/main.rs", "fn main() {}\n\n#[cfg(test)]\nmod tests;\n");
+        write("src/bin/tool/tests.rs", "mod helpers;\n");
+        write("src/bin/tool/tests/helpers.rs", "mod data;\n");
+        write("src/bin/tool/tests/helpers/data.rs", "fn d() { fx_bin_data::x(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn a_module_declared_for_tests_and_outside_them_is_normal() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-both-cfg-test").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "both-cfg"
+version = "0.1.0"
+
+[dependencies]
+fx-both = "1"
+"#,
+        );
+        // The same module, compiled with and without the test harness.
+        write("src/lib.rs", "#[cfg(test)]\nmod imp;\n#[cfg(not(test))]\nmod imp;\n");
+        write("src/imp.rs", "fn f() { fx_both::x(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn inline_cfg_test_modules_resolve_under_the_inline_name() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-inline-test").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "inline-test"
+version = "0.1.0"
+
+[dev-dependencies]
+fx-inline = "1"
+"#,
+        );
+        // `mod helper;` in an inline module resolves to src/outer/helper.rs.
+        write("src/lib.rs", "pub fn f() {}\n\n#[cfg(test)]\nmod outer {\n    mod helper;\n}\n");
+        write("src/outer/helper.rs", "fn h() { fx_inline::x(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn a_cfg_that_can_hold_without_tests_is_normal() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-any-test").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "any-test"
+version = "0.1.0"
+
+[dependencies]
+fx-unix = "1"
+fx-feature = "1"
+"#,
+        );
+        // `any(test, ...)` also holds in a normal build, so these modules are
+        // not test-only and the dependencies they name are normal ones.
+        write("src/lib.rs", "#[cfg(any(test, unix))]\nmod a;\n\n#[cfg(any(test, feature = \"x\"))]\nmod b;\n");
+        write("src/a.rs", "fn f() { fx_unix::x(); }\n");
+        write("src/b.rs", "fn f() { fx_feature::x(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn raw_identifier_modules_are_resolved() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-raw-mod").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "raw-mod"
+version = "0.1.0"
+
+[dev-dependencies]
+fx-raw = "1"
+"#,
+        );
+        // `mod r#foo;` names src/foo.rs.
+        write("src/lib.rs", "pub fn f() {}\n\n#[cfg(test)]\nmod r#foo;\n");
+        write("src/foo.rs", "fn f() { fx_raw::x(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn nested_cfg_cannot_make_a_module_test_only() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-nested-cfg").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "nested-cfg"
+version = "0.1.0"
+
+[dependencies]
+fx-never = "1"
+fx-never2 = "1"
+"#,
+        );
+        // `b` is inside a test module but disabled by `not(test)`, so a test
+        // build never compiles it; the same for `d` under the test-only `c`.
+        write("src/lib.rs", "#[cfg(test)]\nmod a {\n    #[cfg(not(test))]\n    mod b;\n}\n\n#[cfg(test)]\nmod c;\n");
+        write("src/a/b.rs", "fn f() { fx_never::x(); }\n");
+        write("src/c.rs", "#[cfg(not(test))]\nmod d;\n");
+        write("src/c/d.rs", "fn f() { fx_never2::x(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn test_only_text_does_not_skip_closing_delimiters_after_chars() {
+        for src in [
+            "#[cfg(test)]\nmod t { fn g() -> char {'x'} }\nfn after() { real_after::x(); }\n",
+            "#[cfg(test)]\nmod t { fn g() { let a = ['x']; } }\nfn after() { real_after::x(); }\n",
+            "#[cfg(test)]\nmod t { fn g() { f('x'); } }\nfn after() { real_after::x(); }\n",
+        ] {
+            let t = test_only_text(src);
+            assert_eq!(t.len(), src.len());
+            assert!(names(&t).is_empty(), "normal code leaked into test-only text: {t}");
+        }
+    }
+
+    #[test]
+    fn doc_comments_do_not_declare_normal_modules() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-doc-normal-mod").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "doc-normal-mod"
+version = "0.1.0"
+
+[dev-dependencies]
+fx-dev = "1"
+"#,
+        );
+        // The doc comment is not a second, unconditional declaration.
+        write("src/lib.rs", "/// mod tests;\n#[cfg(test)]\nmod tests;\n");
+        write("src/tests.rs", "fn t() { fx_dev::x(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn doc_comments_do_not_declare_test_modules() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-doc-test-mod").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "doc-test-mod"
+version = "0.1.0"
+
+[dependencies]
+fx-normal = "1"
+"#,
+        );
+        // A module mentioned only by a doctest is not compiled at all.
+        write("src/lib.rs", "#[cfg(test)]\nmod tests;\n");
+        write("src/tests.rs", "/// ```\n/// mod ghost;\n/// ```\n");
+        write("src/tests/ghost.rs", "fn f() { fx_normal::x(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn prefixed_raw_strings_do_not_hide_test_modules() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-prefixed-raw").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "prefixed-raw"
+version = "0.1.0"
+
+[dev-dependencies]
+fx-raw = "1"
+"#,
+        );
+        write("src/tests.rs", "fn t() { fx_raw::x(); }\n");
+        let mut failures = Vec::new();
+        for (prefix, ty) in [("br", "&[u8]"), ("cr", "&std::ffi::CStr"), ("r", "&str")] {
+            let lib = format!("const S: {ty} = {prefix}#\"a \" // not a comment \"#;\n#[cfg(test)]\nmod tests;\n");
+            write("src/lib.rs", &lib);
+            if strip_comments(&lib) != lib {
+                failures.push(format!("{prefix}: comment markers were blanked"));
+            }
+            let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+            let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+            if !unused.is_empty() {
+                failures.push(format!("{prefix}: reported unused: {unused:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    fn nested_main_and_lib_modules_are_not_crate_roots() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-nested-root-names").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "nested-root-names"
+version = "0.1.0"
+
+[dev-dependencies]
+fx-main = "1"
+fx-lib = "1"
+"#,
+        );
+        write("src/lib.rs", "#[cfg(test)]\nmod foo;\n");
+        write("src/foo.rs", "mod lib;\nmod main;\n");
+        write("src/foo/main.rs", "#[test]\nfn nested_main_test() { fx_main::x(); }\n");
+        write("src/foo/lib.rs", "#[test]\nfn nested_lib_test() { fx_lib::x(); }\n");
+        let files = ["src/lib.rs", "src/foo.rs", "src/foo/main.rs", "src/foo/lib.rs"].map(|f| root.join(f));
+        let test_only = test_only_files(&files, root);
+        assert!(test_only.contains(&root.join("src/foo/main.rs")), "nested main.rs was treated as a crate root");
+        assert!(test_only.contains(&root.join("src/foo/lib.rs")), "nested lib.rs was treated as a crate root");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn genuine_bin_roots_keep_their_test_modules() {
+        let dir = crate::private_tmp::PrivateDir::new("unused-real-bin-roots").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"[package]
+name = "real-bin-roots"
+version = "0.1.0"
+
+[dev-dependencies]
+fx-direct = "1"
+fx-nested = "1"
+"#,
+        );
+        write("src/bin/direct.rs", "#[cfg(test)]\nmod tests;\n");
+        write("src/bin/direct/tests.rs", "fn t() { fx_direct::x(); }\n");
+        write("src/bin/nested/main.rs", "#[cfg(test)]\nmod tests;\n");
+        write("src/bin/nested/tests.rs", "fn t() { fx_nested::x(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "reported unused: {unused:?}");
+    }
+
+    #[test]
+    fn test_only_text_skips_raw_strings_and_chars() {
+        let src = "#[cfg(test)]\nmod t {\n    const A: &str = r#\"a \" } mod nope;\"#;\n    const B: char = '\"';\n    fn g() { test_c::x(); }\n}\nfn after() { real_d::x(); }\n";
+        let t = test_only_text(src);
+        assert_eq!(t.len(), src.len());
+        assert_eq!(names(&t), set(&["test_c"]));
+    }
+
+    #[test]
     fn test_only_text_keeps_cfg_test_items_and_doc_comments() {
         let src = "/// doc_a::x\nfn f() { real_b::x(); }\n#[cfg(test)]\nmod t { fn g() { test_c::x(); } }\n#[cfg(not(test))]\nfn h() { not_test_d::x(); }\n#[cfg(all(test, unix))]\nuse test_e::Y;\nfn z() { after_f::x(); }\n";
         let t = test_only_text(src);
@@ -1775,6 +2786,36 @@ serde = { workspace = true }
     }
 
     #[test]
+    fn inline_target_tables_are_dev_targets() {
+        let dir = crate::private_tmp::PrivateDir::new("inline-target-test").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "Cargo.toml",
+            r#"test = [{ name = "it", path = "checks/it.rs" }]
+bench = [{ name = "perf", path = "perf/bench.rs" }]
+
+[package]
+name = "inline-target"
+version = "0.1.0"
+
+[dev-dependencies]
+fx-inline = "1"
+"#,
+        );
+        write("src/lib.rs", "pub fn f() {}\n");
+        write("checks/it.rs", "fn t() { fx_inline::go(); }\n");
+        write("perf/bench.rs", "fn b() { fx_inline::go(); }\n");
+        let pkg = load_package(&root.join("Cargo.toml"), None).unwrap();
+        assert_eq!(pkg.dev_targets, [root.join("checks/it.rs"), root.join("perf/bench.rs")]);
+        assert!(find_unused(&pkg).is_empty());
+    }
+
+    #[test]
     fn globs_members() {
         let dir = crate::private_tmp::PrivateDir::new("glob-test").unwrap();
         for d in ["crates/a", "crates/b", "crates/bb", "tools/x"] {
@@ -1791,6 +2832,95 @@ serde = { workspace = true }
             assert_eq!(rel(glob(dir.path(), "crates/*")), ["crates/a", "crates/b", "crates/bb", "crates/linked"]);
         }
     }
+
+    #[test]
+    fn an_explicit_crates_io_registry_is_the_default_one() {
+        let dir = crate::private_tmp::PrivateDir::new("explicit-crates-io").unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            r#"[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+by-name = { version = "1", registry = "crates-io" }
+by-index = { version = "1", registry-index = "https://github.com/rust-lang/crates.io-index" }
+by-sparse = { version = "1", registry-index = "sparse+https://index.crates.io/" }
+mirror = { version = "1", registry = "my-mirror" }
+other = { version = "1", registry-index = "https://example.com/index" }
+"#,
+        )
+        .unwrap();
+        let pkg = load_package(&dir.path().join("Cargo.toml"), None).unwrap();
+        let source = |key: &str| pkg.deps.iter().find(|d| d.key == key).unwrap().source.clone();
+        // Cargo reserves `crates-io` for the default registry and accepts its
+        // index URLs, so none of these is an alternative registry.
+        assert_eq!(source("by-name"), Source::Registry);
+        assert_eq!(source("by-index"), Source::Registry);
+        assert_eq!(source("by-sparse"), Source::Registry);
+        assert_eq!(source("mirror"), Source::OtherRegistry);
+        assert_eq!(source("other"), Source::OtherRegistry);
+    }
+
+    #[test]
+    fn globs_members_recursively_with_double_star() {
+        let dir = crate::private_tmp::PrivateDir::new("glob-recursive-test").unwrap();
+        let root = dir.path();
+        for d in ["crates/b", "crates/x", "crates/x/bb", "crates/y", "crates/y/z", "crates/y/z/bbb"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+            fs::write(root.join(d).join("Cargo.toml"), "[package]\nname = \"p\"\nversion = \"0.1.0\"\n").unwrap();
+        }
+        // The directories load_workspace keeps: those with a manifest.
+        let members = |pattern: &str| {
+            let mut v: Vec<String> = glob(root, pattern).into_iter().filter(|d| d.join("Cargo.toml").is_file()).map(|p| p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/")).collect();
+            v.sort();
+            v
+        };
+        // Cargo's glob crate: a trailing `**` is every directory below, not the base.
+        assert_eq!(members("crates/**"), ["crates/b", "crates/x", "crates/x/bb", "crates/y", "crates/y/z", "crates/y/z/bbb"]);
+        // `**` matches zero or more whole components; `*` stays in one.
+        assert_eq!(members("crates/**/b*"), ["crates/b", "crates/x/bb", "crates/y/z/bbb"]);
+        assert_eq!(members("**/b*"), ["crates/b", "crates/x/bb", "crates/y/z/bbb"]);
+        assert_eq!(members("crates/*"), ["crates/b", "crates/x", "crates/y"]);
+        // Consecutive `**` are one, as in the glob crate.
+        assert_eq!(members("crates/**/**"), members("crates/**"));
+    }
+
+    #[test]
+    fn globs_members_with_cargo_character_classes() {
+        let dir = crate::private_tmp::PrivateDir::new("glob-class-test").unwrap();
+        for d in ["crates/a", "crates/b", "crates/c", "crates/[x]"] {
+            fs::create_dir_all(dir.path().join(d)).unwrap();
+        }
+        let rel = |v: Vec<PathBuf>| v.iter().map(|p| p.strip_prefix(dir.path()).unwrap().to_string_lossy().replace('\\', "/")).collect::<Vec<_>>();
+        // Cargo expands `[...]` sets, ranges and `[!...]` negation in members.
+        assert_eq!(rel(glob(dir.path(), "crates/[ab]")), ["crates/a", "crates/b"]);
+        assert_eq!(rel(glob(dir.path(), "crates/[a-c]")), ["crates/a", "crates/b", "crates/c"]);
+        assert_eq!(rel(glob(dir.path(), "crates/[!a]")), ["crates/b", "crates/c"]);
+        // `^` is a set character, not a negation: only `a` matches `[^a]`.
+        assert_eq!(rel(glob(dir.path(), "crates/[^a]")), ["crates/a"]);
+        // A pattern that matches nothing is its literal path, as in Cargo.
+        assert_eq!(rel(glob(dir.path(), "crates/[x]")), ["crates/[x]"]);
+    }
+
+    #[test]
+    fn globs_members_with_double_star_and_character_classes() {
+        let dir = crate::private_tmp::PrivateDir::new("glob-recursive-class-test").unwrap();
+        let root = dir.path();
+        for d in ["crates/a", "crates/c", "crates/x/b1", "crates/x/c1", "crates/y/z/a2"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+            fs::write(root.join(d).join("Cargo.toml"), "[package]\nname = \"p\"\nversion = \"0.1.0\"\n").unwrap();
+        }
+        let members = |pattern: &str| {
+            let mut v: Vec<String> = glob(root, pattern).into_iter().filter(|d| d.join("Cargo.toml").is_file()).map(|p| p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/")).collect();
+            v.sort();
+            v
+        };
+        // `**` reaches every depth and `[...]` still filters the last component.
+        assert_eq!(members("crates/**/[ab]*"), ["crates/a", "crates/x/b1", "crates/y/z/a2"]);
+        assert_eq!(members("crates/**/[!ab]*"), ["crates/c", "crates/x/c1"]);
+    }
+
     #[test]
     fn excludes_are_literal_paths_like_cargo() {
         let dir = crate::private_tmp::PrivateDir::new("exclude-test").unwrap();
@@ -1816,5 +2946,76 @@ serde = { workspace = true }
         // A member named by hand stays, as Cargo keeps it.
         write("Cargo.toml", "[workspace]\nmembers = [\"crates/a\"]\nexclude = [\"crates\"]\n");
         assert_eq!(members(&load_workspace(&root.join("Cargo.toml"), true).unwrap()), ["a"]);
+    }
+
+    #[test]
+    fn inherited_dependencies_keep_the_workspace_entry() {
+        // Cargo resolves `workspace = true` to the [workspace.dependencies]
+        // entry: a member's version, path, git, registry and package keys are
+        // ignored (only features, default-features and optional are added).
+        let dir = crate::private_tmp::PrivateDir::new("inherited-dep-test").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(
+            "ws/Cargo.toml",
+            r#"[workspace]
+members = ["../member", "shared"]
+
+[workspace.dependencies]
+shared = { path = "shared", version = "1" }
+plain = "1"
+"#,
+        );
+        write("ws/shared/Cargo.toml", "[package]\nname = \"shared\"\nversion = \"0.1.0\"\n");
+        write("ws/shared/src/lib.rs", "");
+        write(
+            "member/Cargo.toml",
+            r#"[package]
+name = "member"
+version = "0.1.0"
+workspace = "../ws"
+
+[dependencies]
+shared = { workspace = true, version = "9", path = "../elsewhere" }
+plain = { workspace = true, git = "https://example.com/plain.git", package = "other" }
+"#,
+        );
+        write("member/src/lib.rs", "");
+        let manifest = root.join("member/Cargo.toml").canonicalize().unwrap();
+        let (_, packages) = targets(Some(&manifest), false).unwrap();
+        let dep = |key: &str| packages[0].deps.iter().find(|d| d.key == key).unwrap().clone();
+        let shared = dep("shared");
+        assert_eq!(shared.req.as_deref(), Some("1"));
+        assert_eq!(shared.source, Source::Path);
+        assert_eq!(shared.path.as_deref().map(|p| p.canonicalize().unwrap()), Some(root.join("ws/shared").canonicalize().unwrap()));
+        let plain = dep("plain");
+        assert_eq!(plain.package, "plain");
+        assert_eq!(plain.source, Source::Registry);
+        assert_eq!(plain.req.as_deref(), Some("1"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn follows_a_symlinked_source_directory() {
+        let dir = crate::private_tmp::PrivateDir::new("symlink-src-test").unwrap();
+        let root = dir.path();
+        let write = |rel: &str, text: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write("pkg/Cargo.toml", "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n\n[dependencies]\nfx-linked = \"1\"\n");
+        write("pkg/src/lib.rs", "mod shared;\n");
+        write("shared/mod.rs", "pub fn f() { fx_linked::x(); }\n");
+        std::os::unix::fs::symlink(root.join("shared"), root.join("pkg/src/shared")).unwrap();
+        // A link back to an ancestor is not walked again.
+        std::os::unix::fs::symlink(root.join("pkg/src"), root.join("pkg/src/loop")).unwrap();
+        let pkg = load_package(&root.join("pkg/Cargo.toml"), None).unwrap();
+        let unused: Vec<&str> = find_unused(&pkg).iter().map(|d| d.key.as_str()).collect();
+        assert!(unused.is_empty(), "a dependency used behind a symlinked directory is used: {unused:?}");
     }
 }

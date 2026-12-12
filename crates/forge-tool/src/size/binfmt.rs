@@ -67,7 +67,7 @@ pub fn parse(data: &[u8]) -> Result<Binary, String> {
         macho(data)
     } else if data.len() >= 4 && matches!(u32::from_be_bytes(data[..4].try_into().unwrap()), 0xcafe_babe | 0xcafe_babf) {
         fat_macho(data)
-    } else if data.len() >= 20 && coff_machine(u16::from_le_bytes([data[0], data[1]])).is_some() {
+    } else if is_bigobj(data) || data.len() >= 20 && coff_machine(u16::from_le_bytes([data[0], data[1]])).is_some() {
         coff(data, 0, false, "COFF object")
     } else {
         Err("not an ELF, Mach-O, PE/COFF or WebAssembly file".to_string())
@@ -151,17 +151,20 @@ impl<'a> StrTab<'a> {
 
 /// Symbols without a size of their own: each extends to the next symbol of
 /// its section, or to the section's end. Aliases (same address) keep one
-/// entry.
-fn sizes_from_addresses(mut syms: Vec<(String, u64, usize)>, section_end: impl Fn(usize) -> Option<u64>) -> Vec<Symbol> {
+/// entry. A symbol outside its section (a Mach-O executable's
+/// `__mh_execute_header` sits at the image base, before `__text`) is not in
+/// it and gets no size.
+fn sizes_from_addresses(mut syms: Vec<(String, u64, usize)>, section_range: impl Fn(usize) -> Option<(u64, u64)>) -> Vec<Symbol> {
     syms.sort_by_key(|s| (s.2, s.1, prefer(&s.0)));
     syms.dedup_by(|b, a| a.2 == b.2 && a.1 == b.1);
+    syms.retain(|s| section_range(s.2).is_some_and(|(start, end)| (start..end).contains(&s.1)));
     let mut out = Vec::with_capacity(syms.len());
     for i in 0..syms.len() {
         let (name, addr, sec) = &syms[i];
         let end = match syms.get(i + 1) {
             Some(next) if next.2 == *sec => next.1,
-            _ => match section_end(*sec) {
-                Some(e) => e,
+            _ => match section_range(*sec) {
+                Some((_, e)) => e,
                 None => continue,
             },
         };
@@ -210,6 +213,8 @@ fn elf_machine(m: u16) -> String {
 }
 
 fn elf(data: &[u8]) -> Result<Binary, String> {
+    // SHT_SYMTAB_SHNDX: the extended section indexes of a symbol table.
+    const SHT_SYMTAB_SHNDX: u32 = 18;
     let class = *data.get(4).ok_or("truncated ELF header")?;
     let be = match data.get(5) {
         Some(1) => false,
@@ -301,9 +306,10 @@ fn elf(data: &[u8]) -> Result<Binary, String> {
         sections.push(Section { name, size: h.size, kind });
     }
     // The full symbol table, or the dynamic one of a stripped file.
-    let symtab = headers.iter().find(|h| h.ty == 2).or_else(|| headers.iter().find(|h| h.ty == 11));
+    let symtab = headers.iter().position(|h| h.ty == 2).or_else(|| headers.iter().position(|h| h.ty == 11));
     let mut syms = Vec::new();
-    if let Some(st) = symtab {
+    if let Some(sti) = symtab {
+        let st = &headers[sti];
         let strtab = table_of(st.link as u64);
         let min = if is64 { 24 } else { 16 };
         let ent = if st.entsize != 0 { st.entsize } else { min };
@@ -311,16 +317,43 @@ fn elf(data: &[u8]) -> Result<Binary, String> {
             return Err("ELF: bad symbol size".into());
         }
         let table = r.sub(st.offset, st.size)?;
+        // SHN_XINDEX: a symbol whose section index is 0xffff has the real one,
+        // a u32 per symbol in symbol order, in the SHT_SYMTAB_SHNDX section
+        // linked to this table (`.symtab_shndx` or `.dynsym_shndx`). Without
+        // it (or past its end) such a symbol names no section we can place
+        // it in, and is dropped.
+        let xindex = headers
+            .iter()
+            .find(|h| h.ty == SHT_SYMTAB_SHNDX && h.link as usize == sti)
+            .and_then(|x| r.sub(x.offset, x.size).ok());
         for i in 1..st.size / ent {
             let e = table.sub(mul(i, ent)?, ent)?;
             let (name, info, shndx, value, size) = if is64 {
-                (e.u32(0)?, e.u8(4)?, e.u16(6)?, e.u64(8)?, e.u64(16)?)
+                (e.u32(0)?, e.u8(4)?, e.u16(6)? as u64, e.u64(8)?, e.u64(16)?)
             } else {
-                (e.u32(0)?, e.u8(12)?, e.u16(14)?, e.u32(4)? as u64, e.u32(8)? as u64)
+                (e.u32(0)?, e.u8(12)?, e.u16(14)? as u64, e.u32(4)? as u64, e.u32(8)? as u64)
             };
+            let shndx = match shndx {
+                // The real index. It is 0xff00 or more when it did not fit
+                // in `st_shndx`: the reserved values are only reserved there.
+                0xffff => match xindex.and_then(|x| x.u32(mul(i, 4).ok()?).ok()) {
+                    Some(n) => u64::from(n),
+                    None => continue,
+                },
+                // Absolute, common or processor-specific.
+                0xff00.. => continue,
+                n => n,
+            };
+            // Undefined.
+            if shndx == 0 {
+                continue;
+            }
             let ty = info & 0xf;
             // Functions, objects and TLS objects defined in a section.
-            if !matches!(ty, 1 | 2 | 6) || shndx == 0 || shndx >= 0xff00 {
+            // STT_GNU_IFUNC (10, the first OS-specific type, STT_LOOS) is a
+            // function too: glibc's indirect functions (`memcpy`, `strlen`,
+            // ...) are IFUNCs.
+            if !matches!(ty, 1 | 2 | 6 | 10) {
                 continue;
             }
             let Some(&sec) = map.get(shndx as usize).filter(|&&s| s != usize::MAX) else { continue };
@@ -468,7 +501,7 @@ fn macho(data: &[u8]) -> Result<Binary, String> {
             syms.push((name.into_owned(), value, sect - 1));
         }
     }
-    let symbols = sizes_from_addresses(syms, |s| sect_range.get(s).map(|r| r.1));
+    let symbols = sizes_from_addresses(syms, |s| sect_range.get(s).copied());
     let kind = match filetype {
         1 => "object",
         2 => "executable",
@@ -491,6 +524,14 @@ fn coff_machine(m: u16) -> Option<&'static str> {
     })
 }
 
+/// `ANON_OBJECT_HEADER_BIGOBJ` (bigobj): what MSVC and LLVM write past
+/// 65279 sections. It stands in for the COFF header, with 32-bit section
+/// counts and section numbers and 20-byte symbol entries.
+fn is_bigobj(data: &[u8]) -> bool {
+    const MAGIC: [u8; 16] = [0xc7, 0xa1, 0xba, 0xd1, 0xee, 0xba, 0xa9, 0x4b, 0xaf, 0x20, 0xfa, 0xf6, 0x6a, 0xa4, 0xdc, 0xb8];
+    data.len() >= 56 && data[..4] == [0, 0, 0xff, 0xff] && u16::from_le_bytes([data[4], data[5]]) >= 2 && data[12..28] == MAGIC
+}
+
 fn pe(data: &[u8]) -> Result<Binary, String> {
     let r = Reader { d: data, be: false };
     let lfanew = r.u32(0x3c)? as u64;
@@ -504,23 +545,26 @@ fn pe(data: &[u8]) -> Result<Binary, String> {
 
 fn coff(data: &[u8], hdr: u64, image: bool, format: &str) -> Result<Binary, String> {
     let r = Reader { d: data, be: false };
-    let machine = r.u16(hdr)?;
-    let nsections = r.u16(hdr + 2)? as u64;
-    let symptr = r.u32(hdr + 8)? as u64;
-    let nsyms = r.u32(hdr + 12)? as u64;
-    let opt_size = r.u16(hdr + 16)? as u64;
+    // bigobj replaces the COFF header (see `is_bigobj`).
+    let big = !image && is_bigobj(data);
+    let machine = if big { r.u16(6)? } else { r.u16(hdr)? };
+    let nsections = if big { r.u32(44)? as u64 } else { r.u16(hdr + 2)? as u64 };
+    let symptr = if big { r.u32(48)? as u64 } else { r.u32(hdr + 8)? as u64 };
+    let nsyms = if big { r.u32(52)? as u64 } else { r.u32(hdr + 12)? as u64 };
+    let opt_size = if big { 0 } else { r.u16(hdr + 16)? as u64 };
+    let sym_size = if big { 20 } else { 18 };
     // The string table follows the symbols; its size (first 4 bytes)
     // counts itself. No symbols, no table.
     let strtab = if symptr == 0 {
         StrTab::default()
     } else {
-        let at = add(symptr, mul(nsyms, 18)?)?;
+        let at = add(symptr, mul(nsyms, sym_size)?)?;
         r.u32(at).map_or_else(|_| StrTab::default(), |size| r.strtab(at, size as u64))
     };
     let long_name = |off: u64| strtab.get(off).into_owned();
     let mut sections = Vec::new();
     let mut ends = Vec::new();
-    let table = add(hdr + 20, opt_size)?;
+    let table = if big { 56 } else { add(hdr + 20, opt_size)? };
     for i in 0..nsections {
         let sh = r.sub(add(table, i * 40)?, 40)?;
         let raw = sh.bytes(0, 8)?;
@@ -555,7 +599,7 @@ fn coff(data: &[u8], hdr: u64, image: bool, format: &str) -> Result<Binary, Stri
     let mut syms = Vec::new();
     let mut i = 0;
     while symptr != 0 && i < nsyms {
-        let e = r.sub(add(symptr, i * 18)?, 18)?;
+        let e = r.sub(add(symptr, i * sym_size)?, sym_size)?;
         let raw = e.bytes(0, 8)?;
         let name = if raw[..4] == [0, 0, 0, 0] {
             long_name(u32::from_le_bytes(raw[4..8].try_into().unwrap()) as u64)
@@ -563,9 +607,11 @@ fn coff(data: &[u8], hdr: u64, image: bool, format: &str) -> Result<Binary, Stri
             String::from_utf8_lossy(raw).trim_end_matches('\0').to_string()
         };
         let value = e.u32(8)? as u64;
-        let secnum = e.u16(12)? as i16;
-        let class = e.u8(16)?;
-        let aux = e.u8(17)? as u64;
+        let (secnum, class, aux) = if big {
+            (e.u32(12)? as i32 as i64, e.u8(18)?, e.u8(19)? as u64)
+        } else {
+            (e.u16(12)? as i16 as i64, e.u8(16)?, e.u8(17)? as u64)
+        };
         i += 1 + aux;
         // External (2) or static (3) symbols in a section; not the
         // section symbols themselves.
@@ -584,7 +630,7 @@ fn coff(data: &[u8], hdr: u64, image: bool, format: &str) -> Result<Binary, Stri
         arch: coff_machine(machine).map_or_else(|| format!("machine {machine:#x}"), str::to_string),
         file_size: 0,
         sections,
-        symbols: sizes_from_addresses(syms, |s| ends.get(s).copied()),
+        symbols: sizes_from_addresses(syms, |s| ends.get(s).map(|&end| (0, end))),
         note,
     })
 }

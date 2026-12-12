@@ -804,6 +804,12 @@ fn build_cold_function(f: &Function, plan: &RegionPlan, cold_name: &str) -> (Fun
                 }
                 continue;
             }
+            // Lifetime markers stay with the caller's slots, which
+            // `rewrite_caller_for_region` unscopes; a moved slot is unscoped
+            // in `*.cold.<N>`.
+            if matches!(f.inst(oi), InstData::Lifetime { .. }) {
+                continue;
+            }
             let tys: SmallVec<[Type; 2]> = f.inst_results(oi).map(|v| f.value_type(v)).collect();
             let placeholder = InstData::Trap { code: TrapCode(0) };
             let ni = cold.make_inst(placeholder, &tys);
@@ -899,6 +905,23 @@ fn build_cold_function(f: &Function, plan: &RegionPlan, cold_name: &str) -> (Fun
 }
 
 fn rewrite_caller_for_region(f: &mut Function, plan: &RegionPlan, cold_id: FuncId) {
+    // The region's lifetime markers go with it: the caller's slots they
+    // were about are made unscoped (`*.cold.<N>` reaches them through
+    // pointers, wherever they begin or end).
+    let mut unscope: SmallVec<[StackSlot; 4]> = SmallVec::new();
+    for &b in &plan.blocks {
+        for &i in f.block_insts(b) {
+            if let Some(s) = f.inst(i).lifetime_slot()
+                && !plan.private_slots.contains(&s)
+                && !unscope.contains(&s)
+            {
+                unscope.push(s);
+            }
+        }
+    }
+    if !unscope.is_empty() {
+        crate::util::drop_lifetimes_where(f, |s| unscope.contains(&s));
+    }
     let stub = plan.entry;
     let ptr_ty = f.ptr_ty();
     let ret_tys: SmallVec<[Type; 4]> = match plan.exit {

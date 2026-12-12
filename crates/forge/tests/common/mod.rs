@@ -243,16 +243,36 @@ impl Driver {
     }
 }
 
+/// `llvm-objdump`: the one of the `llvm-tools` component of the toolchain
+/// that builds the tests (rust-toolchain.toml pins it and CI installs it),
+/// else the one of the `nightly` toolchain of an Apple silicon Mac.
 pub fn objdump() -> Option<PathBuf> {
+    static OBJDUMP: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    OBJDUMP.get_or_init(|| sysroot_objdump().or_else(nightly_objdump)).clone()
+}
+
+fn sysroot_objdump() -> Option<PathBuf> {
+    let out = Command::new("rustc").args(["--print", "sysroot"]).current_dir(env!("CARGO_MANIFEST_DIR")).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sysroot = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+    let exe = format!("llvm-objdump{}", std::env::consts::EXE_SUFFIX);
+    // Only the host's directory has a `bin`.
+    std::fs::read_dir(sysroot.join("lib/rustlib")).ok()?.filter_map(|e| Some(e.ok()?.path().join("bin").join(&exe))).find(|p| p.is_file())
+}
+
+fn nightly_objdump() -> Option<PathBuf> {
     let home = std::env::var("HOME").ok()?;
     let p = PathBuf::from(home).join(".rustup/toolchains/nightly-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/llvm-objdump");
     p.exists().then_some(p)
 }
 
-/// Disassembly for codegen-quality assertions: empty (nothing to check)
-/// when there is no disassembler or the tests run for another target.
+/// Disassembly for codegen-quality assertions, which look for AArch64
+/// instructions: empty (nothing to check) when there is no disassembler or
+/// the tests do not run for the host's AArch64 target.
 pub fn disasm(obj: &std::path::Path) -> String {
-    if native() { disasm_any(obj) } else { String::new() }
+    if native() && aarch64() { disasm_any(obj) } else { String::new() }
 }
 
 /// Disassembly for failure messages.

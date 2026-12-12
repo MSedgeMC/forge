@@ -447,13 +447,23 @@ fn dce_inner<const RESOLVED: bool>(
     }
 
     let mut changed = false;
+    let mut addr_gone = false;
     if remove_insts {
         for &b in &sc.unmarked_blocks {
             let insts = &mut f.blocks[b.index()].insts;
             let n = insts.len();
-            insts.retain(|i| has_bit(&sc.live_inst, i.index()));
+            let data = &f.insts;
+            insts.retain(|i| {
+                let live = has_bit(&sc.live_inst, i.index());
+                addr_gone |= !live && matches!(data[i.index()], InstData::StackAddr { .. });
+                live
+            });
             changed |= insts.len() != n;
         }
+    }
+    // The markers of a slot whose last address went: nothing to scope.
+    if addr_gone {
+        crate::util::drop_unreferenced_lifetimes(f);
     }
     let mut replaced = false;
     if !sc.overflow_blocks.is_empty() {

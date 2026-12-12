@@ -84,11 +84,24 @@ impl<'a> Lower<'a> {
                 }
             }
             InstData::VariadicStart if crate::abi::uses_win64(&self.f.sig, self.c.win64) => {
-                let count = self.f.sig.variadic_from.ok_or_else(|| CodegenError::Abi("va_start outside variadic function".into()))?;
+                if self.f.sig.variadic_from.is_none() {
+                    return Err(CodegenError::Abi("va_start outside variadic function".into()));
+                }
+                // The cursor starts at the first variadic argument's home slot:
+                // argument positions, where an i128 takes two slots.
+                let (home, _) = crate::abi::variadic_home(&self.f.sig, self.c.win64)?;
                 let rd = self.vreg(f.first_result(inst));
-                self.emit(MInst::Lea { sz: Sz::Q, rd, mem: AMode::InArg { off: i32::from(count) * 8 } });
+                self.emit(MInst::Lea { sz: Sz::Q, rd, mem: AMode::InArg { off: home as i32 } });
             }
-            InstData::VariadicStart => return unsupported("initializing a native variadic argument list on x86-64"),
+            // System V: the `va_list` that `lower_params` initialized next
+            // to the register save area.
+            InstData::VariadicStart => {
+                let Some(slot) = self.c.va_area else {
+                    return Err(CodegenError::Abi("va_start outside variadic function".into()));
+                };
+                let rd = self.vreg(f.first_result(inst));
+                self.emit(MInst::StackAddr { rd, slot, off: crate::abi::VA_LIST_OFFSET });
+            }
             InstData::StackAddr { slot, offset } => {
                 let rd = self.vreg(f.first_result(inst));
                 self.stack_addr(rd, slot, offset);
@@ -233,7 +246,7 @@ impl<'a> Lower<'a> {
                     self.emit(MInst::Mfence);
                 }
             }
-            // Stack-slot lifetime markers have no machine-level effect.
+            // Used by the frame layout (stack slot coloring) only.
             InstData::Lifetime { .. } => {}
             InstData::Vconst { .. }
             | InstData::Splat { .. }
@@ -710,6 +723,47 @@ impl<'a> Lower<'a> {
         self.indexed_amode(x, y, 0, disp)
     }
 
+    /// The address of the load that reads `callee` (through `nonnull`),
+    /// folded into the indirect call `call`: the load's one use, in its
+    /// block, with no write to memory between them but the call's own.
+    fn loaded_target(&mut self, callee: Value, call: Inst) -> Option<AMode> {
+        // The jump reads its target after the epilogue frees the frame. A
+        // slot's address held in a plain register (a block parameter, a
+        // select, a Win64 slot aligned above 16) is no register the
+        // emitter knows to read before it: such a function loads first.
+        if self.c.has_stack_addr {
+            return None;
+        }
+        let f = self.f;
+        let mut v = f.resolve(callee);
+        let mut marker = None;
+        if let Some(&InstData::Unary { op: UnaryOp::NonNull, arg, .. }) = f.value_inst_data(v) {
+            if self.c.uses[v.index()] != 1 {
+                return None;
+            }
+            marker = Some(v);
+            v = f.resolve(arg);
+        }
+        let d = f.value_inst(v)?;
+        let InstData::Load { ty: Type::I64, flags, addr, offset } = *f.inst(d) else { return None };
+        // A call starts a color of its own: the load's is the one before.
+        let color = self.c.inst_color[call.index()] - u32::from(f.inst(call).writes_memory());
+        if flags.contains(MemFlags::VOLATILE)
+            || self.c.uses[v.index()] != 1
+            || self.c.inst_block[d.index()] != self.c.inst_block[call.index()]
+            || self.c.inst_color[d.index()] != color
+            || self.c.fused[d.index()]
+            || self.c.hoist_to[d.index()] != NONE
+        {
+            return None;
+        }
+        self.fuse(d);
+        if let Some(m) = marker {
+            self.consume(m);
+        }
+        Some(self.amode(addr, offset as i64, d))
+    }
+
     /// A single-use load of type `ty` that can be folded into `user` as a
     /// memory operand.
     pub(super) fn mem_operand(&mut self, v: Value, user: Inst, ty: Type) -> Option<AMode> {
@@ -1099,6 +1153,9 @@ impl<'a> Lower<'a> {
         }
         let bits = ty.bits();
         let sz = op_sz(ty);
+        if bits >= 32 && matches!(op, BinaryOp::Imul | BinaryOp::Smulhi | BinaryOp::Umulhi) && self.mul_both_words(op, a, b, rd) {
+            return Ok(());
+        }
         match op {
             BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor => {
                 if bits == 64 && matches!(op, BinaryOp::Iadd | BinaryOp::Isub) && self.add_with_carry(inst, op, a, b, rd) {
@@ -1479,6 +1536,67 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Both words of a product from one `mul`/`imul`: this multiply and one
+    /// of the same two operands just before it in the block, one the low
+    /// word (`imul`) and the other the high word (`umulhi`/`smulhi`), as
+    /// i128 legalization leaves them. The one-operand form writes the low
+    /// word to RAX and the high word to RDX, and the low word is the same
+    /// signed or unsigned.
+    fn mul_both_words(&mut self, op: BinaryOp, a: Value, b: Value, rd: Reg) -> bool {
+        /// Instructions before this one that are searched for its partner.
+        const WINDOW: usize = 8;
+        let f = self.f;
+        let preceding = &f.block_insts(Block(self.cur_block))[..self.cur_pos];
+        let (ra, rb) = (f.resolve(a), f.resolve(b));
+        let low = op == BinaryOp::Imul;
+        let mut found = None;
+        for (at, &pi) in preceding.iter().enumerate().rev().take(WINDOW) {
+            let d = f.inst(pi);
+            if !d.is_pure() {
+                break;
+            }
+            if self.c.fused[pi.index()] || self.c.hoist_to[pi.index()] != NONE {
+                continue;
+            }
+            if let InstData::Binary { op: pop, args: [pa, pb] } = *d
+                && (if low { matches!(pop, BinaryOp::Smulhi | BinaryOp::Umulhi) } else { pop == BinaryOp::Imul })
+                && ((f.resolve(pa), f.resolve(pb)) == (ra, rb) || (f.resolve(pa), f.resolve(pb)) == (rb, ra))
+            {
+                found = Some((at, pi, pop));
+                break;
+            }
+        }
+        let Some((at, pi, pop)) = found else { return false };
+        let pr = f.first_result(pi);
+        if self.c.uses[pr.index()] == 0 {
+            return false;
+        }
+        // The partner is computed here, at this multiply: nothing in between may
+        // read it, fused instructions included. When this multiply is sunk into
+        // a jump (`cur_pos` is the jump), the jump arguments sunk ahead of it are
+        // fused and emitted before it.
+        let mut read = false;
+        for &mid in &preceding[at + 1..] {
+            f.for_each_arg(mid, |v| read |= f.resolve(v) == pr);
+        }
+        if read {
+            return false;
+        }
+        let prd = self.vreg(pr);
+        self.c.fused[pi.index()] = true;
+        self.consume(a);
+        self.consume(b);
+        let high_op = if low { pop } else { op };
+        let (lo, hi) = if low { (rd, prd) } else { (prd, rd) };
+        let rn = self.reg(a);
+        let rm = self.reg(b);
+        self.emit(MInst::Mov { rd: rr(RAX), rm: rn });
+        self.emit(MInst::Mul1 { signed: high_op == BinaryOp::Smulhi, sz: op_sz(self.ty(a)), rm });
+        self.emit(MInst::Mov { rd: lo, rm: rr(RAX) });
+        self.emit(MInst::Mov { rd: hi, rm: rr(RDX) });
+        true
+    }
+
     /// Combine complementary constant shifts, or the zero-count-safe
     /// variable carry from i128 legalization, into one SHLD/SHRD.
     fn double_shift(&mut self, user: Inst, rd: Reg, a: Value, b: Value) -> bool {
@@ -1836,7 +1954,7 @@ impl<'a> Lower<'a> {
         if ty.is_float() {
             let rn = self.reg(a);
             let rm = self.reg(b);
-            let cc = self.cond_flags(cond, inst);
+            let cc = self.lower_cond(cond, inst);
             self.emit(MInst::FCmov { cc, rd, rn, rm });
             return Ok(());
         }
@@ -1845,13 +1963,13 @@ impl<'a> Lower<'a> {
                 let one_first = self.iconst(a) == Some(1);
                 self.consume(a);
                 self.consume(b);
-                let cc = self.cond_flags(cond, inst);
+                let cc = self.lower_cond(cond, inst);
                 self.emit(MInst::Setcc { cc: if one_first { cc } else { cc.invert() }, rd });
             }
             _ => {
                 let rn = self.reg(a);
                 let rm = self.reg(b);
-                let cc = self.cond_flags(cond, inst);
+                let cc = self.lower_cond(cond, inst);
                 self.emit(MInst::Cmov { sz: op_sz(ty), cc, rd, rn, rm });
             }
         }
@@ -1869,9 +1987,15 @@ impl<'a> Lower<'a> {
         {
             return Ok(());
         }
-        let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
-        let extra: SmallVec<[Type; 4]> = args[nflat.min(args.len())..].iter().map(|&a| self.ty(a)).collect();
-        let abi = classify(sig, &extra, self.c.win64)?;
+        // A variadic call may omit parameters its signature lists after
+        // `...` (the verifier only requires the fixed ones). Classify the
+        // parameters the flattened arguments cover, and the leftover
+        // arguments as anonymous ones of the types the call passes.
+        let Some((nparams, nflat)) = crate::abi::covered_params(sig, args.len()) else {
+            return Err(CodegenError::Invalid("call arguments do not match the signature".into()));
+        };
+        let extra: SmallVec<[Type; 4]> = args[nflat..].iter().map(|&a| self.ty(a)).collect();
+        let abi = crate::abi::classify_prefix(sig, nparams, &extra, self.c.win64)?;
         let win64 = crate::abi::uses_win64(sig, self.c.win64);
         let tail = self.c.tail_call == Some(inst);
         self.c.has_calls |= !tail;
@@ -1910,7 +2034,7 @@ impl<'a> Lower<'a> {
         }
         let arg_reg = |me: &mut Self, a: Value, k: usize| {
             let ty = me.ty(a);
-            let ext = if k < sig.params.len() { sig.params[k].ext } else { ArgExt::None };
+            let ext = if k < nparams { sig.params[k].ext } else { ArgExt::None };
             if win64 && ty == Type::V128 {
                 let slot = me.scratch_slot(16, 16);
                 let mem = AMode::Slot { slot, off: 0 };
@@ -1933,6 +2057,18 @@ impl<'a> Lower<'a> {
                 me.emit(MInst::Store { op: StoreOp::V256, rs: value, mem: AMode::Base { base: ptr, disp: 0 } });
                 return ptr;
             }
+            if win64 && ty == Type::V512 {
+                // The same for a 64-byte-aligned temporary: 112 bytes on
+                // 16-byte alignment always hold one, at `(slot + 48) & -64`.
+                let slot = me.scratch_slot(112, 16);
+                let base = me.new_int();
+                me.emit(MInst::StackAddr { rd: base, slot, off: 48 });
+                let ptr = me.new_int();
+                me.emit(MInst::AluImm { op: AluOp::And, sz: Sz::Q, flags: false, rd: ptr, rn: base, imm: -64 });
+                let value = me.reg(a);
+                me.emit(MInst::Store { op: StoreOp::V512, rs: value, mem: AMode::Base { base: ptr, disp: 0 } });
+                return ptr;
+            }
             if ty.is_int() && ty.bits() < 32 && ext != ArgExt::None { me.ext32(a, ext == ArgExt::Sext) } else { me.reg(a) }
         };
         // Stack arguments (8-byte slots; integers are stored whole).
@@ -1950,7 +2086,7 @@ impl<'a> Lower<'a> {
             } else if let ArgLoc::Stack(off) = loc {
                 let ty = self.ty(a);
                 let mem = AMode::OutArg { off: off as i32 };
-                let ext = if k < sig.params.len() { sig.params[k].ext } else { ArgExt::None };
+                let ext = if k < nparams { sig.params[k].ext } else { ArgExt::None };
                 if ty.is_int()
                     && let Some(c) = self.iconst(a)
                     && (ty.bits() >= 32 || ext != ArgExt::Sext)
@@ -1983,9 +2119,14 @@ impl<'a> Lower<'a> {
             moves.push((Reg::preg(p), r, carrier));
             uses.insert(p);
         }
+        // A tail call to what a load just read jumps through memory.
+        let callee_mem = match target {
+            Err(v) if tail => self.loaded_target(v, inst),
+            _ => None,
+        };
         let callee = match target {
-            Err(v) => Some(self.reg(v)),
-            Ok(_) => None,
+            Err(v) if callee_mem.is_none() => Some(self.reg(v)),
+            _ => None,
         };
         for (p, r, ty) in moves {
             self.emit(copy_inst(ty, p, r));
@@ -1995,15 +2136,20 @@ impl<'a> Lower<'a> {
         for &p in &rets {
             defs.insert(p);
         }
-        let keeps_ymm = !win64 && locs.iter().any(|&(loc, a, _)| matches!(loc, ArgLoc::Reg(_)) && self.ty(a) == Type::V256);
+        let keeps_ymm =
+            !win64 && locs.iter().any(|&(loc, a, _)| matches!(loc, ArgLoc::Reg(_)) && matches!(self.ty(a), Type::V256 | Type::V512));
         if sig.returns.iter().any(|r| r.ty == Type::V256) {
             self.c.has_v256_call_ret = true;
         }
+        if sig.returns.iter().any(|r| r.ty == Type::V512) {
+            self.c.has_v512_call_ret = true;
+        }
         if tail {
             let info = self.add_info(CallInfo { uses, keeps_ymm, ..Default::default() });
-            match (target, callee) {
-                (Ok(t), _) => self.emit(MInst::TailCall { target: t, info }),
-                (Err(_), Some(rn)) => self.emit(MInst::TailCallInd { rn, info }),
+            match (target, callee, callee_mem) {
+                (Ok(t), ..) => self.emit(MInst::TailCall { target: t, info }),
+                (Err(_), _, Some(mem)) => self.emit(MInst::TailCallIndMem { mem, info }),
+                (Err(_), Some(rn), None) => self.emit(MInst::TailCallInd { rn, info }),
                 _ => unreachable!(),
             }
             return Ok(());
@@ -2032,7 +2178,7 @@ impl<'a> Lower<'a> {
                     },
                     _ => return unsupported("x86 instruction intrinsic"),
                 };
-                self.emit(MInst::RawCall { kind, info });
+                self.emit(MInst::RawCall { kind, win64_args: win64, info });
             }
             (Ok(t), _) => self.emit(MInst::Call { target: t, info }),
             (Err(_), Some(rn)) => self.emit(MInst::CallInd { rn, info }),
@@ -2152,9 +2298,51 @@ impl<'a> Lower<'a> {
                     _ => return unsupported(format!("AVX2 256-bit binary immediate intrinsic {}", spec.name)),
                 };
                 let rd = self.vreg(self.f.first_result(inst));
+                // A dword blend with zero keeps the dwords of the other input
+                // under a mask: `vpand`, which has an `EVEX` form (so may take
+                // `ymm16..ymm31`; `vpblendd` has none), and no register holds
+                // the zero.
+                let zero = |v: Value| self.zero_vector(v) == Some(Type::V256);
+                let with_zero = match (op == sse::VPBLENDD, zero(args[0]), zero(args[1])) {
+                    (true, true, _) => Some((args[0], args[1], true)),
+                    (true, false, true) => Some((args[1], args[0], false)),
+                    _ => None,
+                };
+                if let Some((z, x, zero_first)) = with_zero {
+                    self.consume(z);
+                    let rn = self.reg(x);
+                    let idx = self.const256_idx(blend_zero_mask(imm, zero_first));
+                    self.emit(MInst::VexAluPool256 { op: sse::PAND, rd, rn, idx });
+                    return Ok(true);
+                }
                 let rn = self.reg(args[0]);
                 let rm = self.reg(args[1]);
                 self.emit(MInst::VexAluImm256 { op, rd, rn, rm, imm });
+            }
+            K::Vpclmulqdq256 => {
+                // `VEX.256.66.0F3A.WIG 44 /r ib` is its own CPUID bit: AVX2
+                // does not provide it, and it does not need AVX2.
+                if !self.c.vpclmulqdq {
+                    return unsupported(format!(
+                        "VPCLMULQDQ intrinsic `{}` requires the `vpclmulqdq` target feature",
+                        spec.name
+                    ));
+                }
+                if args.len() != 2
+                    || sig.params.len() != 2
+                    || sig.params.iter().any(|p| p.ty != Type::V256)
+                    || sig.returns.len() != 1
+                    || sig.returns[0].ty != Type::V256
+                {
+                    return unsupported("VPCLMULQDQ 256-bit intrinsic signature");
+                }
+                // Bits 0 and 4 select the qword of each operand in every
+                // 128-bit lane; the processor ignores the others.
+                let imm = imm.unwrap() & 0x11;
+                let rd = self.vreg(self.f.first_result(inst));
+                let rn = self.reg(args[0]);
+                let rm = self.reg(args[1]);
+                self.emit(MInst::VexAluImm256 { op: sse::PCLMULQDQ, rd, rn, rm, imm });
             }
             K::Avx2ShiftCount256 => {
                 if !self.c.avx2 {
@@ -3130,6 +3318,22 @@ impl<'a> Lower<'a> {
                 let mem = self.amode(args[0], 0, inst);
                 self.emit(MInst::VexMaskStore { pd, wide, rs, mask, mem });
             }
+            K::EvexBinary
+            | K::EvexBinaryImm
+            | K::EvexUnaryImm
+            | K::EvexInsert
+            | K::EvexTernary
+            | K::EvexTernaryImm
+            | K::EvexMadd52
+            | K::EvexShiftCount
+            | K::EvexCmpMask
+            | K::EvexBlendMask
+            | K::EvexCompress
+            | K::EvexExpand
+            | K::EvexNarrow
+            | K::EvexUnaryMask
+            | K::EvexMaskLoad
+            | K::EvexMaskStore => self.lower_evex_intrinsic(inst, sig, spec, imm, args)?,
         }
         Ok(true)
     }
@@ -3167,8 +3371,12 @@ impl<'a> Lower<'a> {
 
     fn lower_memop(&mut self, kind: MemOpKind, args: [Value; 3]) -> R<()> {
         let [dst, src, len] = args;
+        // A copy is inline up to eight moves of its widest chunk (what LLVM
+        // allows itself: 128 bytes in `xmm`, 256 in `ymm`, 512 in `zmm`).
+        let chunk = u64::from(crate::emit::copy_chunk(self.c.ymm, self.c.zmm));
         let inline = match (kind, self.iconst(len)) {
             (MemOpKind::Move, Some(n)) => n <= 16 && n != 3,
+            (MemOpKind::Copy, Some(n)) => n <= 8 * chunk,
             (_, Some(n)) => n <= 128,
             _ => false,
         };
@@ -3271,6 +3479,15 @@ impl<'a> Lower<'a> {
     }
 }
 
+/// The mask of the dwords `vpblendd` with immediate `imm` keeps of its
+/// input that is not zero: those it takes from its second input when the
+/// first is the zero (`zero_first`), else those it takes from its first.
+fn blend_zero_mask(imm: u8, zero_first: bool) -> [u64; 4] {
+    let keep = if zero_first { imm } else { !imm };
+    let dword = |i: u32| if keep >> i & 1 != 0 { u64::from(u32::MAX) } else { 0 };
+    [0, 1, 2, 3].map(|q| dword(2 * q) | dword(2 * q + 1) << 32)
+}
+
 /// `m` moved `d` bytes up.
 fn shift_amode(m: AMode, d: i32) -> AMode {
     match m {
@@ -3286,6 +3503,219 @@ fn shift_amode(m: AMode, d: i32) -> AMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `vpblendd` on dwords: bit `i` of `imm` takes dword `i` of `b`.
+    fn vpblendd(a: [u32; 8], b: [u32; 8], imm: u8) -> [u32; 8] {
+        std::array::from_fn(|i| if imm >> i & 1 != 0 { b[i] } else { a[i] })
+    }
+
+    /// A blend with zero is the other input under [`blend_zero_mask`], for
+    /// every immediate and either input zero.
+    #[test]
+    fn a_blend_with_zero_is_an_and_with_its_mask() {
+        let x: [u32; 8] = std::array::from_fn(|i| 0x9e37_79b9u32.wrapping_mul(i as u32 + 1) | 0x8000_0001);
+        let and = |m: [u64; 4]| -> [u32; 8] { std::array::from_fn(|i| x[i] & (m[i / 2] >> (32 * (i % 2))) as u32) };
+        for imm in 0..=255u8 {
+            assert_eq!(and(blend_zero_mask(imm, true)), vpblendd([0; 8], x, imm), "{imm:#x}");
+            assert_eq!(and(blend_zero_mask(imm, false)), vpblendd(x, [0; 8], imm), "{imm:#x}");
+        }
+    }
+
+    /// `x.saturating_sub(1)` on a byte: the select reads the borrow of the
+    /// subtraction from the flags (`sub; cmovae`), with no `setb` and test
+    /// of a byte in between.
+    #[test]
+    fn a_select_on_an_overflow_flag_reads_the_flags() {
+        let m = forge_ir::parse::parse_module(
+            r#"
+func @f(i8) -> i8 export {
+block0(v0: i8):
+  v1 = iconst.i8 1
+  v2, v3 = usub_overflow v0, v1
+  v4 = iconst.i8 0
+  v5 = select v3, v4, v2
+  return v5
+}
+"#,
+        )
+        .unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let mut c = super::super::LowerCtx::default();
+        Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        assert!(!c.insts.iter().any(|i| matches!(i, MInst::Setcc { .. })), "{:?}", c.insts);
+        assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::Cmov { .. })).count(), 1, "{:?}", c.insts);
+    }
+
+    /// Lowers the only function of `ir` and checks what the register
+    /// allocator requires of the result: no register is read before an
+    /// instruction of the same block defines it.
+    fn lower_defs_first(ir: &str) -> super::super::LowerCtx {
+        let m = forge_ir::parse::parse_module(ir).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let (_, f) = m.defined_funcs().next().unwrap();
+        let mut c = super::super::LowerCtx::default();
+        Lower { f, decls: &m.decls, c: &mut c, darwin: false, cur_block: 0, cur_pos: 0 }.run().unwrap();
+        for mb in &c.mblocks {
+            let (start, end) = (mb.start as usize, mb.end as usize);
+            let mut def_at = std::collections::HashMap::new();
+            for i in start..end {
+                let mut mi = c.insts[i];
+                mi.visit_operands(&c.call_infos, &mut |r, k| {
+                    if let (Some(v), forge_codegen::OperandKind::Def | forge_codegen::OperandKind::EarlyDef) = (r.as_vreg(), k) {
+                        def_at.entry(v.index()).or_insert(i);
+                    }
+                });
+            }
+            for i in start..end {
+                let mut mi = c.insts[i];
+                mi.visit_operands(&c.call_infos, &mut |r, k| {
+                    if let (Some(v), forge_codegen::OperandKind::Use) = (r.as_vreg(), k)
+                        && let Some(&d) = def_at.get(&v.index())
+                    {
+                        assert!(d < i, "%{} read by {i} and defined by {d}: {:?}", v.index(), &c.insts[start..end]);
+                    }
+                });
+            }
+        }
+        c
+    }
+
+    /// `x.saturating_add(1)` passed to a jump: the select is sunk to the
+    /// jump, and the add moves there with it to set the carry it reads
+    /// (`add; cmovb`, no `setb`), its sum read by the jump after it.
+    #[test]
+    fn a_select_sunk_into_a_jump_reads_the_overflow_flags() {
+        let c = lower_defs_first(
+            r#"
+func @f(i32) -> i32 export {
+block0(v0: i32):
+  v1 = iconst.i32 1
+  v2, v3 = uadd_overflow v0, v1
+  v4 = iconst.i32 -1
+  v5 = select v3, v4, v2
+  jump block1(v5, v2)
+block1(v6: i32, v7: i32):
+  v8 = bxor v6, v7
+  return v8
+}
+"#,
+        );
+        assert!(!c.insts.iter().any(|i| matches!(i, MInst::Setcc { .. })), "{:?}", c.insts);
+        assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::Cmov { .. })).count(), 1, "{:?}", c.insts);
+    }
+
+    /// The same select, the sum also read before the jump: by an
+    /// instruction of its own, or by a jump argument sunk ahead of the
+    /// select. The add cannot move to the jump (it would define the sum
+    /// after those reads: "vreg used before its definition").
+    #[test]
+    fn an_overflow_sum_read_before_a_sunk_select_is_defined_first() {
+        for ir in [
+            r#"
+func @f(i32, i32) -> i32 export {
+block0(v0: i32, v1: i32):
+  v2 = iconst.i32 1
+  v3, v4 = uadd_overflow v0, v2
+  v5 = iconst.i32 -1
+  v6 = select v4, v5, v3
+  v7 = isub v1, v3
+  jump block1(v6)
+block1(v8: i32):
+  v9 = bxor v8, v7
+  return v9
+}
+"#,
+            r#"
+func @f(i32, i32) -> i32 export {
+block0(v0: i32, v1: i32):
+  v2 = iconst.i32 1
+  v3, v4 = uadd_overflow v0, v2
+  v5 = iconst.i32 -1
+  v6 = select v4, v5, v3
+  v7 = isub v1, v3
+  jump block1(v7, v6)
+block1(v8: i32, v9: i32):
+  v10 = bxor v8, v9
+  return v10
+}
+"#,
+        ] {
+            let c = lower_defs_first(ir);
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::Cmov { .. })).count(), 1, "{:?}", c.insts);
+        }
+    }
+
+    /// Two-operand `imul` instructions (the low word computed on its own).
+    fn imul_count(c: &super::super::LowerCtx) -> usize {
+        c.insts.iter().filter(|i| matches!(i, MInst::Alu { op: AluOp::Imul, .. })).count()
+    }
+
+    /// Both words of a product passed to a jump: the low word is sunk to
+    /// the jump, and one `mul` there defines the high word too. The
+    /// sibling sunk ahead of it does not read the high word.
+    #[test]
+    fn both_words_of_a_product_sunk_into_a_jump_share_one_mul() {
+        for ir in [
+            r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = umulhi v0, v1
+  v3 = imul v0, v1
+  jump block1(v3, v2)
+block1(v4: i64, v5: i64):
+  v6 = bxor v4, v5
+  return v6
+}
+"#,
+            r#"
+func @f(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = umulhi v0, v1
+  v3 = iconst.i64 1
+  v4 = iadd v0, v3
+  v5 = imul v0, v1
+  jump block1(v4, v5, v2)
+block1(v6: i64, v7: i64, v8: i64):
+  v9 = bxor v6, v7
+  v10 = bxor v9, v8
+  return v10
+}
+"#,
+        ] {
+            let c = lower_defs_first(ir);
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::Mul1 { .. })).count(), 1, "{:?}", c.insts);
+            assert_eq!(imul_count(&c), 0, "{:?}", c.insts);
+        }
+    }
+
+    /// One word of a product read by a jump argument sunk ahead of the
+    /// other word: the `mul` computing both words at the other word would
+    /// define the first after that read ("vreg used before its
+    /// definition"). Each word is computed on its own, high word first or
+    /// low word first.
+    #[test]
+    fn a_product_word_read_by_an_earlier_sunk_jump_arg_is_defined_first() {
+        for (first, second) in [("umulhi", "imul"), ("imul", "umulhi"), ("smulhi", "imul"), ("imul", "smulhi")] {
+            let ir = format!(
+                r#"
+func @f(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  v2 = {first} v0, v1
+  v3 = iconst.i64 1
+  v4 = iadd v2, v3
+  v5 = {second} v0, v1
+  jump block1(v4, v5)
+block1(v6: i64, v7: i64):
+  v8 = bxor v6, v7
+  return v8
+}}
+"#
+            );
+            let c = lower_defs_first(&ir);
+            assert_eq!(c.insts.iter().filter(|i| matches!(i, MInst::Mul1 { .. })).count(), 1, "{first}/{second}: {:?}", c.insts);
+            assert_eq!(imul_count(&c), 1, "{first}/{second}: {:?}", c.insts);
+        }
+    }
 
     #[test]
     fn prefetch_is_a_native_hint_without_call_or_flag_clobbers() {
@@ -3593,6 +4023,38 @@ mod tests {
             let crcs: Vec<_> = c.insts.iter().filter(|i| matches!(i, MInst::Crc32 { sz, .. } if *sz == expected)).collect();
             assert_eq!(crcs.len(), 1);
             assert!(crcs[0].keeps_flags());
+        }
+    }
+
+    #[test]
+    fn raw_call_records_the_call_abi() {
+        for (target_win64, cc, want_win64) in [
+            (false, forge_ir::CallConv::Default, false),
+            (true, forge_ir::CallConv::Default, true),
+            (false, forge_ir::CallConv::Win64, true),
+            (true, forge_ir::CallConv::SysV64, false),
+        ] {
+            let mut sig = Signature::new(&[Type::I32, Type::I32], &[Type::I64, Type::I64]);
+            sig.call_conv = cc;
+            let mut decls = ModuleDecls::default();
+            let callee = decls.declare_func("__forge_x86_cpuid", sig, forge_ir::Linkage::Import);
+            let mut f = Function::new("test", Signature::new(&[Type::I32, Type::I32], &[]));
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let leaf = b.append_block_param(entry, Type::I32);
+            let subleaf = b.append_block_param(entry, Type::I32);
+            b.switch_to_block(entry);
+            let _ = b.call(callee, &[leaf, subleaf], &[Type::I64, Type::I64]);
+            b.ret(&[]);
+            b.seal_all_blocks();
+            let mut c = super::super::LowerCtx { win64: target_win64, ..Default::default() };
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: !target_win64, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            let raw: Vec<_> = c.insts.iter().filter_map(|i| match *i {
+                MInst::RawCall { kind, win64_args, .. } => Some((kind, win64_args)),
+                _ => None,
+            }).collect();
+            assert_eq!(raw, vec![(0, want_win64)], "{cc:?} on target_win64={target_win64}");
         }
     }
 
@@ -3917,6 +4379,51 @@ block0(s: f64, v: v128):
     }
 
     #[test]
+    fn vpclmulqdq_256_lowers_to_one_vex256_multiply_per_selector() {
+        // Bits 0 and 4 of the immediate select the qwords; the rest is dropped.
+        for (suffix, selector) in
+            [(0x00u8, 0x00u8), (0x01, 0x01), (0x10, 0x10), (0x11, 0x11), (0xee, 0x00), (0xef, 0x01), (0xfe, 0x10), (0xff, 0x11)]
+        {
+            let sig = Signature::new(&[Type::V256, Type::V256], &[Type::V256]);
+            let mut decls = ModuleDecls::default();
+            let callee =
+                decls.declare_func(&format!("__forge_x86_vpclmulqdq_256_{suffix}"), sig.clone(), forge_ir::Linkage::Import);
+            let mut f = Function::new("test", sig);
+            let mut ssa = forge_ir::builder::SsaState::default();
+            let mut b = forge_ir::builder::FunctionBuilder::new(&mut f, &mut ssa);
+            let entry = b.create_block();
+            let x = b.append_block_param(entry, Type::V256);
+            let y = b.append_block_param(entry, Type::V256);
+            b.switch_to_block(entry);
+            let call = b.call(callee, &[x, y], &[Type::V256]);
+            let r = b.func.first_result(call);
+            b.ret(&[r]);
+            b.seal_all_blocks();
+
+            // The feature implies AVX and nothing of AVX2.
+            let mut c = super::super::LowerCtx { avx: true, vpclmulqdq: true, ymm: true, ..Default::default() };
+            Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap();
+            assert!(!c.has_calls);
+            let multiplies: Vec<(u8, bool)> = c
+                .insts
+                .iter()
+                .filter_map(|i| match i {
+                    MInst::VexAluImm256 { op, rn, rm, imm, .. } if *op == sse::PCLMULQDQ => Some((*imm, rn != rm)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(multiplies, [(selector, true)], "vpclmulqdq_256_{suffix}");
+
+            // AVX2 does not provide the instruction, and it needs the AVX state.
+            for (avx, avx2) in [(true, true), (true, false), (false, false)] {
+                let mut c = super::super::LowerCtx { avx, avx2, ymm: avx, ..Default::default() };
+                let err = Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }.run().unwrap_err();
+                assert!(matches!(err, CodegenError::Unsupported(_)), "avx={avx} avx2={avx2}: {err:?}");
+            }
+        }
+    }
+
+    #[test]
     fn every_registered_x86_intrinsic_lowers_and_matches_purity() {
         use crate::{X86ImmKind, X86IntrinsicKind as K, X86_INTRINSICS, X86_INTRINSIC_PREFIX};
 
@@ -3947,7 +4454,7 @@ block0(s: f64, v: v128):
                     "crc32_64" => (vec![Type::I64, Type::I64], vec![Type::I64]),
                     other => panic!("unexpected crc32 op {other}"),
                 },
-                K::Avx2Binary256 | K::Avx2BinaryImm256 => (vec![Type::V256, Type::V256], vec![Type::V256]),
+                K::Avx2Binary256 | K::Avx2BinaryImm256 | K::Vpclmulqdq256 => (vec![Type::V256, Type::V256], vec![Type::V256]),
                 K::Avx2ShiftCount256 | K::Avx2Insert128 => (vec![Type::V256, Type::V128], vec![Type::V256]),
                 K::Avx2ShiftImm256 | K::Avx2Unary256 | K::Avx2UnaryImm256 => (vec![Type::V256], vec![Type::V256]),
                 K::Avx2Widen128To256 => (vec![Type::V128], vec![Type::V256]),
@@ -3995,6 +4502,9 @@ block0(s: f64, v: v128):
                     let t = if spec.name.ends_with("_256") { Type::V256 } else { Type::V128 };
                     (vec![Type::PTR, t, t], vec![])
                 }
+                // Covered, with their features, by `lower::evex`'s tests.
+                _ if spec.req != crate::X86Req::NONE => continue,
+                _ => unreachable!("x86 intrinsic kind without a signature: `{}`", spec.name),
             };
 
             let sig = Signature::new(&params, &returns);
@@ -4037,10 +4547,12 @@ block0(s: f64, v: v128):
                     | K::Avx2Blendv256
                     | K::Avx2Binary128
             );
+            let needs_vpclmulqdq = spec.kind == K::Vpclmulqdq256;
             let needs_avx = needs_avx2
                 || matches!(
                     spec.kind,
                     K::AvxPtest256
+                        | K::Vpclmulqdq256
                         | K::Fma
                         | K::AvxFloatBinary256
                         | K::AvxFloatBinary128
@@ -4063,12 +4575,28 @@ block0(s: f64, v: v128):
                 avx: needs_avx,
                 avx2: needs_avx2,
                 fma: needs_fma,
+                vpclmulqdq: needs_vpclmulqdq,
                 ymm: needs_avx && uses_v256,
                 ..Default::default()
             };
             Lower { f: &f, decls: &decls, c: &mut c, darwin: true, cur_block: 0, cur_pos: 0 }
                 .run()
                 .unwrap_or_else(|e| panic!("failed to lower `{sym}`: {e}"));
+
+            // VPCLMULQDQ is not part of AVX2: the 256-bit carry-less multiply
+            // must be rejected when only AVX and AVX2 are enabled.
+            if needs_vpclmulqdq {
+                let mut avx2_only = super::super::LowerCtx { avx: true, avx2: true, ymm: uses_v256, ..Default::default() };
+                let err = Lower { f: &f, decls: &decls, c: &mut avx2_only, darwin: true, cur_block: 0, cur_pos: 0 }
+                    .run()
+                    .expect_err(&format!("`{sym}` must be rejected without vpclmulqdq"));
+                assert!(matches!(err, CodegenError::Unsupported(_)), "`{sym}`: expected Unsupported, got {err:?}");
+                assert!(
+                    c.insts.iter().any(|i| matches!(i, MInst::VexAluImm256 { op, imm: 0, .. } if *op == sse::PCLMULQDQ)),
+                    "`{sym}` must lower to one 256-bit vpclmulqdq: {:?}",
+                    c.insts
+                );
+            }
 
             // Strict AVX2 gating: every AVX2-only intrinsic must be rejected under AVX1-only.
             if needs_avx2 {

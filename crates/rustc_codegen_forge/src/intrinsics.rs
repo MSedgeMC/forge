@@ -200,7 +200,8 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
         }
         sym::size_of_val | sym::align_of_val => {
             args!(fx, args => (ptr));
-            let layout = fx.layout_of(generic_args.type_at(0));
+            // The call is what needs the layout: a type too big for the target is reported there.
+            let layout = fx.spanned_layout_of(generic_args.type_at(0), source_info.span);
             let meta =
                 if let BackendRepr::ScalarPair { .. } = ptr.layout().backend_repr { Some(ptr.load_scalar_pair(fx).1) } else { None };
             let (size, align) = crate::base::size_and_align_of(fx, layout, meta);
@@ -602,7 +603,13 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 let (exp, new) = (wide_slot(fx), wide_slot(fx));
                 fx.bcx.store(MemFlags::NOTRAP, t, exp, 0);
                 fx.bcx.store(MemFlags::NOTRAP, n, new, 0);
-                wide_atomic_cas(fx, p, exp, new);
+                // No libatomic on x86-64 (rustc links none, macOS has none):
+                // `core::arch::x86_64::cmpxchg16b` is the instruction.
+                if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
+                    crate::asm::sysv_compare_exchange_128(fx, p, exp, new);
+                } else {
+                    wide_atomic_cas(fx, p, exp, new);
+                }
                 fx.bcx.load(Type::I128, MemFlags::NOTRAP, exp, 0)
             } else {
                 fx.bcx.atomic_cas(cas_order(atomic_order(generic_args, 1), atomic_order(generic_args, 2)), p, t, n)
@@ -740,6 +747,22 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
                 fx.bcx.switch_to_block(caught);
                 let e = fx.bcx.landingpad();
                 let ptr = fx.ptr_ty();
+                // On wasm32 the pad receives every exception, and only
+                // Rust's are for `catch_fn`: the pseudo-op gives the
+                // address of one and throws any other again (the
+                // embedder's, which has none). That one unwinds to what
+                // is around this call, as it goes past LLVM's `catch` of
+                // the tag.
+                let e = if fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {
+                    let id = fx.mcx.lib_func(forge_ir::wasm_intrinsic::CATCH, &[ptr], &[ptr]);
+                    fx.mcx.module.decls.funcs[id.index()].nounwind = false;
+                    let call = fx.bcx.call(id, &[e], &[ptr]);
+                    let address = fx.bcx.func.first_result(call);
+                    crate::base::invoke_after_call(fx, true);
+                    address
+                } else {
+                    e
+                };
                 let sig2 = forge_ir::Signature::new(&[ptr, ptr], &[]);
                 let sig2 = fx.bcx.func.import_signature(sig2);
                 fx.bcx.call_indirect(sig2, catch_fn, &[data, e]);
@@ -774,10 +797,20 @@ pub(crate) fn codegen_intrinsic_call<'tcx>(
             fx.bcx.store(MemFlags::default(), after, list, 0);
             ret.write_cvalue(fx, CValue::by_ref(Pointer::new(next), arg));
         }
+        sym::va_arg if crate::abi::va_list_kind(fx.tcx) == Some(crate::abi::VaListKind::SysV64) => {
+            args!(fx, args => (list));
+            let list = list.load_scalar(fx);
+            let arg = ret.layout();
+            let addr = crate::abi::sysv64_va_arg(fx, list, arg, source_info.span);
+            ret.write_cvalue(fx, CValue::by_ref(Pointer::new(addr), arg));
+        }
         // rustc supplies the native semantics for va_copy and va_end in
         // their ordinary Rust bodies (independent copy and no-op).
         sym::va_arg => {
-            fx.tcx.dcx().span_fatal(source_info.span, "C-variadic functions are not supported by rustc_codegen_forge");
+            fx.tcx.dcx().span_fatal(
+                source_info.span,
+                format!("reading C-variadic arguments is not supported by rustc_codegen_forge for `{}`", fx.tcx.sess.target.llvm_target),
+            );
         }
         _ => {
             let def = fx.tcx.intrinsic(instance.def_id()).unwrap();

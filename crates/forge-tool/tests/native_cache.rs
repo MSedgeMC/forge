@@ -421,7 +421,7 @@ fn store_commands_include_the_objects() {
         text.lines().find(|l| l.contains("C/C++ objects")).unwrap_or_else(|| panic!("{text}")).to_string()
     };
     let status = store(&["status"]);
-    assert!(status.starts_with("C/C++ objects    1 (") && status.contains("reused 1 times"), "{status}");
+    assert!(status.starts_with("C/C++ objects    1 (") && status.contains("reused 1 time,"), "{status}");
     let gc = store(&["gc", "--all"]);
     assert!(gc.starts_with("removed 1 C/C++ objects") && gc.contains("; 0 left"), "{gc}");
     assert!(store(&["status"]).starts_with("C/C++ objects    0 ("));

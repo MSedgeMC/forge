@@ -482,23 +482,27 @@ int main(void) {
 }
 
 /// Jump tables hold byte entries when every target is within 1 KB after
-/// the table, signed halfwords within 128 KB, and words beyond.
+/// the table, signed halfwords within 128 KB, and words beyond. Ten cases:
+/// with fewer, a switch whose cases do work of their own is a tree of
+/// compares on AArch64 (`MIN_JUMP_TABLE_RANGES`).
 #[test]
 fn jump_table_entry_widths() {
     require_cc!();
     // Case 0 runs `n` calls, which sit between the table and later targets.
     let func = |name: &str, n: usize| {
+        let cases: Vec<String> = (0..10).map(|k| format!("{k}: block{}", k + 1)).collect();
         let mut ir = format!(
-            "func @{name}(i64, i64) -> i64 export {{\nblock0(sel: i64, x: i64):\n  switch sel, block9 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5]\nblock1:\n  a0 = call @c_bump(x)\n"
+            "func @{name}(i64, i64) -> i64 export {{\nblock0(sel: i64, x: i64):\n  switch sel, block11 [{}]\nblock1:\n  a0 = call @c_bump(x)\n",
+            cases.join(", ")
         );
         for k in 1..n {
             ir += &format!("  a{k} = call @c_bump(a{})\n", k - 1);
         }
         ir += &format!("  return a{}\n", n - 1);
-        for k in 2..=5 {
+        for k in 2..=10 {
             ir += &format!("block{k}:\n  k{k} = iconst.i64 {}\n  r{k} = iadd x, k{k}\n  return r{k}\n", k * 100);
         }
-        ir += "block9:\n  d = iconst.i64 -1\n  return d\n}\n";
+        ir += "block11:\n  d = iconst.i64 -1\n  return d\n}\n";
         ir
     };
     let sizes = [("jt_byte", 3, "ldrb\tw17, [x16"), ("jt_half", 400, "ldrsh\tx17, [x16"), ("jt_word", 40000, "ldrsw\tx17, [x16")];
@@ -509,8 +513,8 @@ fn jump_table_entry_widths() {
     for (name, n, _) in sizes {
         ir += &func(name, n);
         c += &format!("int64_t {name}(int64_t, int64_t);\n");
-        body += &format!("  for (int64_t s = -1; s < 7; s++) printf(\"%lld \", {name}(s, 7));\n  printf(\"\\n\");\n");
-        want += &format!("-1 {} 207 307 407 507 -1 -1 \n", 7 + n);
+        body += &format!("  for (int64_t s = -1; s < 12; s++) printf(\"%lld \", {name}(s, 7));\n  printf(\"\\n\");\n");
+        want += &format!("-1 {} 207 307 407 507 607 707 807 907 1007 -1 -1 \n", 7 + n);
     }
     c += &format!("int main(void) {{\n{body}  return 0;\n}}\n");
     for opt in [forge::OptLevel::O0, forge::OptLevel::O2] {

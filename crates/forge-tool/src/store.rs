@@ -709,10 +709,41 @@ pub fn settled(md: &fs::Metadata, at: SystemTime) -> bool {
     changed + margin < at
 }
 
-/// Bytes that deleting `path` would free: 0 for a file whose blocks are all
-/// shared with a clone. `None` where the OS cannot tell.
+/// Bytes of `path` that no clone shares: 0 for a file whose blocks are all
+/// shared with a clone. APFS reports the same private size for every hard
+/// link to an inode, so `du` accounts for the link count. `None` where the
+/// OS cannot tell.
 #[cfg(target_os = "macos")]
 pub fn private_size(path: &Path) -> Option<u64> {
+    use std::os::fd::AsRawFd;
+    /// `EF_MAY_SHARE_BLOCKS`: the file is a clone, or was cloned.
+    const MAY_SHARE_BLOCKS: u64 = 0x1;
+    /// `EF_IS_SPARSE`: part of the file has no blocks.
+    const IS_SPARSE: u64 = 0x10;
+    let (size, flags) = private_size_and_flags(path)?;
+    // APFS gives a file its blocks when it is written out, and the last
+    // close of a descriptor open for writing does that. A child forked by
+    // another thread has such a descriptor until its `exec`: the file is
+    // whole and closed here, and none of its blocks are its own yet. They
+    // would pass for blocks shared with a clone. Writing the file out
+    // settles it; a file that was never cloned and has blocks to wait for
+    // is the only one asked twice.
+    if flags & MAY_SHARE_BLOCKS == 0
+        && (size == 0 || flags & IS_SPARSE != 0)
+        && let Ok(file) = open_regular(path)
+        && file.metadata().is_ok_and(|md| md.len() > 0)
+        // SAFETY: `file` is an open descriptor.
+        && unsafe { libc::fsync(file.as_raw_fd()) } == 0
+        && let Some((settled, _)) = private_size_and_flags(path)
+    {
+        return Some(settled);
+    }
+    Some(size)
+}
+
+/// What APFS says of `path` now: its private bytes, and its `EF_*` flags.
+#[cfg(target_os = "macos")]
+fn private_size_and_flags(path: &Path) -> Option<(u64, u64)> {
     use std::ffi::{c_char, c_int, c_void};
     #[repr(C)]
     struct AttrList {
@@ -728,16 +759,18 @@ pub fn private_size(path: &Path) -> Option<u64> {
     struct Buf {
         len: u32,
         size: i64,
+        flags: u64,
     }
     unsafe extern "C" {
         fn getattrlist(path: *const c_char, list: *mut c_void, buf: *mut c_void, size: usize, options: u32) -> c_int;
     }
     const ATTR_CMNEXT_PRIVATESIZE: u32 = 0x8;
+    const ATTR_CMNEXT_EXT_FLAGS: u32 = 0x200;
     const FSOPT_NOFOLLOW: u32 = 0x1;
     const FSOPT_ATTR_CMN_EXTENDED: u32 = 0x20;
     let p = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let mut list = AttrList { bitmapcount: 5, reserved: 0, commonattr: 0, volattr: 0, dirattr: 0, fileattr: 0, forkattr: ATTR_CMNEXT_PRIVATESIZE };
-    let mut buf = Buf { len: 0, size: 0 };
+    let mut list = AttrList { bitmapcount: 5, reserved: 0, commonattr: 0, volattr: 0, dirattr: 0, fileattr: 0, forkattr: ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_EXT_FLAGS };
+    let mut buf = Buf { len: 0, size: 0, flags: 0 };
     // SAFETY: the buffers are valid for the sizes passed.
     let r = unsafe {
         getattrlist(
@@ -748,8 +781,8 @@ pub fn private_size(path: &Path) -> Option<u64> {
             FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED,
         )
     };
-    let (len, size) = (buf.len, buf.size);
-    (r == 0 && len as usize >= size_of::<Buf>() && size >= 0).then_some(size as u64)
+    let (len, size, flags) = (buf.len, buf.size, buf.flags);
+    (r == 0 && len as usize >= size_of::<Buf>() && size >= 0).then_some((size as u64, flags))
 }
 
 #[cfg(target_os = "linux")]
@@ -826,7 +859,7 @@ pub fn private_size(path: &Path) -> Option<u64> {
     })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 pub fn private_size(_path: &Path) -> Option<u64> {
     None
 }
@@ -1987,29 +2020,53 @@ fn same_readonly_hardlink(a: &fs::Metadata, b: &fs::Metadata) -> bool {
         && (b_mode == 0o444 || b_mode == 0o555)
 }
 
+/// A lock on a file of the store, released when this is dropped.
+///
+/// Released, not left to the close: the lock belongs to the open file, and a
+/// child forked by any thread shares that file until its `exec` closes the
+/// descriptor. Closing ours alone leaves the lock held until then, and
+/// whoever asks next without waiting finds the file busy: a collection that
+/// does nothing, a unit that is not stored.
+#[derive(Debug)]
+pub struct FileLock(fs::File);
+
+impl std::ops::Deref for FileLock {
+    type Target = fs::File;
+
+    fn deref(&self) -> &fs::File {
+        &self.0
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Acquires an exclusive `flock` on a store blob with a bounded wait.
 ///
 /// Any process holding a read-only descriptor to a hardlink of the blob (or a
 /// suspended `forge` process) could otherwise stall restores indefinitely. On
 /// timeout — or on filesystems that reject `LOCK_EX` on `O_RDONLY` descriptors
-/// (such as Linux NFS or illumos/Solaris) — returns `false` so the caller
+/// (such as Linux NFS or illumos/Solaris) — returns `None` so the caller
 /// safely falls back to copying.
 #[cfg(unix)]
-fn try_lock_blob_bounded(file: &fs::File, timeout: Duration) -> bool {
+fn try_lock_blob_bounded(file: fs::File, timeout: Duration) -> Option<FileLock> {
     let deadline = Instant::now() + timeout;
     let mut backoff = Duration::from_millis(1);
     loop {
         match file.try_lock() {
-            Ok(()) => return true,
+            Ok(()) => return Some(FileLock(file)),
             Err(fs::TryLockError::WouldBlock) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    return false;
+                    return None;
                 }
                 std::thread::sleep(backoff.min(deadline - now));
                 backoff = (backoff * 2).min(Duration::from_millis(20));
             }
-            Err(fs::TryLockError::Error(_)) => return false,
+            Err(fs::TryLockError::Error(_)) => return None,
         }
     }
 }
@@ -2729,6 +2786,19 @@ pub(super) fn with_parent<T>(path: &Path, mut op: impl FnMut() -> io::Result<T>)
     }
 }
 
+/// [`with_parent`] for a path of Forge's own under `$FORGE_HOME`: the
+/// missing directories, `$FORGE_HOME` included, are created private to
+/// their owner ([`create_private_dir_all`]).
+pub(crate) fn with_private_parent<T>(path: &Path, mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    match op() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound && let Some(parent) = path.parent() => {
+            create_private_dir_all(parent)?;
+            op()
+        }
+        result => result,
+    }
+}
+
 impl Store {
     pub fn resolve_root(cwd: &Path) -> ResolvedStore {
         resolve_root_with_env(&forge_home(), cwd, std::env::var_os("FORGE_STORE").as_deref())
@@ -2959,13 +3029,13 @@ impl Store {
     /// while `gc` holds it, a file no manifest names belongs to no build.
     /// Never waits: `None` while a `gc` holds it, and the writer then stores
     /// nothing, so a build never stalls on a collection.
-    pub fn write_lock(&self) -> io::Result<Option<fs::File>> {
+    pub fn write_lock(&self) -> io::Result<Option<FileLock>> {
         self.lock(false, false)
     }
 
     /// `None` when `wait` is false and another process holds the lock in a
     /// mode that excludes this one.
-    fn lock(&self, exclusive: bool, wait: bool) -> io::Result<Option<fs::File>> {
+    fn lock(&self, exclusive: bool, wait: bool) -> io::Result<Option<FileLock>> {
         let file = self.open_control_file("gc.lock")?;
         let locked = match (exclusive, wait) {
             (true, true) => file.lock(),
@@ -2979,7 +3049,7 @@ impl Store {
                 result => result.map_err(io::Error::from),
             },
         };
-        locked.map(|()| Some(file))
+        locked.map(|()| Some(FileLock(file)))
     }
 
     /// The regular file `name` at the top of the store (`gc.lock`,
@@ -2998,8 +3068,14 @@ impl Store {
     /// (`what` in errors), created private as `create` says: never through a
     /// link or a reparse point, nor into a FIFO.
     fn open_private_file(&self, path: &Path, create: Create, what: &str) -> io::Result<fs::File> {
+        self.open_private_file_with(path, create, false, what)
+    }
+
+    /// [`Store::open_private_file`], with every write at the end of the
+    /// file when `append`.
+    fn open_private_file_with(&self, path: &Path, create: Create, append: bool, what: &str) -> io::Result<fs::File> {
         let mut options = fs::File::options();
-        options.read(true).write(true);
+        options.read(true).write(true).append(append);
         match create {
             Create::No => {}
             Create::IfMissing => {
@@ -3665,10 +3741,9 @@ impl Store {
             return Ok(false);
         }
 
-        let blob_file = open_regular(blob)?;
-        if !try_lock_blob_bounded(&blob_file, Duration::from_secs(2)) {
+        let Some(blob_file) = try_lock_blob_bounded(open_regular(blob)?, Duration::from_secs(2)) else {
             return Ok(false);
-        }
+        };
         let bmd = blob_file.metadata()?;
         if !bmd.is_file() || bmd.len() != md.len() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
@@ -3729,7 +3804,6 @@ impl Store {
                 Err(_) => return Ok(false),
             }
         };
-        let _ = blob_file.unlock();
         drop(blob_file);
 
         let result = (|| -> io::Result<bool> {
@@ -4374,9 +4448,9 @@ impl Store {
         // and no caller links a still-writable blob before `0444`/`0555` is set.
         // Bounded wait ensures a stalled peer or NFS/illumos `EBADF` safely
         // falls back to copy instead of hanging.
-        if !try_lock_blob_bounded(&blob_file, Duration::from_secs(2)) {
+        let Some(blob_file) = try_lock_blob_bounded(blob_file, Duration::from_secs(2)) else {
             return Ok(None);
-        }
+        };
         let md = blob_file.metadata()?;
         if !md.is_file() || md.len() != output.size {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "store file truncated or incorrect size"));
@@ -4431,7 +4505,6 @@ impl Store {
                 Err(_) => return Ok(None),
             }
         };
-        let _ = blob_file.unlock();
         drop(blob_file);
         let mut staged = StagedOutput {
             tmp,
@@ -4824,9 +4897,18 @@ impl Store {
         valid_single_component(&crate_dir).then_some(crate_dir)
     }
 
+    /// Appends `data` to the file `path` of the store, created private to its
+    /// owner if missing, in private directories of the store created as
+    /// needed: never through a symbolic link, nor into a FIFO.
+    pub(crate) fn append_private(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+        self.open_private_file_with(path, Create::IfMissing, true, "a log of the store")?.write_all(data)
+    }
+
     /// Writes `data` to a fresh private temporary file, then renames it over
-    /// `dest`: readers see the old file or the whole new one.
-    fn write_file(&self, dest: &Path, data: &[u8]) -> io::Result<()> {
+    /// `dest`: readers see the old file or the whole new one. Missing
+    /// directories of the store are created private, and whatever was at
+    /// `dest`, a symbolic link included, is replaced, never written through.
+    pub(crate) fn write_file(&self, dest: &Path, data: &[u8]) -> io::Result<()> {
         let tmp = self.tmp_path();
         let result = self.with_store_parent(&tmp, || create_private_file(&tmp))
             .and_then(|mut file| file.write_all(data))
@@ -5352,6 +5434,7 @@ impl Store {
             Err(fs::TryLockError::WouldBlock) => return Ok(AutoGc::NotDue),
             Err(fs::TryLockError::Error(e)) => return Err(e),
         }
+        let stamp = FileLock(stamp);
         if !created && !self.auto_gc_due() {
             return Ok(AutoGc::NotDue);
         }
@@ -5475,12 +5558,13 @@ impl Store {
             Err(_) => return Ok(None),
         };
         #[cfg(unix)]
-        {
+        let commit_file = {
             // Never race a concurrent reader inside `try_stage_hardlink`.
             if commit_file.try_lock().is_err() {
                 return Ok(None);
             }
-        }
+            FileLock(commit_file)
+        };
         let cur_md = match commit_file.metadata() {
             Ok(md) => md,
             Err(_) => return Ok(None),
@@ -5525,10 +5609,8 @@ impl Store {
             });
             if !still_unshared || fs::remove_file(raw_path).is_err() {
                 let _ = fs::remove_file(&zst_path);
-                let _ = commit_file.unlock();
                 return Ok(None);
             }
-            let _ = commit_file.unlock();
         }
         #[cfg(not(unix))]
         {
@@ -5808,12 +5890,25 @@ impl Store {
                 }
                 kept.push(KeptUnit { path, mtime, final_link, len, incr, blobs });
                 report.bytes_left += len;
-            } else if fs::remove_file(&path).is_ok() {
-                report.units_removed += 1;
-                report.bytes_freed += len;
-                remove_unit_incr(&path, &mut report);
             } else {
-                report.bytes_left += len;
+                match fs::remove_file(&path) {
+                    Ok(()) => {
+                        report.units_removed += 1;
+                        report.bytes_freed += len;
+                        remove_unit_incr(&path, &mut report);
+                    }
+                    // Gone since it was listed.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    // Left there: the files it names may still be in use, and
+                    // an unreadable manifest does not say which ones. Sweeping
+                    // them as unreferenced would leave it naming gone blobs.
+                    Err(e) => {
+                        return Err(io::Error::new(
+                            e.kind(),
+                            format!("cannot read or remove the manifest {}: {e}", path.display()),
+                        ));
+                    }
+                }
             }
         }
         // Whole-program objects (`true`), and quarantined files: evicted by
@@ -7324,6 +7419,31 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A file's blocks are its own while a descriptor that wrote it is
+    /// still open somewhere, as it is in a child forked before the close,
+    /// until that child's `exec`. APFS has not allocated them yet, and
+    /// reports none of them as private.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_private_size_counts_blocks_not_allocated_yet() {
+        let dir = test_dir("macos-private-pending");
+        let (file, clone) = (dir.join("file"), dir.join("clone"));
+        let mut writer = fs::File::create(&file).unwrap();
+        writer.write_all(&[7; 65536]).unwrap();
+        let forked = writer.try_clone().unwrap();
+        drop(writer);
+        let allocated = fs::metadata(&file).unwrap().blocks() * 512;
+        assert!(allocated >= 65536);
+        assert_eq!(private_size(&file), Some(allocated));
+        // Blocks shared with a clone are still nobody's own.
+        if clone_file(&file, &clone).is_ok() {
+            assert_eq!(private_size(&file), Some(0));
+            assert_eq!(private_size(&clone), Some(0));
+        }
+        drop(forked);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_private_size_counts_only_exclusive_blocks() {
@@ -8763,6 +8883,39 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A unit whose manifest can be neither read nor removed is not a
+    /// collection's to sweep: the files it names may still be in use, and
+    /// an unreadable manifest does not say which ones.
+    #[cfg(unix)]
+    #[test]
+    fn gc_fails_instead_of_removing_the_files_of_an_unreadable_manifest() {
+        use std::os::unix::fs::PermissionsExt;
+        if running_as_root() {
+            return; // Permissions do not stop root.
+        }
+        let dir = test_dir("gc-unreadable-manifest");
+        let store = Store::open(&dir.join("store")).unwrap();
+        let unit = put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "kept", b"still used");
+        let sha = unit.outputs[0].sha.clone();
+        let manifest = store.unit_dir(&"a".repeat(64)).join("1".repeat(64));
+        let unit_dir = manifest.parent().unwrap().to_path_buf();
+        let set = |path: &Path, mode: u32| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        set(&manifest, 0o000);
+        set(&unit_dir, 0o500);
+        let opts = GcOpts { older_than: None, max_bytes: None, all: false };
+        let gc = store.gc(&opts);
+        set(&unit_dir, 0o700);
+        set(&manifest, 0o600);
+        let err = gc.expect_err("a collection must not sweep a unit it cannot read");
+        assert!(err.to_string().contains(&manifest.display().to_string()), "{err}");
+        assert_eq!(store.read_blob(&sha).unwrap(), b"still used", "the unit's files are still in use");
+        // Readable again, `--all` takes the unit and its files.
+        let r = store.gc(&GcOpts { all: true, ..opts }).unwrap();
+        assert_eq!((r.units_removed, r.blobs_removed), (1, 2));
+        assert!(store.read_blob(&sha).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn gc_prunes_old_units_and_only_unreferenced_blobs() {
         let dir = test_dir("gc");
@@ -9267,6 +9420,42 @@ mod tests {
 
         let r = store.try_gc(&opts).unwrap().expect("nobody holds the lock");
         assert_eq!((r.units_removed, r.bytes_left), (1, 0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A lock is free as soon as its holder lets go of it, whoever else
+    /// still has its open file: a child forked meanwhile by another thread
+    /// has it until its `exec`, as the clones have it here.
+    #[cfg(unix)]
+    #[test]
+    fn a_released_lock_is_free_while_its_open_file_is_shared() {
+        let dir = test_dir("gc-lock-shared-file");
+        let store = Store::open(&dir.join("store")).unwrap();
+        put(&store, &dir, &"a".repeat(64), &"1".repeat(64), "unit", &[1; 4096]);
+
+        let gc = store.lock(true, true).unwrap().unwrap();
+        let forked = gc.try_clone().unwrap();
+        assert!(store.write_lock().unwrap().is_none());
+        drop(gc);
+        let writer = store.write_lock().unwrap().expect("the lock of a collection outlived it");
+        drop(forked);
+
+        let forked = writer.try_clone().unwrap();
+        drop(writer);
+        let opts = GcOpts { older_than: None, max_bytes: Some(0), all: false };
+        assert_eq!(store.try_gc(&opts).unwrap().expect("the lock of a writer outlived it").units_removed, 1);
+        drop(forked);
+
+        // `gc.auto`, whose lock an automatic collection holds to its end.
+        assert_eq!(store.auto_gc(u64::MAX).unwrap(), AutoGc::WithinBudget);
+        let stamp = store.open_auto_gc_stamp().unwrap().0;
+        stamp.try_lock().unwrap();
+        let (forked, stamp) = (stamp.try_clone().unwrap(), FileLock(stamp));
+        auto_gc_started(&store, SystemTime::now() - AUTO_GC_INTERVAL);
+        assert_eq!(store.auto_gc(u64::MAX).unwrap(), AutoGc::NotDue);
+        drop(stamp);
+        assert_eq!(store.auto_gc(u64::MAX).unwrap(), AutoGc::WithinBudget);
+        drop(forked);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -10706,6 +10895,13 @@ mod tests {
             assert!(raw_cow.is_file() && !store.compressed_blob_path(&sha_cow).exists());
 
             fs::remove_file(&wt_cow).unwrap();
+            // The blocks stay shared until the last descriptor on the removed
+            // clone is closed: a child forked while it was open has one until
+            // its `exec`.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while private_size(&raw_cow) == Some(0) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let r4 = store.gc(&GcOpts { older_than: None, max_bytes: None, all: false }).unwrap();
             assert_eq!(r4.blobs_compressed, 1, "unshared blob should compress once CoW clone is gone");
             assert!(!raw_cow.exists() && store.compressed_blob_path(&sha_cow).is_file());
@@ -11026,26 +11222,50 @@ mod tests {
                 })
             };
 
+            // Restores run until GC has compressed blobs under them, not for a
+            // fixed count, which a starved GC thread can outlast.
+            const MIN_RACE_COMPRESSIONS: u64 = 4;
             let iters = 300usize;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let racing = move |i: usize, compressions: &AtomicU64| {
+                let n = compressions.load(Ordering::Relaxed);
+                assert!(Instant::now() < deadline, "GC compressed {n} blobs in 60s of racing restores");
+                i < iters || n < MIN_RACE_COMPRESSIONS
+            };
+            // A hardlink restore of an unshared blob refreshes its mtime and
+            // links it, so GC rightly skips that blob if the restore lands
+            // between GC's scan and its commit. On a fast filesystem reader1
+            // touches every blob within one GC pass, so restore the last blob
+            // by copy only: GC then always has a blob it can compress.
+            let copy_only = items.len() - 1;
             let reader1 = {
                 let root = root.clone();
                 let dir = dir.clone();
-                let items: Vec<(Output, Vec<u8>)> = items
+                let compressions = compressions.clone();
+                let items: Vec<(Output, Vec<u8>, RestorePolicy)> = items
                     .iter()
-                    .map(|(_, _, out, data)| (out.clone(), data.clone()))
+                    .enumerate()
+                    .map(|(idx, (_, _, out, data))| {
+                        let policy = if idx == copy_only {
+                            RestorePolicy::NoHardlink
+                        } else {
+                            RestorePolicy::AllowSharedHardlink
+                        };
+                        (out.clone(), data.clone(), policy)
+                    })
                     .collect();
                 std::thread::spawn(move || {
                     let store = Store::new(&root);
                     let mut scratch = Vec::new();
-                    for i in 0..iters {
-                        let (out, data) = &items[i % items.len()];
+                    for i in (0..).take_while(|&i| racing(i, &compressions)) {
+                        let (out, data, policy) = &items[i % items.len()];
                         let dest = dir.join(format!("r1-{i}/{}", out.rel));
                         let staged = store
                             .stage_output_with_policy(
                                 out,
                                 dest.clone(),
                                 &mut scratch,
-                                RestorePolicy::AllowSharedHardlink,
+                                *policy,
                                 None,
                             )
                             .unwrap_or_else(|e| panic!("reader1 iter {i} failed: {e} (kind={:?})", e.kind()));
@@ -11059,6 +11279,7 @@ mod tests {
             let reader2 = {
                 let root = root.clone();
                 let dir = dir.clone();
+                let compressions = compressions.clone();
                 let items: Vec<(String, Output, Vec<u8>)> = items
                     .iter()
                     .map(|(_, sha, out, data)| (sha.clone(), out.clone(), data.clone()))
@@ -11066,7 +11287,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let store = Store::new(&root);
                     let mut scratch = Vec::new();
-                    for i in 0..iters {
+                    for i in (0..).take_while(|&i| racing(i, &compressions)) {
                         let (sha, out, data) = &items[i % items.len()];
                         let dest = dir.join(format!("r2-{i}/{}", out.rel));
                         let staged = store
@@ -11100,8 +11321,8 @@ mod tests {
                 assert!(manifest.is_file(), "valid unit manifest must remain intact");
             }
             assert!(
-                compressions.load(Ordering::Relaxed) >= 1,
-                "expected GC to compress cold blob at least once during race stress"
+                compressions.load(Ordering::Relaxed) >= MIN_RACE_COMPRESSIONS,
+                "expected GC to compress cold blobs during race stress"
             );
             let audit = store.verify(true);
             assert!(audit.problems.is_empty(), "{:?}", audit.problems);
@@ -11183,10 +11404,15 @@ mod tests {
         while !started.load(Ordering::Acquire) {
             std::thread::yield_now();
         }
-        let mut acquired = 0u64;
+        // A temporary file while this lock is held: the collection is
+        // compressing a blob, and does not have the exclusive lock.
+        let tmp = root.join("v2/tmp");
+        let mut during_compression = 0u64;
         while !done.load(Ordering::Acquire) {
             if let Some(lock) = store.write_lock().unwrap() {
-                acquired += 1;
+                if fs::read_dir(&tmp).is_ok_and(|mut entries| entries.next().is_some()) {
+                    during_compression += 1;
+                }
                 drop(lock);
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -11198,10 +11424,9 @@ mod tests {
             "expected multi-MB cold blobs to compress, got {:?}",
             report
         );
-        assert!(
-            acquired >= 5,
-            "expected write_lock() to succeed frequently during multi-MB zstd compression, only succeeded {acquired} times"
-        );
+        // Once is enough: on a busy machine this thread gets few turns while
+        // the collection runs.
+        assert!(during_compression >= 1, "expected write_lock() to succeed during multi-MB zstd compression");
         assert!(
             fs::read_dir(root.join("v2/tmp")).unwrap().next().is_none(),
             "no stray temp files may remain in v2/tmp"

@@ -251,6 +251,16 @@ fn opt_size_of(policy: crate::backend::InlinePolicy) -> crate::backend::ir::OptS
     }
 }
 
+/// Whether identical function bodies may share code: `-Z merge-functions`
+/// (the target's setting when not given), off only when it is `disabled`.
+fn merge_functions_enabled(tcx: TyCtxt<'_>) -> bool {
+    #[cfg(forge_rustc_1_100)]
+    let merge = tcx.sess.merge_functions();
+    #[cfg(not(forge_rustc_1_100))]
+    let merge = tcx.sess.opts.unstable_opts.merge_functions.unwrap_or(tcx.sess.target.merge_functions);
+    merge != rustc_target::spec::MergeFunctions::Disabled
+}
+
 fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
     crate::backend::CompileOptions {
         triple: rustc_codegen_ssa::back::versioned_llvm_target(tcx.sess).into_owned(),
@@ -266,6 +276,7 @@ fn compile_options(tcx: TyCtxt<'_>) -> crate::backend::CompileOptions {
         tls: tls_options(tcx),
         static_reloc: tcx.sess.relocation_model() == rustc_target::spec::RelocModel::Static,
         no_unique_section_names: tcx.sess.opts.unstable_opts.no_unique_section_names,
+        fold_identical: merge_functions_enabled(tcx),
         pgo: crate::pgo_mode().unwrap_or_default(),
     }
 }
@@ -583,7 +594,7 @@ fn whole_program_key(module: &ForgeModule, name: &str, cache_id: &[u8], lto: &[u
         exports.key_into(&mut k);
     }
     let o = &module.opts;
-    k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc, o.inline_policy, o.tls, o.static_reloc, o.no_unique_section_names)).as_bytes());
+    k.field(format!("{:?}", (&o.triple, level_number(o.opt_level), o.verify, o.function_sections, &o.import_redirects, &o.system_alloc, o.inline_policy, o.tls, o.static_reloc, o.no_unique_section_names, o.fold_identical)).as_bytes());
     crate::lto::key_pgo_into(&o.pgo, &mut k);
     for list in [&module.crate_private, &module.lto_private, &module.asm_syms] {
         k.field(&(list.len() as u64).to_le_bytes());
@@ -1464,9 +1475,100 @@ fn main() {
     }
 }
 
+/// `-Z merge-functions=disabled` stops identical code folding: two functions
+/// with the same machine code keep distinct addresses, as they do with
+/// LLVM's MergeFunctions pass off. Without it they are folded, as LLVM folds
+/// them by default.
+#[test]
+fn merge_functions_disabled_keeps_function_addresses_distinct() {
+    use std::process::Command;
+
+    let lib_name = if cfg!(target_os = "windows") {
+        "rustc_codegen_forge.dll"
+    } else if cfg!(target_os = "macos") {
+        "librustc_codegen_forge.dylib"
+    } else {
+        "librustc_codegen_forge.so"
+    };
+    let plugin = std::env::var_os("FORGE_BACKEND").map(PathBuf::from).or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        exe.ancestors().take(6).map(|d| d.join(lib_name)).find(|p| p.is_file())
+    });
+    let Some(plugin) = plugin.filter(|p| p.is_file()) else {
+        eprintln!("skipped: {lib_name} not built yet");
+        return;
+    };
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Cleanup(std::env::temp_dir().join(format!("forge-merge-functions-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let rs_path = dir.0.join("merge_functions.rs");
+    std::fs::write(
+        &rs_path,
+        r#"
+use std::hint::black_box;
+
+#[inline(never)]
+#[no_mangle]
+pub fn fold_a(x: u64) -> u64 {
+    x.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17) ^ 0xdead_beef
+}
+#[inline(never)]
+#[no_mangle]
+pub fn fold_b(x: u64) -> u64 {
+    x.wrapping_mul(0x9e3779b97f4a7c15).rotate_left(17) ^ 0xdead_beef
+}
+
+fn main() {
+    // `black_box`: the addresses are compared at run time, not folded.
+    let a = black_box(fold_a as usize);
+    let b = black_box(fold_b as usize);
+    println!("{}", a == b);
+}
+"#,
+    )
+    .unwrap();
+
+    for (flag, folded) in [(None, true), (Some("-Zmerge-functions=disabled"), false)] {
+        let exe = dir.0.join(if folded { "folded" } else { "distinct" });
+        let mut cmd = Command::new(&rustc);
+        cmd.arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--edition=2021", "--crate-name=merge_functions", "-Copt-level=2", "-Ccodegen-units=1"])
+            .arg(&rs_path)
+            .arg("-o")
+            .arg(&exe);
+        if let Some(flag) = flag {
+            cmd.arg(flag);
+        }
+        let compile = cmd.output().unwrap();
+        assert!(
+            compile.status.success(),
+            "rustc {flag:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&compile.stdout),
+            String::from_utf8_lossy(&compile.stderr),
+        );
+        let run = Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "running the {flag:?} binary failed");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            folded.to_string(),
+            "with {flag:?}, two identical functions {} share one address",
+            if folded { "must" } else { "must not" },
+        );
+    }
+}
+
 /// Assembles the module's assembly text (`global_asm!` and the wrappers of
 /// out-of-line `asm!` blocks, each wrapper once) with the system assembler
-/// into an object next to the module's own.
+/// into an object next to the module's own. wasm32 assembly that only
+/// defines tags is assembled here.
 fn assemble_text(
     output_filenames: &rustc_session::config::OutputFilenames,
     name: &str,
@@ -1492,6 +1594,14 @@ fn assemble_text(
         && module.asm_syms.is_empty() && asm.iter().all(|(sym, _)| sym.starts_with("__forge_asm_x86_"));
     let extension = if generated { crate::lto::GENERATED_ASM_EXT } else { "asm.o" };
     let object = output_filenames.temp_path_ext_for_cgu(extension, name);
+    // Assembly that only defines tags (std's `__cpp_exception`) needs no
+    // assembler, and the host's may not know wasm32 (Apple's clang, MSVC's).
+    if triple.starts_with("wasm32-")
+        && let Some(bytes) = crate::backend::assemble_wasm_tags(&text)
+    {
+        std::fs::write(&object, bytes).map_err(|e| format!("error writing assembly object file: {e}"))?;
+        return Ok(Some(object));
+    }
     let source = output_filenames.temp_path_ext_for_cgu("asm.s", name);
     std::fs::write(&source, text).map_err(|e| format!("error writing assembly file: {e}"))?;
     // Both errors start like a failure of Forge's own code generation, so
@@ -1577,6 +1687,30 @@ fn inline_policy(module: &ForgeModule) -> crate::backend::InlinePolicy {
     }
 }
 
+/// `--emit=llvm-ir`: Forge has no LLVM IR, so the file rustc expects for a
+/// regular codegen unit holds the unit's Forge IR as lowered from MIR. rustc
+/// copies the file of a single unit to the crate's `.ll` output and fails
+/// when it is missing.
+fn emit_ir_text(
+    output_filenames: &rustc_session::config::OutputFilenames,
+    module: &ForgeModule,
+    kind: ModuleKind,
+    name: &str,
+) -> Result<Option<PathBuf>, String> {
+    if kind != ModuleKind::Regular || !output_filenames.outputs.contains_key(&OutputType::LlvmAssembly) {
+        return Ok(None);
+    }
+    let path = output_filenames.temp_path_for_cgu(OutputType::LlvmAssembly, name);
+    let text = ir_text(name, &module.module);
+    std::fs::write(&path, text).map_err(|e| format!("error writing {}: {e}", path.display()))?;
+    Ok(Some(path))
+}
+
+/// The text of an `--emit=llvm-ir` file.
+fn ir_text(name: &str, module: &crate::backend::ir::Module) -> String {
+    format!("; Forge IR of codegen unit {name} (rustc_codegen_forge emits no LLVM IR)\n{module}")
+}
+
 fn emit_module(
     output_filenames: &rustc_session::config::OutputFilenames,
     save_temps: bool,
@@ -1586,6 +1720,7 @@ fn emit_module(
     name: String,
 ) -> Result<CompiledModule, String> {
     let mut module = module;
+    let ir_file = emit_ir_text(output_filenames, &module, kind, &name)?;
     let is_dylib = matches!(module.lto, crate::lto::Role::Link { is_dylib: true, .. });
     let mut cache = whole_program_cache(&module, &name);
     if let Some((object, hint)) = &cache {
@@ -1625,7 +1760,7 @@ fn emit_module(
                 dwarf_object: None,
                 bytecode: None,
                 assembly: None,
-                llvm_ir: None,
+                llvm_ir: ir_file,
                 #[cfg(not(forge_rustc_1_100))]
                 links_from_incr_cache: Vec::new(),
             });
@@ -1764,7 +1899,7 @@ fn emit_module(
         dwarf_object: None,
         bytecode: None,
         assembly: None,
-        llvm_ir: None,
+        llvm_ir: ir_file,
         #[cfg(not(forge_rustc_1_100))]
         links_from_incr_cache: Vec::new(),
     })

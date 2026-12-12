@@ -446,6 +446,54 @@ prepare_ui() {
     done
 
     RUNNER_SCRIPT="$WORKDIR/run-with-timeout.sh"
+    if [ "$UNAME_S" = "Darwin" ]; then
+        # SIP strips DYLD_* from the environment of every protected program,
+        # /bin/sh and /usr/bin/timeout among them: a shell runner loses the
+        # DYLD_LIBRARY_PATH compiletest sets, and every `-C prefer-dynamic`
+        # run test fails to load libstd. A compiled runner keeps it, and
+        # exits like `timeout`: 124 after the timeout, else as the test did.
+        RUNNER_SCRIPT="$WORKDIR/run-with-timeout"
+        "${CC:-cc}" -O2 -DTIMEOUT="$TEST_TIMEOUT" -o "$RUNNER_SCRIPT" -x c - <<'C'
+#include <errno.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static pid_t child;
+static volatile sig_atomic_t expired;
+
+static void expire(int sig) {
+    (void)sig;
+    expired = 1;
+    kill(-child, SIGKILL);
+}
+
+int main(int argc, char **argv) {
+    int status;
+    if (argc < 2 || (child = fork()) < 0)
+        return 125;
+    if (child == 0) {
+        setpgid(0, 0);
+        execvp(argv[1], argv + 1);
+        _exit(127);
+    }
+    setpgid(child, child);
+    signal(SIGALRM, expire);
+    alarm(TIMEOUT);
+    while (waitpid(child, &status, 0) < 0)
+        if (errno != EINTR)
+            return 125;
+    if (expired)
+        return 124;
+    if (WIFSIGNALED(status)) {
+        signal(WTERMSIG(status), SIG_DFL);
+        raise(WTERMSIG(status));
+    }
+    return WEXITSTATUS(status);
+}
+C
+        return
+    fi
     if command -v timeout >/dev/null 2>&1; then
         TIMEOUT_CMD="timeout ${TEST_TIMEOUT}s"
     elif command -v gtimeout >/dev/null 2>&1; then
@@ -499,7 +547,7 @@ run_ui_variant() {
         --jobs "$JOBS" \
         --host "$TARGET" \
         --target "$TARGET" \
-        --runner "$WORKDIR/run-with-timeout.sh" \
+        --runner "$RUNNER_SCRIPT" \
         "--target-rustcflags=-Lnative=$WORKDIR/ui-helpers" \
         --override-codegen-backend "$PLUGIN_PATH"
 

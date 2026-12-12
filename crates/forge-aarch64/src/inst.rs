@@ -88,6 +88,17 @@ pub enum AluOp {
     Crc32ch,
     Crc32cw,
     Crc32cx,
+    // Add / subtract with carry: rd = rn + rm + C, rd = rn - rm - !C. They
+    // read NZCV (and leave it alone).
+    Adc,
+    Sbc,
+}
+
+impl AluOp {
+    /// Reads NZCV (`adc` / `sbc`).
+    pub fn reads_flags(self) -> bool {
+        matches!(self, AluOp::Adc | AluOp::Sbc)
+    }
 }
 
 /// Crypto extension instructions (AES, SHA-1, SHA-256, SHA-512, SHA-3,
@@ -110,6 +121,8 @@ pub enum CryptoOp {
     Aesimc,
     /// pmull vd.1q, vn.1d, vm.1d
     Pmull64,
+    /// pmull2 vd.1q, vn.2d, vm.2d: the product of the two high lanes
+    Pmull2,
     Sha512h,
     Sha512h2,
     Sha512su1,
@@ -126,7 +139,7 @@ impl CryptoOp {
     /// True if the instruction updates `rd` in place (its first source).
     pub fn destructive(self) -> bool {
         use CryptoOp::*;
-        !matches!(self, Sha1h | Aesmc | Aesimc | Pmull64 | Rax1 | Eor3 | Bcax)
+        !matches!(self, Sha1h | Aesmc | Aesimc | Pmull64 | Pmull2 | Rax1 | Eor3 | Bcax)
     }
     pub fn from_name(name: &str) -> Option<CryptoOp> {
         Some(match name {
@@ -479,6 +492,14 @@ pub enum VecOp3 {
     Fadd,
     /// `faddp vd.T, vn.T, vm.T`: `[n0 + n1, .., m0 + m1, ..]`
     Faddp,
+    /// `addp vd.T, vn.T, vm.T`: `[n0 + n1, .., m0 + m1, ..]` (all lane sizes)
+    Addp,
+    /// `umaxp`/`uminp`/`smaxp`/`sminp`: the pairwise maxima / minima, in the
+    /// order of `addp` (8-, 16- and 32-bit lanes)
+    Umaxp,
+    Uminp,
+    Smaxp,
+    Sminp,
     Fsub,
     Fmul,
     Fdiv,
@@ -510,6 +531,14 @@ pub enum VecOp2 {
     Rev16,
     Rev32,
     Rev64,
+    /// `uaddlp`: lanes `2k` and `2k + 1` (of `size`) zero-extended and
+    /// added, as one lane of twice the width.
+    Uaddlp,
+    /// `saddlp`: the same with sign extension.
+    Saddlp,
+    /// `xtn`: the low half of every lane (lanes of `size` out, in the low
+    /// 64 bits of the result; the high 64 bits are zero).
+    Xtn,
     Cmeq0,
     Cmgt0,
     Cmge0,
@@ -532,6 +561,31 @@ pub enum VecOp2 {
     Fcmge0,
     Fcmlt0,
     Fcmle0,
+}
+
+/// NEON ops that add to an accumulator of wider lanes than the ones they
+/// read ([`MInst::VecAccum`]).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum VecAccOp {
+    /// `umlal`: the product of the lanes, zero-extended to twice the width.
+    Umlal,
+    /// `smlal`: the same with sign extension.
+    Smlal,
+    /// `uadalp`: lanes `2k` and `2k + 1` of `rn`, zero-extended and added.
+    Uadalp,
+    /// `sadalp`: the same with sign extension.
+    Sadalp,
+    /// `udot` by ones: bytes `4k .. 4k + 4` of `rn`, zero-extended and
+    /// added, onto 32-bit lanes. `rm` holds the bytes 1.
+    Udot,
+    /// `sdot` by ones: the same with sign extension.
+    Sdot,
+}
+
+impl VecAccOp {
+    pub fn signed(self) -> bool {
+        matches!(self, VecAccOp::Smlal | VecAccOp::Sadalp | VecAccOp::Sdot)
+    }
 }
 
 /// Horizontal ops: the scalar result lands in the low lane of `rd` (upper
@@ -666,6 +720,14 @@ pub enum MInst {
     /// rd = acc + rn * rm (`sub`: acc - rn * rm), lanes of 8-32 bits:
     /// mla/mls when rd shares acc's register, else mov+mla or mul+add/sub.
     VecMla { sub: bool, size: u8, rd: Reg, acc: Reg, rn: Reg, rm: Reg },
+    /// rd = rn * rm, the lanes of `size` in the low halves (`hi`: the high
+    /// halves) extended to twice their width: umull/smull, umull2/smull2.
+    VecMull { signed: bool, size: u8, hi: bool, rd: Reg, rn: Reg, rm: Reg },
+    /// rd = acc + what `op` makes of the `size` lanes of rn (and rm), in
+    /// lanes wider than those. One instruction when rd shares acc's
+    /// register, a `mov` first when it shares none, and the sum computed
+    /// apart and added when it shares rn's or rm's. `hi`: `umlal2`/`smlal2`.
+    VecAccum { op: VecAccOp, size: u8, hi: bool, rd: Reg, acc: Reg, rn: Reg, rm: Reg },
     /// One instruction given by its encoding (register fields zero) with up
     /// to four registers put into fields at `shifts`: `regs[..ndef]` are
     /// written (early defs), `regs[ndef..n]` read. Stands for an instruction
@@ -678,6 +740,11 @@ pub enum MInst {
     /// the others ignore `acc`, except `eor3`/`bcax` whose third source it
     /// is. Two-operand forms repeat `rn` as `rm`.
     VecCrypto { op: CryptoOp, rd: Reg, acc: Reg, rn: Reg, rm: Reg },
+    /// rd = rn ^ rm (`eor`, 128 bits), rn being the product of the
+    /// `pmull`/`pmull2` just before: Apple cores run the two as one when the
+    /// `eor` follows its multiplication and overwrites the product, so rd
+    /// prefers rn's register (`INST_REUSE_HINT`).
+    VecEorMul { rd: Reg, rn: Reg, rm: Reg },
     /// rd (early def) = tbl {a}, ia; tbx {b}, ib (two-source byte shuffle).
     VecTbl2 { rd: Reg, a: Reg, b: Reg, ia: Reg, ib: Reg },
     /// 128-bit constant (movi/mvni/fmov, GPR + dup, or literal pool).
@@ -838,9 +905,14 @@ impl MInst {
                     }
                 }
             }
-            MInst::VecMla { rd, acc, rn, rm, .. } => {
+            MInst::VecMla { rd, acc, rn, rm, .. } | MInst::VecAccum { rd, acc, rn, rm, .. } => {
                 v(rd, Def);
                 v(acc, Use);
+                v(rn, Use);
+                v(rm, Use)
+            }
+            MInst::VecMull { rd, rn, rm, .. } => {
+                v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
             }
@@ -853,6 +925,11 @@ impl MInst {
             MInst::VecCrypto { rd, acc, rn, rm, .. } => {
                 v(rd, EarlyDef);
                 v(acc, Use);
+                v(rn, Use);
+                v(rm, Use)
+            }
+            MInst::VecEorMul { rd, rn, rm } => {
+                v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
             }
@@ -1057,9 +1134,14 @@ impl MInst {
                     }
                 }
             }
-            MInst::VecMla { rd, acc, rn, rm, .. } => {
+            MInst::VecMla { rd, acc, rn, rm, .. } | MInst::VecAccum { rd, acc, rn, rm, .. } => {
                 v(rd, Def);
                 v(acc, Use);
+                v(rn, Use);
+                v(rm, Use)
+            }
+            MInst::VecMull { rd, rn, rm, .. } => {
+                v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
             }
@@ -1072,6 +1154,11 @@ impl MInst {
             MInst::VecCrypto { rd, acc, rn, rm, .. } => {
                 v(rd, EarlyDef);
                 v(acc, Use);
+                v(rn, Use);
+                v(rm, Use)
+            }
+            MInst::VecEorMul { rd, rn, rm } => {
+                v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
             }
@@ -1197,7 +1284,7 @@ impl MInst {
     /// Destructive two-address instruction whose first operand (a def)
     /// should share the register of its second (a use).
     pub fn wants_reuse(&self) -> bool {
-        matches!(self, MInst::BfmInsert { .. } | MInst::VecInsGpr { .. } | MInst::VecInsElem { .. } | MInst::VecBsl { .. } | MInst::VecMla { .. })
+        matches!(self, MInst::BfmInsert { .. } | MInst::VecInsGpr { .. } | MInst::VecInsElem { .. } | MInst::VecBsl { .. } | MInst::VecMla { .. } | MInst::VecEorMul { .. } | MInst::VecAccum { .. })
     }
 
     pub fn clobbers(&self, infos: &[CallInfo]) -> Option<PRegSet> {

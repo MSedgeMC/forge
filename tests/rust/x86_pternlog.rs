@@ -1,8 +1,9 @@
 // AVX-512 ternary logic (`_mm*_ternarylogic_epi{32,64}` and their masked
 // forms) against a bitwise scalar model, for a spread of immediates on
 // random inputs. Forge emulates the instruction, so `--emulated` runs it
-// whatever the CPU; otherwise each group only runs when the CPU has its
-// features.
+// whatever the CPU has (its default build still needs AVX-512F for the `zmm`
+// registers of the 512-bit forms, its `FORGE_NO_V512=1` build nothing);
+// otherwise each group only runs when the CPU has its features.
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::{arch::x86_64::*, hint::black_box, mem::transmute};

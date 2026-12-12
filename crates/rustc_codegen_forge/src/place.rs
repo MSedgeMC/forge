@@ -323,18 +323,6 @@ impl<'tcx> CPlace<'tcx> {
         CPlace { inner: CPlaceInner::VarPair(va, vb), layout }
     }
 
-    /// The address of this place when it is backed by a plain stack slot
-    /// (no unsized metadata, no offset indirection).
-    pub fn stack_addr(self, fx: &mut FunctionCx<'_, '_, 'tcx>) -> Option<Value> {
-        match self.inner {
-            CPlaceInner::Addr(ptr, None) => match ptr.base {
-                PointerBase::Stack(_) => Some(ptr.get_addr(fx)),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
     pub fn for_ptr(ptr: Pointer, layout: TyAndLayout<'tcx>) -> Self {
         CPlace { inner: CPlaceInner::Addr(ptr, None), layout }
     }
@@ -473,7 +461,8 @@ impl<'tcx> CPlace<'tcx> {
                             // On `wasm32` without `simd128`, 16-byte vectors fall through to
                             // scalar `emit_memcpy` so no `v128` (`0xfd`) instructions are emitted.
                             // On x86-64 without AVX (or with `FORGE_NO_V256=1`), 32-byte vectors
-                            // fall through to `emit_memcpy` so no `v256` instructions are emitted.
+                            // fall through to `emit_memcpy` so no `v256` instructions are emitted;
+                            // 64-byte ones likewise without AVX512F (or with `FORGE_NO_V512=1`).
                             BackendRepr::SimdVector { .. } if simd_vector_copy_ok(fx, dst_layout.size.bytes()) => {
                                 let v = from.load_scalar(fx);
                                 to_ptr.store(fx, v, MemFlags::default());
@@ -607,7 +596,9 @@ pub(crate) fn codegen_field<'tcx>(
 ) -> (Pointer, TyAndLayout<'tcx>) {
     let field_offset = layout.fields.offset(field.index());
     let field_layout = layout.field(&*fx, field.index());
-    if field_layout.is_sized() || matches!(field_layout.ty.kind(), ty::Slice(..) | ty::Str) {
+    // An alignment known here, or offset 0, which any alignment leaves alone
+    // (the field of a newtype of an extern type, whose alignment nobody knows).
+    if field_layout.is_sized() || matches!(field_layout.ty.kind(), ty::Slice(..) | ty::Str) || field_offset.bytes() == 0 {
         return (base.offset_i64(fx, field_offset.bytes() as i64), field_layout);
     }
     // Unsized tail (dyn Trait): align the offset dynamically.
@@ -668,12 +659,14 @@ fn allow_simd_vector_copy(
     module_wasm_simd: bool,
     fn_has_simd128: bool,
     fn_has_v256: bool,
+    fn_has_v512: bool,
     size_bytes: u64,
 ) -> bool {
     match size_bytes {
         1 | 2 | 4 | 8 => true,
         16 => !is_wasm32 || module_wasm_simd || fn_has_simd128,
         32 => fn_has_v256,
+        64 => fn_has_v512,
         _ => false,
     }
 }
@@ -684,6 +677,7 @@ fn simd_vector_copy_ok(fx: &FunctionCx<'_, '_, '_>, size_bytes: u64) -> bool {
         fx.mcx.module.decls.wasm_simd(),
         fx.tcx.asm_target_features(fx.instance.def_id()).iter().any(|f| f.as_str() == "simd128"),
         crate::simd::v256_enabled(fx),
+        crate::simd::v512_enabled(fx),
         size_bytes,
     )
 }
@@ -697,28 +691,33 @@ mod tests {
         // 1-, 2-, 4-, and 8-byte SIMD vectors use scalar carriers (`i8`/`i16`/`i32`/`f64`)
         // and are always safe on wasm32.
         for size in [1, 2, 4, 8] {
-            assert!(allow_simd_vector_copy(true, false, false, false, size));
-            assert!(allow_simd_vector_copy(false, false, false, false, size));
+            assert!(allow_simd_vector_copy(true, false, false, false, false, size));
+            assert!(allow_simd_vector_copy(false, false, false, false, false, size));
         }
 
         // 16-byte SIMD vectors require `simd128` on wasm32 (either module-wide
         // via `-Ctarget-feature=+simd128` or per-function via `#[target_feature]`).
-        assert!(!allow_simd_vector_copy(true, false, false, false, 16));
-        assert!(allow_simd_vector_copy(true, true, false, false, 16));
-        assert!(allow_simd_vector_copy(true, false, true, false, 16));
-        assert!(allow_simd_vector_copy(true, true, true, false, 16));
+        assert!(!allow_simd_vector_copy(true, false, false, false, false, 16));
+        assert!(allow_simd_vector_copy(true, true, false, false, false, 16));
+        assert!(allow_simd_vector_copy(true, false, true, false, false, 16));
+        assert!(allow_simd_vector_copy(true, true, true, false, false, 16));
 
         // Non-wasm32 targets always allow 16-byte single-register copies.
-        assert!(allow_simd_vector_copy(false, false, false, false, 16));
+        assert!(allow_simd_vector_copy(false, false, false, false, false, 16));
 
         // 32-byte SIMD vectors require `fn_has_v256` (x86-64 with AVX enabled and V256 allowed).
-        assert!(!allow_simd_vector_copy(false, false, false, false, 32));
-        assert!(allow_simd_vector_copy(false, false, false, true, 32));
+        assert!(!allow_simd_vector_copy(false, false, false, false, false, 32));
+        assert!(allow_simd_vector_copy(false, false, false, true, false, 32));
+
+        // 64-byte SIMD vectors require `fn_has_v512` (x86-64 with AVX512F enabled and V512 allowed).
+        assert!(!allow_simd_vector_copy(false, false, false, true, false, 64));
+        assert!(allow_simd_vector_copy(false, false, false, true, true, 64));
+        assert!(!allow_simd_vector_copy(false, false, false, false, true, 32));
 
         // Other vector widths always fall back to `emit_memcpy`.
-        for size in [0, 64] {
-            assert!(!allow_simd_vector_copy(false, true, true, true, size));
-            assert!(!allow_simd_vector_copy(true, true, true, false, size));
+        for size in [0, 48, 128] {
+            assert!(!allow_simd_vector_copy(false, true, true, true, true, size));
+            assert!(!allow_simd_vector_copy(true, true, true, false, false, size));
         }
     }
 }

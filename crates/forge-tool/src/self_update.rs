@@ -14,14 +14,19 @@
 //! `manifest.json`, listed in the release's `SHA256SUMS.txt`. Downloads go
 //! through `curl`, archives are unpacked by `tar`, and every archive is
 //! checked against its SHA-256 before anything is replaced.
+//!
+//! `forge setup` uses the same code to download the backend of the release a
+//! standalone `forge` was built from ([`download_backend`]); it also checks
+//! the release's signature of `SHA256SUMS.txt` (see `sshsig.rs`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::file_lock::LockedFile;
 use crate::front::PLUGIN;
 use crate::install::Json;
-use crate::{private_tmp, sha256, store};
+use crate::{private_tmp, sha256, sshsig, store};
 
 /// The repository releases come from (`FORGE_REPO` overrides it).
 pub const DEFAULT_REPO: &str = "0xtlt/forge";
@@ -42,6 +47,10 @@ const BACKUP_TAG: &str = "update-backup";
 const RECOVERY_TAG: &str = "update-recovery";
 /// The file in the Forge home whose lock serializes updates.
 const LOCK_FILE: &str = ".self-update.lock";
+/// The keys stable releases are signed with, and how (SECURITY.md).
+const ALLOWED_SIGNERS: &str = include_str!("../../../keys/allowed_signers");
+const SIGNER_IDENTITY: &str = "releases@forge.prismsdk.dev";
+const SIGNATURE_NAMESPACE: &str = "file";
 
 /// The `forge` binary, relative to an install (and to a release archive).
 fn forge_bin() -> PathBuf {
@@ -71,14 +80,18 @@ impl BuildInfo {
         }
     }
 
-    pub fn describe(&self) -> String {
-        let mut s = format!("forge {}", self.version);
+    /// The first line of [`BuildInfo::describe`]: `forge v0.2.0 (<commit>, stable channel)`.
+    pub fn headline(&self) -> String {
         let mut extra = Vec::new();
         if let Some(sha) = &self.git_sha {
             extra.push(sha.chars().take(12).collect::<String>());
         }
         extra.push(format!("{} channel", self.channel));
-        s += &format!(" ({})", extra.join(", "));
+        format!("forge {} ({})", self.version, extra.join(", "))
+    }
+
+    pub fn describe(&self) -> String {
+        let mut s = self.headline();
         if let Some(tc) = &self.toolchain {
             s += &format!("\ntoolchain {} (stable), {tc}", STABLE_TOOLCHAINS.join(", "));
         }
@@ -140,12 +153,12 @@ pub fn normalize_tag(raw: &str) -> Result<Request, String> {
 
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut o = Options { request: Request::Latest, check: false, force: false };
-    let mut chosen: Option<Request> = None;
-    let mut choose = |r: Request| -> Result<(), String> {
+    let mut chosen: Option<(&str, Request)> = None;
+    let mut choose = |flag: &'static str, r: Request| -> Result<(), String> {
         match &chosen {
-            Some(prev) if *prev != r => Err("--version and --nightly name different releases".into()),
+            Some((prev, req)) if *req != r => Err(format!("{prev} and {flag} name different releases")),
             _ => {
-                chosen = Some(r);
+                chosen = Some((flag, r));
                 Ok(())
             }
         }
@@ -155,15 +168,15 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         match a.as_str() {
             "--check" => o.check = true,
             "--force" | "-f" => o.force = true,
-            "--nightly" => choose(Request::Nightly)?,
-            "--stable" => choose(Request::Latest)?,
-            "--version" | "-V" => choose(normalize_tag(it.next().ok_or("--version needs a tag")?)?)?,
-            _ if a.starts_with("--version=") => choose(normalize_tag(&a["--version=".len()..])?)?,
+            "--nightly" => choose("--nightly", Request::Nightly)?,
+            "--stable" => choose("--stable", Request::Latest)?,
+            "--version" | "-V" => choose("--version", normalize_tag(it.next().ok_or("--version needs a tag")?)?)?,
+            _ if a.starts_with("--version=") => choose("--version", normalize_tag(&a["--version=".len()..])?)?,
             "-h" | "--help" => return Err(String::new()),
             _ => return Err(format!("unknown argument: {a}")),
         }
     }
-    o.request = chosen.unwrap_or(Request::Latest);
+    o.request = chosen.map_or(Request::Latest, |(_, r)| r);
     Ok(o)
 }
 
@@ -257,6 +270,10 @@ fn curl_with(bin: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
             return Ok(out.stdout);
         }
         last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        // A file the release does not have does not come with a retry.
+        if last_err.contains("returned error: 404") {
+            break;
+        }
         if attempt < CURL_RETRIES && !cfg!(test) {
             std::thread::sleep(std::time::Duration::from_secs(1 << attempt));
         }
@@ -267,6 +284,20 @@ fn curl_with(bin: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 
 fn curl(args: &[&str]) -> Result<Vec<u8>, String> {
     curl_with(Path::new("curl"), args)
+}
+
+/// The contents of `url`, downloaded with `curl`.
+pub(crate) fn fetch(url: &str) -> Result<Vec<u8>, String> {
+    curl(&[url])
+}
+
+/// The repository releases come from: `FORGE_REPO`, or 0xtlt/forge.
+pub(crate) fn release_repo() -> Result<String, String> {
+    let repo = std::env::var("FORGE_REPO").ok().filter(|r| !r.is_empty()).unwrap_or_else(|| DEFAULT_REPO.into());
+    if !valid_repo(&repo) {
+        return Err(format!("FORGE_REPO must look like owner/repo, got {repo:?}"));
+    }
+    Ok(repo)
 }
 
 fn latest_tag(repo: &str) -> Result<String, String> {
@@ -299,12 +330,14 @@ fn valid_toolchain(tc: &str) -> bool {
 pub fn cmd(args: &[String]) -> i32 {
     let opts = match parse_args(args) {
         Ok(o) => o,
+        Err(e) if e.is_empty() => {
+            println!("{USAGE}");
+            return 0;
+        }
         Err(e) => {
-            if !e.is_empty() {
-                eprintln!("forge self-update: {e}");
-            }
+            eprintln!("forge self-update: {e}");
             eprintln!("{USAGE}");
-            return if e.is_empty() { 0 } else { 2 };
+            return 2;
         }
     };
     match run(&opts) {
@@ -324,10 +357,7 @@ fn run(opts: &Options) -> Result<(), String> {
     if crate::front::offline_mode() {
         return Err("disabled because FORGE_OFFLINE is set (network access is blocked)".into());
     }
-    let repo = std::env::var("FORGE_REPO").ok().filter(|r| !r.is_empty()).unwrap_or_else(|| DEFAULT_REPO.into());
-    if !valid_repo(&repo) {
-        return Err(format!("FORGE_REPO must look like owner/repo, got {repo:?}"));
-    }
+    let repo = release_repo()?;
     let target = crate::wrapper::HOST_TARGET;
     if !RELEASE_TARGETS.contains(&target) {
         return Err(format!("no prebuilt release for {target}: build Forge from source (see README.md)"));
@@ -346,7 +376,7 @@ fn run(opts: &Options) -> Result<(), String> {
     };
     let fresh = up_to_date(&current, &opts.request, &tag, remote_sha.as_deref());
     if opts.check {
-        println!("installed  {}", current.describe().lines().next().unwrap_or(""));
+        println!("installed  {}", current.headline());
         let short = remote_sha.as_deref().map(|s| format!(" ({})", s.chars().take(12).collect::<String>())).unwrap_or_default();
         println!("available  {tag}{short} for {target}");
         println!("{}", if fresh { "up to date" } else { "update available: forge self-update" });
@@ -362,7 +392,7 @@ fn run(opts: &Options) -> Result<(), String> {
 /// The rustup arguments that install `tc`: the toolchain the backend links
 /// against, its build tools, and the clippy/rustfmt components `forge clippy`
 /// and `forge fmt` run.
-fn rustup_install_args(tc: &str) -> Vec<&str> {
+pub(crate) fn rustup_install_args(tc: &str) -> Vec<&str> {
     let components = ["llvm-tools", "clippy", "rustfmt"];
     let mut args = vec!["toolchain", "install", tc, "--profile", "minimal"];
     args.extend(components.into_iter().flat_map(|c| ["--component", c]));
@@ -379,46 +409,14 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
     let stage = private_tmp::PrivateDir::new_in(&home, "self-update").map_err(|e| format!("{}: {e}", home.display()))?;
     let asset = asset_name(tag, target);
     eprintln!("forge: downloading {asset} from {repo}");
-    let sums = curl(&[&download_url(repo, tag, SUMS)])?;
-    let archive = curl(&[&download_url(repo, tag, &asset)])?;
-    verify(&archive, &String::from_utf8_lossy(&sums), &asset)?;
+    let archive = fetch_verified(&fetch, repo, tag, &asset, &Trust::ChecksumOnly)?;
     eprintln!("forge: SHA-256 verified");
 
-    let tarball = stage.path().join(&asset);
     let io = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
-    stage.create_file(&asset).and_then(|mut f| std::io::Write::write_all(&mut f, &archive)).map_err(|e| io(&tarball, e))?;
-    let unpacked = stage.path().join("unpacked");
-    store::create_private_dir_all(&unpacked).map_err(|e| io(&unpacked, e))?;
-    let status = Command::new("tar").arg("-xzf").arg(&tarball).arg("-C").arg(&unpacked).status().map_err(|e| format!("tar: {e}"))?;
-    if !status.success() {
-        return Err(format!("tar could not unpack {asset}"));
-    }
+    let unpacked = unpack_archive(&stage, &asset, &archive)?;
     regular_dir(&unpacked.join("bin"))?;
-    let unpacked_backend = regular_dir(&unpacked.join("backend"))?;
+    let plugins = bundled_plugins(&unpacked)?;
     let new_bin = regular_file(&unpacked.join(forge_bin()))?;
-    regular_file(&unpacked_backend.join(PLUGIN))?;
-    // Additional per-toolchain plugins packaged under `backend/<toolchain>/<PLUGIN>`.
-    let mut plugins = vec![Path::new("backend").join(PLUGIN)];
-    if let Ok(rd) = fs::read_dir(&unpacked_backend) {
-        let mut entries: Vec<_> = rd.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let path = entry.path();
-            let Ok(md) = fs::symlink_metadata(&path) else { continue };
-            if !md.file_type().is_dir() {
-                continue;
-            }
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
-            if !valid_toolchain(&name) {
-                return Err(format!("archive contains invalid backend directory {name:?}; nothing was changed"));
-            }
-            let candidate = path.join(PLUGIN);
-            if candidate.exists() {
-                regular_file(&candidate)?;
-                plugins.push(Path::new("backend").join(name).join(PLUGIN));
-            }
-        }
-    }
     // The new binary must at least start on this machine.
     let ok = Command::new(&new_bin).arg("--forge-version").output().is_ok_and(|o| o.status.success());
     if !ok {
@@ -465,6 +463,8 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
     let setup = Command::new(prepared.join(forge_bin()))
         .env("FORGE_HOME", &prepared)
         .env_remove("FORGE_BACKEND")
+        // The plugins are all there: nothing to download.
+        .env("FORGE_OFFLINE", "1")
         .arg("setup")
         .stderr(std::process::Stdio::inherit())
         .output()
@@ -503,6 +503,171 @@ fn install(repo: &str, tag: &str, target: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// How a downloaded release is trusted.
+pub(crate) enum Trust {
+    /// `SHA256SUMS.txt.sig` must be a good signature of `SHA256SUMS.txt` by
+    /// one of these keys, and the archive must have the SHA-256 it lists.
+    Signed(Vec<sshsig::Signer>),
+    /// The SHA-256 `SHA256SUMS.txt` lists, downloaded over HTTPS, only.
+    ChecksumOnly,
+}
+
+impl Trust {
+    /// What `forge setup` requires of the release `tag`: every release but
+    /// the rolling `nightly`, which is not signed (SECURITY.md), is signed
+    /// with a key of `keys/allowed_signers`.
+    pub(crate) fn for_tag(tag: &str) -> Trust {
+        if tag == NIGHTLY { Trust::ChecksumOnly } else { Trust::Signed(sshsig::parse_allowed_signers(ALLOWED_SIGNERS)) }
+    }
+}
+
+/// Downloads the archive `asset` of the release `tag` with `fetch` and
+/// checks it as `trust` says. The signature is checked before the archive
+/// is downloaded.
+fn fetch_verified(fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>, repo: &str, tag: &str, asset: &str, trust: &Trust) -> Result<Vec<u8>, String> {
+    let sums = fetch(&download_url(repo, tag, SUMS))?;
+    if let Trust::Signed(signers) = trust {
+        let name = format!("{SUMS}.sig");
+        let sig = fetch(&download_url(repo, tag, &name)).map_err(|e| format!("the {tag} release has no signature ({name}): {e}"))?;
+        sshsig::verify(&String::from_utf8_lossy(&sig), &sums, signers, SIGNER_IDENTITY, SIGNATURE_NAMESPACE)
+            .map_err(|e| format!("{SUMS} of the {tag} release: {e}"))?;
+    }
+    let archive = fetch(&download_url(repo, tag, asset))?;
+    verify(&archive, &String::from_utf8_lossy(&sums), asset)?;
+    Ok(archive)
+}
+
+/// Unpacks the checked `archive` into `<stage>/unpacked`.
+fn unpack_archive(stage: &private_tmp::PrivateDir, asset: &str, archive: &[u8]) -> Result<PathBuf, String> {
+    let io = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    let tarball = stage.path().join(asset);
+    stage.create_file(asset).and_then(|mut f| std::io::Write::write_all(&mut f, archive)).map_err(|e| io(&tarball, e))?;
+    let unpacked = stage.path().join("unpacked");
+    store::create_private_dir_all(&unpacked).map_err(|e| io(&unpacked, e))?;
+    let status = Command::new("tar").arg("-xzf").arg(&tarball).arg("-C").arg(&unpacked).status().map_err(|e| format!("tar: {e}"))?;
+    if !status.success() {
+        return Err(format!("tar could not unpack {asset}"));
+    }
+    Ok(unpacked)
+}
+
+/// The plugins of an unpacked release, relative to it: `backend/<PLUGIN>`,
+/// then those for other toolchains, `backend/<toolchain>/<PLUGIN>`.
+fn bundled_plugins(unpacked: &Path) -> Result<Vec<PathBuf>, String> {
+    let unpacked_backend = regular_dir(&unpacked.join("backend"))?;
+    regular_file(&unpacked_backend.join(PLUGIN))?;
+    let mut plugins = vec![Path::new("backend").join(PLUGIN)];
+    if let Ok(rd) = fs::read_dir(&unpacked_backend) {
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let Ok(md) = fs::symlink_metadata(&path) else { continue };
+            if !md.file_type().is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            if !valid_toolchain(&name) {
+                return Err(format!("archive contains invalid backend directory {name:?}; nothing was changed"));
+            }
+            let candidate = path.join(PLUGIN);
+            if candidate.exists() {
+                regular_file(&candidate)?;
+                plugins.push(Path::new("backend").join(name).join(PLUGIN));
+            }
+        }
+    }
+    Ok(plugins)
+}
+
+/// The release whose backend `forge setup` downloads: the one `requested`
+/// (`--version`), or the one this forge was built from. Err: why there is
+/// none.
+pub(crate) fn setup_release(build: &BuildInfo, requested: Option<&Request>) -> Result<String, String> {
+    match (requested, build.channel.as_str()) {
+        (Some(Request::Tag(tag)), _) => Ok(tag.clone()),
+        (Some(Request::Nightly), _) | (None, NIGHTLY) => Ok(NIGHTLY.into()),
+        (Some(Request::Latest), _) => Err("--version must name a release (vX.Y.Z or nightly)".into()),
+        (None, "stable") => Ok(build.version.clone()),
+        (None, "nix") => Err("this forge is managed by Nix, which provides its backend (FORGE_BACKEND)".into()),
+        (None, _) => Err(format!("this forge ({}) was built from source, so no release is known to match it", build.version)),
+    }
+}
+
+/// A release's backend, downloaded and checked for `forge setup`. Its files
+/// stay in a private directory in the Forge home, removed when this is
+/// dropped.
+pub(crate) struct Downloaded {
+    _stage: private_tmp::PrivateDir,
+    pub tag: String,
+    pub asset: String,
+    /// Whether `SHA256SUMS.txt` was signed (else only the SHA-256 was checked).
+    pub signed: bool,
+    /// The unpacked archive.
+    pub unpacked: PathBuf,
+    /// `<unpacked>/backend/<PLUGIN>`, then those for other toolchains.
+    pub plugins: Vec<PathBuf>,
+    /// `<unpacked>/manifest.json`, a regular file.
+    pub manifest: Option<PathBuf>,
+    /// The rustc toolchain the primary plugin is built for (`manifest.json`).
+    pub toolchain: Option<String>,
+}
+
+/// Downloads the archive of the release `tag` for this host into a private
+/// directory in `home`, checks it as `trust` says, and unpacks it. With
+/// `same_commit` (a nightly forge), the release must be built from that
+/// commit. Nothing is installed.
+pub(crate) fn download_backend(
+    home: &Path,
+    repo: &str,
+    tag: &str,
+    same_commit: Option<&str>,
+    fetch: &dyn Fn(&str) -> Result<Vec<u8>, String>,
+    trust: &Trust,
+) -> Result<Downloaded, String> {
+    let target = crate::wrapper::HOST_TARGET;
+    if !RELEASE_TARGETS.contains(&target) {
+        return Err(format!("there is no prebuilt release for {target}"));
+    }
+    let asset = asset_name(tag, target);
+    let stage = private_tmp::PrivateDir::new_in(home, "setup-download").map_err(|e| format!("{}: {e}", home.display()))?;
+    eprintln!("forge: downloading {asset} from {repo}");
+    let archive = fetch_verified(fetch, repo, tag, &asset, trust)?;
+    let signed = matches!(trust, Trust::Signed(_));
+    eprintln!("forge: {}", if signed { "signature and SHA-256 verified" } else { "SHA-256 verified (nightly releases are not signed)" });
+    let unpacked = unpack_archive(&stage, &asset, &archive)?;
+    let plugins: Vec<PathBuf> = bundled_plugins(&unpacked)?.into_iter().map(|p| unpacked.join(p)).collect();
+    // What tar made of the archive's modes: only the user may change them.
+    #[cfg(unix)]
+    for plugin in &plugins {
+        use std::os::unix::fs::PermissionsExt;
+        let io = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+        for dir in plugin.ancestors().skip(1).take_while(|d| d.starts_with(unpacked.join("backend"))) {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| io(dir, e))?;
+        }
+        fs::set_permissions(plugin, fs::Permissions::from_mode(0o644)).map_err(|e| io(plugin, e))?;
+    }
+    let path = unpacked.join("manifest.json");
+    let manifest = fs::symlink_metadata(&path).is_ok().then(|| regular_file(&path)).transpose()?;
+    let text = manifest.as_deref().and_then(|m| fs::read_to_string(m).ok());
+    let toolchain = text.as_deref().and_then(manifest_toolchain);
+    if let Some(tc) = toolchain.as_deref().filter(|tc| !valid_toolchain(tc)) {
+        return Err(format!("manifest.json names an invalid toolchain {tc:?}"));
+    }
+    if let (Some(want), Some(got)) = (same_commit, text.as_deref().and_then(manifest_sha))
+        && want != got
+    {
+        let short = |s: &str| s.chars().take(12).collect::<String>();
+        return Err(format!(
+            "the {tag} release is now built from {}, and this forge from {}: their backends may not match.\n\
+             `forge self-update --nightly` installs the newer forge with its backend",
+            short(&got),
+            short(want)
+        ));
+    }
+    Ok(Downloaded { _stage: stage, tag: tag.into(), asset, signed, unpacked, plugins, manifest, toolchain })
+}
+
 fn regular_dir(p: &Path) -> Result<PathBuf, String> {
     match fs::symlink_metadata(p) {
         Ok(m) if m.file_type().is_dir() => Ok(p.to_path_buf()),
@@ -534,8 +699,7 @@ fn replace_files_atomically(home: &Path, swaps: &[(Option<PathBuf>, PathBuf)]) -
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
         let file = options.open(&path).map_err(|e| io(&path, e))?;
-        file.lock().map_err(|e| io(&path, e))?;
-        file
+        LockedFile::exclusive(file).map_err(|e| io(&path, e))?
     };
     #[cfg(windows)]
     remove_old_backups(home);
@@ -691,6 +855,11 @@ mod tests {
         assert!(o.check && o.force && o.request == Request::Nightly);
         assert!(parse_args(&args(&["--version"])).is_err());
         assert!(parse_args(&args(&["--nightly", "--version", "v0.1.0"])).is_err());
+        assert_eq!(parse_args(&args(&["--stable", "--nightly"])), Err("--stable and --nightly name different releases".into()));
+        assert_eq!(parse_args(&args(&["--nightly", "--stable"])), Err("--nightly and --stable name different releases".into()));
+        assert_eq!(parse_args(&args(&["--version=v0.1.0", "--stable"])), Err("--version and --stable name different releases".into()));
+        assert_eq!(parse_args(&args(&["--nightly", "--version", "v0.1.0"])), Err("--nightly and --version name different releases".into()));
+        assert_eq!(parse_args(&args(&["--stable", "--version", "latest"])).unwrap().request, Request::Latest);
         assert!(parse_args(&args(&["--bogus"])).is_err());
         assert_eq!(parse_args(&args(&["--help"])), Err(String::new()));
     }
@@ -731,6 +900,202 @@ mod tests {
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
         let bytes = curl_with(&script, &["https://example.invalid/asset.tar.gz"]).unwrap();
         assert_eq!(bytes, b"complete-archive");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn curl_does_not_retry_a_missing_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_tmp::PrivateDir::new("curl-404").unwrap();
+        let count = dir.path().join("count");
+        let script = dir.path().join("fake-curl");
+        fs::write(
+            &script,
+            format!("#!/bin/sh\necho x >> \"{}\"\necho 'curl: (22) The requested URL returned error: 404' >&2\nexit 22\n", count.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let err = curl_with(&script, &["https://example.invalid/SHA256SUMS.txt.sig"]).unwrap_err();
+        assert!(err.contains("SHA256SUMS.txt.sig") && err.contains("404"), "{err}");
+        assert_eq!(fs::read_to_string(&count).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn setup_downloads_the_release_of_this_forge() {
+        let build = |version: &str, channel: &str| BuildInfo { version: version.into(), git_sha: Some("abc".into()), channel: channel.into(), toolchain: None };
+        assert_eq!(setup_release(&build("v0.2.1", "stable"), None), Ok("v0.2.1".into()));
+        assert_eq!(setup_release(&build(NIGHTLY, NIGHTLY), None), Ok(NIGHTLY.into()));
+        // Asked for.
+        assert_eq!(setup_release(&build("v0.2.1", "dev"), Some(&Request::Tag("v0.2.0".into()))), Ok("v0.2.0".into()));
+        assert_eq!(setup_release(&build("v0.2.1", "stable"), Some(&Request::Nightly)), Ok(NIGHTLY.into()));
+        assert!(setup_release(&build("v0.2.1", "stable"), Some(&Request::Latest)).is_err());
+        // None is known to match.
+        assert!(setup_release(&build("v0.2.1", "dev"), None).unwrap_err().contains("built from source"));
+        assert!(setup_release(&build("v0.2.1", "nix"), None).unwrap_err().contains("Nix"));
+        // Every release is signed, but the rolling nightly.
+        assert!(matches!(Trust::for_tag("v0.2.1"), Trust::Signed(keys) if keys.len() == 1));
+        assert!(matches!(Trust::for_tag(NIGHTLY), Trust::ChecksumOnly));
+    }
+
+    /// A release's files for this host, served from memory: what was asked
+    /// for is noted.
+    #[cfg(unix)]
+    struct Release {
+        files: std::collections::HashMap<String, Vec<u8>>,
+        asked: std::cell::RefCell<Vec<String>>,
+    }
+
+    #[cfg(unix)]
+    impl Release {
+        /// The archive of `tag` as the release workflow packs it, with
+        /// `manifest`, and the `SHA256SUMS.txt` that lists it.
+        fn new(dir: &Path, tag: &str, manifest: &str) -> (Release, String) {
+            let tree = dir.join("tree");
+            fs::create_dir_all(tree.join("bin")).unwrap();
+            fs::create_dir_all(tree.join("backend/1.99.1")).unwrap();
+            fs::write(tree.join(forge_bin()), "#!/bin/sh\n").unwrap();
+            fs::write(tree.join("backend").join(PLUGIN), "primary plugin").unwrap();
+            fs::write(tree.join("backend/1.99.1").join(PLUGIN), "older plugin").unwrap();
+            fs::write(tree.join("manifest.json"), manifest).unwrap();
+            let asset = asset_name(tag, crate::wrapper::HOST_TARGET);
+            let out = dir.join(&asset);
+            let packed = Command::new("tar").arg("-czf").arg(&out).arg("-C").arg(&tree).args(["bin", "backend", "manifest.json"]).status().unwrap();
+            assert!(packed.success());
+            let archive = fs::read(&out).unwrap();
+            let sums = format!("{}  {asset}\n{}  forge-{tag}-other.tar.gz\n", sha256::hex_of(&archive), sha256::hex_of(b"other"));
+            let files = [(asset.clone(), archive), (SUMS.to_string(), sums.into_bytes())].into_iter().collect();
+            (Release { files, asked: Default::default() }, asset)
+        }
+
+        fn fetch(&self, url: &str) -> Result<Vec<u8>, String> {
+            let name = url.strip_prefix("https://github.com/o/r/releases/download/").and_then(|rest| rest.split_once('/')).unwrap().1;
+            self.asked.borrow_mut().push(name.to_string());
+            self.files.get(name).cloned().ok_or_else(|| format!("download failed: {url}: curl: (22) The requested URL returned error: 404"))
+        }
+
+        fn sign(&mut self, key: &aws_lc_rs::signature::Ed25519KeyPair) {
+            let sig = sshsig::testing::sign(key, &self.files[SUMS], SIGNATURE_NAMESPACE, "sha512");
+            self.files.insert(format!("{SUMS}.sig"), sig.into_bytes());
+        }
+
+        fn asked(&self) -> Vec<String> {
+            self.asked.borrow().clone()
+        }
+    }
+
+    #[cfg(unix)]
+    fn trusting(key: &aws_lc_rs::signature::Ed25519KeyPair) -> Trust {
+        Trust::Signed(sshsig::parse_allowed_signers(&sshsig::testing::allowed(key, SIGNER_IDENTITY, "namespaces=\"file\"")))
+    }
+
+    /// The staging directories `download_backend` left in `home`.
+    #[cfg(unix)]
+    fn staged(home: &Path) -> Vec<PathBuf> {
+        fs::read_dir(home).unwrap().map(|e| e.unwrap().path()).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signed_release_backend_is_downloaded_checked_and_unpacked() {
+        if !RELEASE_TARGETS.contains(&crate::wrapper::HOST_TARGET) {
+            return;
+        }
+        let dir = private_tmp::PrivateDir::new("setup-download").unwrap();
+        let home = dir.path().join("home");
+        store::create_private_dir_all(&home).unwrap();
+        let manifest = r#"{"version":"v9.9.9","git_sha":"abc","rustc_toolchain":"1.100.1"}"#;
+        let (mut release, asset) = Release::new(dir.path(), "v9.9.9", manifest);
+        let key = sshsig::testing::key_pair(11);
+        release.sign(&key);
+        let got = download_backend(&home, "o/r", "v9.9.9", None, &|url| release.fetch(url), &trusting(&key)).unwrap();
+        // The signature first, the archive only once it holds.
+        assert_eq!(release.asked(), [SUMS.to_string(), format!("{SUMS}.sig"), asset.clone()]);
+        assert!(got.signed && got.asset == asset && got.tag == "v9.9.9");
+        assert_eq!(got.toolchain.as_deref(), Some("1.100.1"));
+        let rel: Vec<PathBuf> = got.plugins.iter().map(|p| p.strip_prefix(&got.unpacked).unwrap().to_path_buf()).collect();
+        assert_eq!(rel, [Path::new("backend").join(PLUGIN), Path::new("backend/1.99.1").join(PLUGIN)]);
+        assert_eq!(fs::read_to_string(&got.plugins[0]).unwrap(), "primary plugin");
+        assert_eq!(fs::read_to_string(&got.plugins[1]).unwrap(), "older plugin");
+        assert_eq!(fs::read_to_string(got.manifest.as_ref().unwrap()).unwrap(), manifest);
+        // Setup may load them: no one else can change them.
+        for plugin in &got.plugins {
+            assert_eq!(crate::front::untrusted_plugin(plugin), None, "{}", plugin.display());
+        }
+        // In the Forge home until setup is done.
+        assert!(got.unpacked.starts_with(&home));
+        drop(got);
+        assert_eq!(staged(&home), Vec::<PathBuf>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_release_that_fails_its_checks_is_not_unpacked() {
+        if !RELEASE_TARGETS.contains(&crate::wrapper::HOST_TARGET) {
+            return;
+        }
+        let dir = private_tmp::PrivateDir::new("setup-download-bad").unwrap();
+        let home = dir.path().join("home");
+        store::create_private_dir_all(&home).unwrap();
+        let (mut release, asset) = Release::new(dir.path(), "v9.9.9", "{}");
+        let key = sshsig::testing::key_pair(12);
+        let attempt = |release: &Release, trust: &Trust| {
+            release.asked.borrow_mut().clear();
+            let err = download_backend(&home, "o/r", "v9.9.9", None, &|url| release.fetch(url), trust).err().expect("refused");
+            assert_eq!(staged(&home), Vec::<PathBuf>::new(), "{err}");
+            err
+        };
+
+        // No signature, or one by another key: the archive is not even downloaded.
+        let err = attempt(&release, &trusting(&key));
+        assert!(err.contains("has no signature (SHA256SUMS.txt.sig)"), "{err}");
+        release.sign(&sshsig::testing::key_pair(13));
+        let err = attempt(&release, &trusting(&key));
+        assert!(err.contains("not made with the key of"), "{err}");
+        assert!(!release.asked().contains(&asset));
+
+        // Sums changed after they were signed.
+        release.sign(&key);
+        let sums = release.files.get_mut(SUMS).unwrap();
+        sums[0] = if sums[0] == b'0' { b'1' } else { b'0' };
+        let err = attempt(&release, &trusting(&key));
+        assert!(err.contains("BAD signature"), "{err}");
+        assert!(!release.asked().contains(&asset));
+
+        // The archive is not the one the signed sums list.
+        let mut fresh = Release::new(&dir.path().join("again"), "v9.9.9", "{}").0;
+        fresh.files.insert(asset.clone(), b"tampered".to_vec());
+        fresh.sign(&key);
+        let err = attempt(&fresh, &trusting(&key));
+        assert!(err.contains("SHA-256 mismatch"), "{err}");
+
+        // Unsigned nightly: its SHA-256 still holds.
+        let err = attempt(&fresh, &Trust::ChecksumOnly);
+        assert!(err.contains("SHA-256 mismatch"), "{err}");
+        assert!(!fresh.asked().contains(&format!("{SUMS}.sig")));
+
+        // A missing release.
+        let empty = Release { files: Default::default(), asked: Default::default() };
+        let err = attempt(&empty, &trusting(&key));
+        assert!(err.contains("404"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_nightly_forge_gets_the_backend_of_its_own_commit() {
+        if !RELEASE_TARGETS.contains(&crate::wrapper::HOST_TARGET) {
+            return;
+        }
+        let dir = private_tmp::PrivateDir::new("setup-download-nightly").unwrap();
+        let home = dir.path().join("home");
+        store::create_private_dir_all(&home).unwrap();
+        let (release, _) = Release::new(dir.path(), NIGHTLY, r#"{"git_sha":"0123456789abcdef"}"#);
+        let get = |sha| download_backend(&home, "o/r", NIGHTLY, sha, &|url| release.fetch(url), &Trust::ChecksumOnly);
+        let got = get(Some("0123456789abcdef")).unwrap();
+        assert!(!got.signed);
+        drop(got);
+        let err = get(Some("fedcba9876543210")).err().unwrap();
+        assert!(err.contains("now built from 0123456789ab, and this forge from fedcba987654") && err.contains("self-update --nightly"), "{err}");
+        assert_eq!(staged(&home), Vec::<PathBuf>::new());
     }
 
     #[test]
@@ -801,6 +1166,11 @@ mod tests {
         assert!(info.toolchain.is_some());
         let desc = info.describe();
         assert!(desc.starts_with("forge "));
+        assert_eq!(desc.lines().next(), Some(info.headline().as_str()));
+        let full = BuildInfo { version: "v0.2.0".into(), git_sha: Some("0123456789abcdef".into()), channel: "stable".into(), toolchain: None };
+        assert_eq!(full.headline(), "forge v0.2.0 (0123456789ab, stable channel)");
+        let dev = BuildInfo { git_sha: None, channel: "dev".into(), ..full };
+        assert_eq!(dev.headline(), "forge v0.2.0 (dev channel)");
         assert!(desc.contains("1.100.1") && desc.contains("1.99.1"), "{desc}");
         assert_eq!(manifest_sha(r#"{"version":"nightly","git_sha":"abc123"}"#).as_deref(), Some("abc123"));
     }

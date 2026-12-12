@@ -237,8 +237,10 @@ fn function(s: &mut DebugS, f: &CvFunc<'_>, type_index: u32, files: u32) {
 fn full_path(dir: &str, name: &str) -> String {
     let windows_abs = |p: &str| p.starts_with(['\\', '/']) || p.as_bytes().get(1) == Some(&b':');
     if name.starts_with('/') || (dir.starts_with('/') && !windows_abs(name)) {
-        // A Unix path, as it is.
-        return if name.starts_with('/') || dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") };
+        // A Unix path, as it is, with one separator: the directory may
+        // already end with '/' (as LLVM's getFullFilepath joins it).
+        let sep = if dir.ends_with('/') { "" } else { "/" };
+        return if name.starts_with('/') || dir.is_empty() { name.to_string() } else { format!("{dir}{sep}{name}") };
     }
     let path = if windows_abs(name) || dir.is_empty() { name.to_string() } else { format!("{dir}\\{name}") };
     let path = path.replace('/', "\\");
@@ -374,6 +376,10 @@ mod tests {
         // Unix paths (a remapped prefix) are kept.
         assert_eq!(full_path("/rustc/abc", "library/core/src/lib.rs"), "/rustc/abc/library/core/src/lib.rs");
         assert_eq!(full_path(dir, "/rustc/abc/library/core/src/lib.rs"), "/rustc/abc/library/core/src/lib.rs");
+        // A Unix directory ending with '/' is not given a second separator
+        // ("//x" is a network path on Windows).
+        assert_eq!(full_path("/", "src/main.rs"), "/src/main.rs");
+        assert_eq!(full_path("/rustc/abc/", "library/core/src/lib.rs"), "/rustc/abc/library/core/src/lib.rs");
     }
 
     #[test]

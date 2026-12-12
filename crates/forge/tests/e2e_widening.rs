@@ -60,6 +60,232 @@ int main(void) {
 "#, forge::OptLevel::O3);
 }
 
+/// 64-bit lane multiplies of 32-bit operands, as `_mm_mul_epu32`,
+/// `_mm_mul_epi32` and their AVX2 versions reach the backend, next to the
+/// multiplies that need all 64 bits of their operands.
+const LANE_MULTIPLIES: &str = r#"
+decl @__forge_x86_vpmovsxdq_256(v128) -> v256 import
+func @mul_epu32(i64, i64, i64) export {
+block0(pa: i64, pb: i64, pr: i64):
+  a = load.v128 pa
+  b = load.v128 pb
+  m = vconst 0xffffffff, 0xffffffff
+  x = vband.i64x2 a, m
+  y = vband.i64x2 b, m
+  r = vimul.i64x2 x, y
+  store r, pr
+  return
+}
+func @mul_epu32_const(i64, i64, i64) export {
+block0(pa: i64, pb: i64, pr: i64):
+  a = load.v128 pa
+  m = vconst 0xffffffff, 0xffffffff
+  x = vband.i64x2 a, m
+  k = vconst 0x9e3779b1, 0xffffffff
+  r = vimul.i64x2 x, k
+  store r, pr
+  return
+}
+func @mul_narrow_mask(i64, i64, i64) export {
+block0(pa: i64, pb: i64, pr: i64):
+  a = load.v128 pa
+  b = load.v128 pb
+  m = vconst 0xffffffff, 0xffffffff
+  n = vconst 0xffff, 0xffff
+  x = vband.i64x2 a, n
+  y = vband.i64x2 b, m
+  r = vimul.i64x2 x, y
+  store r, pr
+  return
+}
+func @mul_high_halves(i64, i64, i64) export {
+block0(pa: i64, pb: i64, pr: i64):
+  a = load.v128 pa
+  b = load.v128 pb
+  m = vconst 0xffffffff, 0xffffffff
+  n = vconst 32, 32
+  x = vushr.i64x2 a, n
+  y = vband.i64x2 b, m
+  r = vimul.i64x2 x, y
+  store r, pr
+  return
+}
+func @mul_xxh3_round(i64, i64, i64) export {
+block0(pa: i64, pb: i64, pr: i64):
+  a = load.v128 pa
+  b = load.v128 pb
+  k = vbxor.i64x2 a, b
+  hi = shuffle k, k, [4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 0, 1, 2, 3]
+  m = vconst 0xffffffff, 0xffffffff
+  x = vband.i64x2 k, m
+  y = vband.i64x2 hi, m
+  r = vimul.i64x2 x, y
+  store r, pr
+  return
+}
+func @mul_epi32(i64, i64, i64) export {
+block0(pa: i64, pb: i64, pr: i64):
+  a = load.v128 pa
+  b = load.v128 pb
+  n = vconst 32, 32
+  a1 = shuffle a, a, [0, 1, 2, 3, 8, 9, 10, 11, 0, 1, 2, 3, 8, 9, 10, 11]
+  a2 = shuffle a1, a1, [0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7]
+  x = vsshr.i64x2 a2, n
+  b1 = shuffle b, b, [0, 1, 2, 3, 8, 9, 10, 11, 0, 1, 2, 3, 8, 9, 10, 11]
+  b2 = shuffle b1, b1, [0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7]
+  y = vsshr.i64x2 b2, n
+  r = vimul.i64x2 x, y
+  store r, pr
+  return
+}
+func @mul_signed_high_halves(i64, i64, i64) export {
+block0(pa: i64, pb: i64, pr: i64):
+  a = load.v128 pa
+  b = load.v128 pb
+  n = vconst 32, 32
+  x = vsshr.i64x2 a, n
+  y = vsshr.i64x2 b, n
+  r = vimul.i64x2 x, y
+  store r, pr
+  return
+}
+func @mul_i64(i64, i64, i64) export {
+block0(pa: i64, pb: i64, pr: i64):
+  a = load.v128 pa
+  b = load.v128 pb
+  r = vimul.i64x2 a, b
+  store r, pr
+  return
+}
+func @mul_epu32_256(i64, i64, i64) export target_features "avx2" {
+block0(pa: i64, pb: i64, pr: i64):
+  a = load.v256 pa
+  b = load.v256 pb
+  h = vconst 0xffffffff, 0xffffffff
+  m = vconcat h, h
+  x = vband.i64x4 a, m
+  y = vband.i64x4 b, m
+  r = vimul.i64x4 x, y
+  store r, pr
+  return
+}
+func @mul_epi32_256(i64, i64, i64) export target_features "avx2" {
+block0(pa: i64, pb: i64, pr: i64):
+  a = load.v256 pa
+  b = load.v256 pb
+  al = vhalf.lo a
+  ah = vhalf.hi a
+  a1 = shuffle al, ah, [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27]
+  x = call @__forge_x86_vpmovsxdq_256(a1)
+  bl = vhalf.lo b
+  bh = vhalf.hi b
+  b1 = shuffle bl, bh, [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27]
+  y = call @__forge_x86_vpmovsxdq_256(b1)
+  r = vimul.i64x4 x, y
+  store r, pr
+  return
+}
+func @mul_i64_256(i64, i64, i64) export target_features "avx2" {
+block0(pa: i64, pb: i64, pr: i64):
+  a = load.v256 pa
+  b = load.v256 pb
+  r = vimul.i64x4 a, b
+  store r, pr
+  return
+}
+"#;
+
+const LANE_MULTIPLIES_DRIVER: &str = r#"
+#include <cpuid.h>
+#include <stdint.h>
+#include <stdio.h>
+
+typedef void kernel(const uint64_t *, const uint64_t *, uint64_t *);
+typedef uint64_t scalar(uint64_t, uint64_t, unsigned);
+kernel mul_epu32, mul_epu32_const, mul_narrow_mask, mul_high_halves, mul_xxh3_round, mul_epi32,
+    mul_signed_high_halves, mul_i64, mul_epu32_256, mul_epi32_256, mul_i64_256;
+
+static uint64_t lo(uint64_t x) { return (uint32_t)x; }
+static int64_t slo(uint64_t x) { return (int32_t)x; }
+static uint64_t ref_epu32(uint64_t a, uint64_t b, unsigned lane) { return lo(a) * lo(b); }
+static uint64_t ref_const(uint64_t a, uint64_t b, unsigned lane) { return lo(a) * (lane ? 0xffffffffu : 0x9e3779b1u); }
+static uint64_t ref_narrow(uint64_t a, uint64_t b, unsigned lane) { return (a & 0xffff) * lo(b); }
+static uint64_t ref_high(uint64_t a, uint64_t b, unsigned lane) { return (a >> 32) * lo(b); }
+static uint64_t ref_round(uint64_t a, uint64_t b, unsigned lane) { return lo(a ^ b) * ((a ^ b) >> 32); }
+static uint64_t ref_epi32(uint64_t a, uint64_t b, unsigned lane) { return (uint64_t)(slo(a) * slo(b)); }
+static uint64_t ref_shigh(uint64_t a, uint64_t b, unsigned lane) { return (uint64_t)(slo(a >> 32) * slo(b >> 32)); }
+static uint64_t ref_i64(uint64_t a, uint64_t b, unsigned lane) { return a * b; }
+
+static const uint64_t EDGE[] = {
+    0, 1, 2, 0xffff, 0x10000, 0x7fffffff, 0x80000000, 0xffffffff, 0x100000000, 0x100000001,
+    0x7fffffff00000000, 0x7fffffffffffffff, 0x8000000000000000, 0x8000000080000000, 0xffffffff00000000,
+    0xffffffff00000001, 0xffffffff7fffffff, 0xffffffff80000000, 0xfffffffffffffffe, 0xffffffffffffffff,
+    0x0123456789abcdef, 0xdeadbeefcafebabe, 0x9e3779b185ebca87,
+};
+enum { N = sizeof EDGE / sizeof EDGE[0] };
+
+static int check(const char *name, kernel *k, scalar *ref, unsigned lanes) {
+    for (unsigned i = 0; i < N; ++i)
+        for (unsigned j = 0; j < N; ++j) {
+            uint64_t a[4], b[4], r[4];
+            for (unsigned l = 0; l < lanes; ++l) {
+                a[l] = EDGE[(i + 7 * l) % N];
+                b[l] = EDGE[(j + 11 * l) % N];
+            }
+            k(a, b, r);
+            for (unsigned l = 0; l < lanes; ++l) {
+                uint64_t want = ref(a[l], b[l], l);
+                if (r[l] != want) {
+                    printf("%s lane %u: %#llx * %#llx = %#llx, expected %#llx\n", name, l, (unsigned long long)a[l],
+                        (unsigned long long)b[l], (unsigned long long)r[l], (unsigned long long)want);
+                    return 1;
+                }
+            }
+        }
+    return 0;
+}
+
+static int have_avx2(void) {
+    unsigned a, b, c, d;
+    if (!__get_cpuid(1, &a, &b, &c, &d) || (c & (1u << 27 | 1u << 28)) != (1u << 27 | 1u << 28))
+        return 0;
+    unsigned xcr0, hi;
+    __asm__("xgetbv" : "=a"(xcr0), "=d"(hi) : "c"(0));
+    return (xcr0 & 6) == 6 && __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & (1u << 5));
+}
+
+int main(void) {
+    int bad = check("mul_epu32", mul_epu32, ref_epu32, 2) | check("mul_epu32_const", mul_epu32_const, ref_const, 2)
+        | check("mul_narrow_mask", mul_narrow_mask, ref_narrow, 2) | check("mul_high_halves", mul_high_halves, ref_high, 2)
+        | check("mul_xxh3_round", mul_xxh3_round, ref_round, 2) | check("mul_epi32", mul_epi32, ref_epi32, 2)
+        | check("mul_signed_high_halves", mul_signed_high_halves, ref_shigh, 2) | check("mul_i64", mul_i64, ref_i64, 2);
+    if (have_avx2()) {
+        bad |= check("mul_epu32_256", mul_epu32_256, ref_epu32, 4) | check("mul_epi32_256", mul_epi32_256, ref_epi32, 4)
+            | check("mul_i64_256", mul_i64_256, ref_i64, 4);
+        puts("avx2");
+    }
+    return bad;
+}
+"#;
+
+#[test]
+fn x86_64_lane_multiplies_of_32_bit_operands_match_scalar_products() {
+    require_cc!();
+    if !common::test_triple().starts_with("x86_64") {
+        return;
+    }
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        let obj = common::compile_ir(LANE_MULTIPLIES, opt);
+        assert!(obj.windows(3).any(|w| w == [0x66, 0x0f, 0xf4]), "{opt:?}: missing pmuludq");
+        assert!(obj.windows(4).any(|w| w == [0x66, 0x0f, 0x38, 0x28]), "{opt:?}: missing pmuldq");
+        // VEX.256.66.0F F4 and VEX.256.66.0F38 28, whatever the registers.
+        assert!(obj.windows(3).any(|w| w[0] == 0xc5 && w[1] & 7 == 5 && w[2] == 0xf4), "{opt:?}: missing vpmuludq");
+        assert!(obj.windows(4).any(|w| w[0] == 0xc4 && w[1] & 0x1f == 2 && w[2] & 7 == 5 && w[3] == 0x28), "{opt:?}: missing vpmuldq");
+        let out = common::run_opt("lane_multiplies", LANE_MULTIPLIES, LANE_MULTIPLIES_DRIVER, opt);
+        assert!(out.is_empty() || out == "avx2\n", "{opt:?}: {out}");
+    }
+}
+
 #[test]
 fn wasm_simd_runs_both_halves_of_the_widening_reduction() {
     let opts = forge::CompileOptions {

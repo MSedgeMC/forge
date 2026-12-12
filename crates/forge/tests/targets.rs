@@ -97,20 +97,92 @@ block0(v0: i32):
     }
 }
 
-/// The custom sections of a WebAssembly module: name and payload, in order.
-fn wasm_custom_sections(module: &[u8]) -> Vec<(String, Vec<u8>)> {
-    fn uleb(b: &[u8], p: &mut usize) -> usize {
-        let (mut x, mut shift) = (0usize, 0);
-        loop {
-            let byte = b[*p];
-            *p += 1;
-            x |= ((byte & 0x7f) as usize) << shift;
-            if byte & 0x80 == 0 {
-                return x;
+/// Drop glues alike but for the wasm-bindgen import each calls
+/// (`js_sys::Map::clear`, `js_sys::Set::clear`): the shape of #1183.
+fn drop_glues_calling_bindgen_imports() -> String {
+    let mut ir = String::from("ptr32\n");
+    for k in 0..2 {
+        ir += &format!("decl @clear{k}(i32) import nounwind wasmimport \"__wbindgen_placeholder__\" \"__wbg_clear_{k}\"\n");
+    }
+    for k in 0..2 {
+        ir += &format!("func @drop{k}(i32) local dropglue noinline {{\nblock0(p: i32):\n  v0 = load.i32 p\n");
+        for j in 1..10 {
+            ir += &format!("  t{j} = imul v{}, v{}\n  v{j} = iadd t{j}, v0\n", j - 1, j - 1);
+        }
+        ir += &format!("  call @clear{k}(v9)\n  return\n}}\n");
+    }
+    ir + "func @driver(i32) export {\nblock0(p: i32):\n  call @drop0(p)\n  call @drop1(p)\n  return\n}\n"
+}
+
+/// The relocations of a WebAssembly object's code that put a function in
+/// the table (`R_WASM_TABLE_INDEX_*`): one per function address taken.
+fn wasm_code_table_index_relocs(module: &[u8]) -> usize {
+    let (_, relocs) = wasm_custom_sections(module).into_iter().find(|(name, _)| name == "reloc.CODE").unwrap();
+    let mut p = 0;
+    let _section = uleb(&relocs, &mut p);
+    let count = uleb(&relocs, &mut p);
+    let mut table = 0;
+    for _ in 0..count {
+        let kind = relocs[p];
+        p += 1;
+        let _offset = uleb(&relocs, &mut p);
+        let _symbol = uleb(&relocs, &mut p);
+        // `R_WASM_MEMORY_ADDR_*`, `R_WASM_FUNCTION_OFFSET_*` and
+        // `R_WASM_SECTION_OFFSET_I32` carry a signed LEB128 addend.
+        if matches!(kind, 3..=5 | 8 | 9 | 11 | 14..=17 | 21..=23 | 25) {
+            while relocs[p] & 0x80 != 0 {
+                p += 1;
             }
-            shift += 7;
+            p += 1;
+        }
+        table += usize::from(matches!(kind, 1 | 2 | 12 | 18 | 19 | 24));
+    }
+    assert_eq!(p, relocs.len());
+    table
+}
+
+/// On wasm32 a shared body never calls an import through the table: an
+/// import's type may change after the link (wasm-bindgen gives a `JsValue`
+/// parameter the type `externref`, and fixes only direct calls), and the
+/// `call_indirect` would then trap. The drop glues keep their direct calls.
+#[test]
+fn wasm32_merged_functions_keep_imports_out_of_the_table() {
+    let ir = drop_glues_calling_bindgen_imports();
+    for t in ["wasm32-unknown-unknown", "wasm32-wasip1", "wasm32-wasip2"] {
+        for inline_policy in [forge::InlinePolicy::Default, forge::InlinePolicy::Size, forge::InlinePolicy::MinSize] {
+            let m = forge::ir::parse::parse_module(&ir).unwrap();
+            let opts = forge::CompileOptions {
+                triple: t.to_string(),
+                opt_level: forge::OptLevel::O2,
+                inline_policy,
+                verify: true,
+                threads: 1,
+                ..Default::default()
+            };
+            let obj = forge::compile_module(m, &opts).unwrap();
+            let find = |n: &[u8]| obj.windows(n.len()).any(|w| w == n);
+            assert!(find(b"__wbg_clear_0") && find(b"__wbg_clear_1"), "{t} {inline_policy:?}");
+            assert_eq!(wasm_code_table_index_relocs(&obj), 0, "{t} {inline_policy:?}");
+            assert!(!find(b"forge.shared."), "{t} {inline_policy:?}");
         }
     }
+}
+
+fn uleb(b: &[u8], p: &mut usize) -> usize {
+    let (mut x, mut shift) = (0usize, 0);
+    loop {
+        let byte = b[*p];
+        *p += 1;
+        x |= ((byte & 0x7f) as usize) << shift;
+        if byte & 0x80 == 0 {
+            return x;
+        }
+        shift += 7;
+    }
+}
+
+/// The custom sections of a WebAssembly module: name and payload, in order.
+fn wasm_custom_sections(module: &[u8]) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
     let mut p = 8;
     while p < module.len() {

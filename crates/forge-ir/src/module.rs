@@ -940,8 +940,11 @@ pub fn merge_modules(mods: Vec<Module>) -> Module {
 pub fn try_merge_modules(mods: Vec<Module>) -> Result<Module, String> {
     let mut out = Module::new();
     out.decls.ptr_32 = mods.first().is_some_and(|m| m.decls.ptr_32);
-    // The first module's (the crate being compiled, for the link step).
-    out.decls.wasm_features = mods.first().map(|m| m.decls.wasm_features).unwrap_or_default();
+    // The union: code that needs a feature keeps it wherever it ends up.
+    // An `atomics` module in particular reaches its thread-locals through
+    // `__tls_base` and its atomic operations must stay atomic, so the
+    // merged module must not lose the feature to the order of its inputs.
+    out.decls.wasm_features = mods.iter().fold(WasmFeatures::empty(), |all, m| all | m.decls.wasm_features);
     // Conservative AND: only allow commuting NaN payloads when every input
     // module opts in, so a strict module cannot lose NaN operand ordering.
     out.decls.commute_float_nans = !mods.is_empty() && mods.iter().all(|m| m.decls.commute_float_nans);

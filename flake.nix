@@ -35,6 +35,7 @@
               ];
               targets = [
                 "wasm32-wasip1"
+                "wasm32-wasip1-threads"
                 "wasm32-unknown-unknown"
               ];
             };
@@ -63,6 +64,7 @@
                 ./Cargo.lock
                 ./rust-toolchain.toml
                 ./crates
+                ./keys
                 ./tests
               ];
             };

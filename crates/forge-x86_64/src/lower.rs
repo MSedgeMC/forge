@@ -27,8 +27,10 @@ use crate::inst::*;
 use crate::regs::*;
 
 mod asm;
+mod evex;
 mod ops;
 mod switch;
+mod v512;
 mod vec;
 
 /// A machine block produced by lowering.
@@ -60,6 +62,21 @@ pub struct AsmBlob {
     pub xmm15_out: Option<(u32, Type)>,
 }
 
+impl LowerCtx {
+    /// Records the target features of the function about to be lowered.
+    /// `ymm` is whether it holds 256-bit values in `ymm` registers, `zmm`
+    /// whether it holds 512-bit values in `zmm` registers.
+    pub fn set_features(&mut self, features: crate::X86Features, ymm: bool, zmm: bool) {
+        self.features = features;
+        self.avx = features.avx;
+        self.avx2 = features.avx2;
+        self.fma = features.fma;
+        self.vpclmulqdq = features.vpclmulqdq;
+        self.ymm = ymm;
+        self.zmm = zmm;
+    }
+}
+
 /// Reusable lowering state and output.
 #[derive(Default)]
 pub struct LowerCtx {
@@ -69,12 +86,26 @@ pub struct LowerCtx {
     pub avx: bool,
     /// Function target features enable AVX2 (`+avx2` or higher).
     pub avx2: bool,
-    /// Function target features enable FMA3 (`+fma`).
+    /// Function target features enable FMA3 (`+fma`, or `+avx512f` which implies it).
     pub fma: bool,
+    /// Function target features enable VPCLMULQDQ (`+vpclmulqdq`).
+    pub vpclmulqdq: bool,
     /// Function uses 256-bit `ymm` values (`avx && func.uses_v256()`).
     pub ymm: bool,
+    /// Function uses 512-bit `zmm` values (`avx512f && func.uses_v512()`):
+    /// every `Vector` register move and spill is 64 bytes wide.
+    pub zmm: bool,
+    /// Every target feature of the function. The `EVEX` instructions are
+    /// selected only when `features` enables them.
+    pub features: crate::X86Features,
     /// Any call in this function returns a `v256` value in `ymm`.
     pub has_v256_call_ret: bool,
+    /// Any call in this function returns a `v512` value in `zmm`.
+    pub has_v512_call_ret: bool,
+    /// The words of each `MInst::VConst512`.
+    pub consts512: Vec<[u64; 8]>,
+    /// The words of each `MInst::VexAluPool256` literal.
+    pub consts256: Vec<[u64; 4]>,
     /// ELF thread-local options (`None` on other formats).
     pub tls: Option<forge_codegen::TlsOptions>,
     // per value
@@ -148,6 +179,9 @@ pub struct LowerCtx {
     pub outgoing_align: u32,
     pub has_calls: bool,
     pub has_stack_addr: bool,
+    /// System V variadic definition that reads its arguments: the scratch
+    /// slot holding the register save area and the initial `va_list`.
+    pub va_area: Option<u32>,
     /// A volatile store was lowered to `StoreImm`: the emitter must leave
     /// the width and order of this function's immediate stores alone.
     pub volatile_imm_store: bool,
@@ -257,7 +291,7 @@ fn class_of(ty: Type) -> RegClass {
     match ty {
         Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 => RegClass::Int,
         Type::F16 | Type::F32 | Type::F64 => RegClass::Float,
-        Type::V128 | Type::V256 => RegClass::Vector,
+        Type::V128 | Type::V256 | Type::V512 => RegClass::Vector,
     }
 }
 
@@ -294,6 +328,7 @@ pub(crate) fn load_op(ty: Type) -> LoadOp {
         Type::F64 => LoadOp::F64,
         Type::V128 => LoadOp::V128,
         Type::V256 => LoadOp::V256,
+        Type::V512 => LoadOp::V512,
         Type::I128 => unreachable!(),
     }
 }
@@ -309,6 +344,7 @@ pub(crate) fn store_op(ty: Type) -> StoreOp {
         Type::F64 => StoreOp::F64,
         Type::V128 => StoreOp::V128,
         Type::V256 => StoreOp::V256,
+        Type::V512 => StoreOp::V512,
         Type::I128 => unreachable!(),
     }
 }
@@ -325,8 +361,16 @@ impl<'a> Lower<'a> {
 
     pub fn run(&mut self) -> R<()> {
         let f = self.f;
-        if f.uses_v256() && !self.c.avx {
-            return Err(CodegenError::Unsupported("256-bit vectors (v256) require the `avx` target feature on x86-64".into()));
+        // No `zmm` register and no `EVEX` instruction without AVX512F. (One
+        // walk answers both widths, and none is needed when both are allowed.)
+        if !self.c.features.avx512f || !self.c.avx {
+            let (v256, v512) = f.vector_widths();
+            if v512 && !self.c.features.avx512f {
+                return Err(CodegenError::Unsupported("512-bit vectors (v512) require the `avx512f` target feature on x86-64".into()));
+            }
+            if v256 && !self.c.avx {
+                return Err(CodegenError::Unsupported("256-bit vectors (v256) require the `avx` target feature on x86-64".into()));
+            }
         }
         let c = &mut *self.c;
         let nv = f.values.len();
@@ -399,9 +443,22 @@ impl<'a> Lower<'a> {
         c.volatile_imm_store = false;
         c.has_calls = false;
         c.has_v256_call_ret = false;
+        c.has_v512_call_ret = false;
+        c.consts512.clear();
+        c.consts256.clear();
         c.tail_call = None;
         c.invoke_call = None;
         c.sret = None;
+        // Blocks are lowered before the entry parameters, so the slot of a
+        // System V variadic definition is allocated up front.
+        c.va_area = None;
+        if f.sig.variadic_from.is_some()
+            && !crate::abi::uses_win64(&f.sig, c.win64)
+            && f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::VariadicStart))
+        {
+            c.extra_slots.push((crate::abi::VA_LIST_OFFSET as u32 + 24, 16));
+            c.va_area = Some((f.slots.len() + c.extra_slots.len() - 1) as u32);
+        }
         c.has_stack_addr = f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::StackAddr { .. } | InstData::VariadicStart))
             || f.sig.params.iter().any(|p| matches!(p.purpose, ArgPurpose::ByVal { .. }));
         c.aux.clear();
@@ -447,13 +504,25 @@ impl<'a> Lower<'a> {
         }
         c.num_mblock_ids = c.order.len() as u32;
 
-        // Uses, colors, aliases, edges.
+        // Uses, colors, aliases, edges. A color is the run of instructions
+        // between two writes to memory: a load may be read later in its own.
+        // A pure intrinsic (`vpclmulqdq`, `vpmadd52luq`, ...) is a call
+        // that reads and writes registers only.
+        let decls = self.decls;
+        let pure_call = |d: &InstData| match *d {
+            InstData::Call { callee, .. } => decls
+                .funcs
+                .get(callee.index())
+                .is_some_and(|decl| decl.linkage == Linkage::Import && crate::is_pure_x86_intrinsic(&decl.name)),
+            _ => false,
+        };
         for &b in &c.order {
             let mut color = 0u32;
             for &inst in f.block_insts(b) {
                 c.inst_block[inst.index()] = b.0;
                 let d = f.inst(inst);
-                if d.writes_memory() || matches!(d, InstData::Trap { .. }) {
+                // A lifetime marker emits nothing: loads fold across it.
+                if (d.writes_memory() && !pure_call(d) && !matches!(d, InstData::Lifetime { .. })) || matches!(d, InstData::Trap { .. }) {
                     color += 1;
                 }
                 c.inst_color[inst.index()] = color;
@@ -671,8 +740,15 @@ impl<'a> Lower<'a> {
             }
             for &inst in f.block_insts(b) {
                 // Only constants that cost a register anyway: floats and
-                // vectors (integer constants fold into immediates).
-                if matches!(f.inst(inst), InstData::Fconst { .. } | InstData::Vconst { .. }) {
+                // vectors (integer constants fold into immediates), such as
+                // a `splat` of an integer constant, the vector constant of
+                // 256 and 512 bits (lowered without its argument).
+                let constant = match *f.inst(inst) {
+                    InstData::Fconst { .. } | InstData::Vconst { .. } => true,
+                    InstData::Splat { shape, arg } => shape.lane_ty().is_int() && self.iconst(arg).is_some(),
+                    _ => false,
+                };
+                if constant {
                     self.c.hoist_to[inst.index()] = pre.0;
                     self.c.hoisted[pre.index()].push(inst);
                 }
@@ -1004,6 +1080,38 @@ impl<'a> Lower<'a> {
             Some(InstData::Iconst { .. }) | Some(InstData::Unary { op: UnaryOp::Trunc, .. }) => self.iconst(v).is_some(),
             Some(InstData::Fconst { .. }) => true,
             _ => false,
+        }
+    }
+
+    /// `v` in a register that the instruction reading it overwrites (the
+    /// accumulator of `vpmadd52*`, the first input of `vpternlog`). A zero
+    /// vector is materialized afresh, a zeroing idiom the CPU completes at
+    /// register renaming: from one register shared by its uses it would be
+    /// copied at each of them, and that register held across all of them.
+    fn overwritten_reg(&mut self, v: Value) -> Reg {
+        let v = self.f.resolve(v);
+        let Some(ty) = self.zero_vector(v) else { return self.reg(v) };
+        self.consume(v);
+        let r = self.new_vec();
+        match ty {
+            Type::V128 => self.emit(MInst::VConst { rd: r, bits: [0; 2] }),
+            Type::V256 => self.emit(MInst::VConst256 { rd: r, bits: [0; 4] }),
+            _ => self.const512_into(r, [0; 8]),
+        }
+        r
+    }
+
+    /// The type of `v` if it is an all-zero vector constant.
+    fn zero_vector(&self, v: Value) -> Option<Type> {
+        match *self.f.value_inst_data(self.f.resolve(v))? {
+            InstData::Vconst { bits: [0, 0] } => Some(Type::V128),
+            InstData::Splat { shape, arg } if self.iconst(arg) == Some(0) => Some(shape.vec_type()),
+            InstData::VConcat { args: [lo, hi] } => match (self.zero_vector(lo)?, self.zero_vector(hi)?) {
+                (Type::V128, Type::V128) => Some(Type::V256),
+                (Type::V256, Type::V256) => Some(Type::V512),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -1349,20 +1457,35 @@ impl<'a> Lower<'a> {
         let f = self.f;
         let abi = classify(&f.sig, &[], self.c.win64)?;
         let win64 = crate::abi::uses_win64(&f.sig, self.c.win64);
-        if win64 && let Some(count) = f.sig.variadic_from {
-            for (i, &reg) in crate::abi::WIN_ARGS.iter().enumerate().skip(usize::from(count)) {
+        if win64 && f.sig.variadic_from.is_some() {
+            // The home area holds one 8-byte slot per argument position, and an
+            // i128 takes two: start at the first variadic position, not at the
+            // parameter index.
+            let (_, first) = crate::abi::variadic_home(&f.sig, self.c.win64)?;
+            for (i, &reg) in crate::abi::WIN_ARGS.iter().enumerate().skip(first as usize) {
                 self.emit(MInst::Store { op: StoreOp::Q64, rs: rr(reg), mem: AMode::InArg { off: 8 * i as i32 } });
             }
+        } else if let Some(slot) = self.c.va_area {
+            self.save_sysv_varargs(&abi, slot);
         }
         let entry = f.entry_block().unwrap();
         let params = f.block_params(entry);
+        let mismatch = || CodegenError::Invalid("entry block params do not match the signature".into());
         let mut pi = 0;
         for (k, loc) in abi.args.iter().copied().enumerate() {
+            let Some(&lo) = params.get(pi) else { return Err(mismatch()) };
             let (slots, n): ([(ArgLoc, Value); 2], usize) = match loc {
-                ArgLoc::RegPair(a, b) => ([(ArgLoc::Reg(a), params[pi]), (ArgLoc::Reg(b), params[pi + 1])], 2),
-                ArgLoc::RegStack(a, off) => ([(ArgLoc::Reg(a), params[pi]), (ArgLoc::Stack(off), params[pi + 1])], 2),
-                ArgLoc::StackPair(off) => ([(ArgLoc::Stack(off), params[pi]), (ArgLoc::Stack(off + 8), params[pi + 1])], 2),
-                l => ([(l, params[pi]), (l, params[pi])], 1),
+                ArgLoc::RegPair(..) | ArgLoc::RegStack(..) | ArgLoc::StackPair(_) => {
+                    let Some(&hi) = params.get(pi + 1) else { return Err(mismatch()) };
+                    let (first, second) = match loc {
+                        ArgLoc::RegPair(a, b) => (ArgLoc::Reg(a), ArgLoc::Reg(b)),
+                        ArgLoc::RegStack(a, off) => (ArgLoc::Reg(a), ArgLoc::Stack(off)),
+                        ArgLoc::StackPair(off) => (ArgLoc::Stack(off), ArgLoc::Stack(off + 8)),
+                        _ => unreachable!(),
+                    };
+                    ([(first, lo), (second, hi)], 2)
+                }
+                l => ([(l, lo), (l, lo)], 1),
             };
             pi += n;
             let is_sret = f.sig.params[k].purpose == ArgPurpose::StructReturn;
@@ -1405,9 +1528,43 @@ impl<'a> Lower<'a> {
             }
         }
         if pi != params.len() {
-            return Err(CodegenError::Invalid("entry block params do not match the signature".into()));
+            return Err(mismatch());
         }
         Ok(())
+    }
+
+    /// System V variadic definition: spills the argument registers the
+    /// named parameters leave free to the register save area and builds
+    /// the `va_list` that `variadic_start` hands out (AMD64 ABI 3.5.7):
+    ///
+    /// ```text
+    /// slot +   0  rdi, rsi, rdx, rcx, r8, r9        (reg_save_area)
+    /// slot +  48  xmm0 .. xmm7, 16 bytes each
+    /// slot + 176  gp_offset: u32, fp_offset: u32    (va_list)
+    /// slot + 184  overflow_arg_area
+    /// slot + 192  reg_save_area
+    /// ```
+    ///
+    /// The vector registers are saved whatever `al` says: reading it would
+    /// need a branch here, and the registers always exist.
+    fn save_sysv_varargs(&mut self, abi: &crate::abi::AbiInfo, slot: u32) {
+        use crate::abi::{INT_ARGS, VA_LIST_OFFSET, VA_XMM_OFFSET};
+        let at = |off: i32| AMode::Slot { slot, off };
+        let (ni, nf) = (i32::from(abi.num_gpr), i32::from(abi.num_xmm));
+        for (i, &reg) in INT_ARGS.iter().enumerate().skip(ni as usize) {
+            self.emit(MInst::Store { op: StoreOp::Q64, rs: rr(reg), mem: at(8 * i as i32) });
+        }
+        for i in nf..8 {
+            self.emit(MInst::Store { op: StoreOp::V128, rs: Reg::preg(xmm(i as u8)), mem: at(VA_XMM_OFFSET + 16 * i) });
+        }
+        self.emit(MInst::StoreImm { sz: Sz::L, imm: 8 * ni, mem: at(VA_LIST_OFFSET) });
+        self.emit(MInst::StoreImm { sz: Sz::L, imm: VA_XMM_OFFSET + 16 * nf, mem: at(VA_LIST_OFFSET + 4) });
+        let overflow = self.new_int();
+        self.emit(MInst::Lea { sz: Sz::Q, rd: overflow, mem: AMode::InArg { off: abi.stack_used.next_multiple_of(8) as i32 } });
+        self.emit(MInst::Store { op: StoreOp::Q64, rs: overflow, mem: at(VA_LIST_OFFSET + 8) });
+        let save_area = self.new_int();
+        self.emit(MInst::StackAddr { rd: save_area, slot, off: 0 });
+        self.emit(MInst::Store { op: StoreOp::Q64, rs: save_area, mem: at(VA_LIST_OFFSET + 16) });
     }
 
     // ------------------------------------------------------- terminators
@@ -1579,7 +1736,7 @@ impl<'a> Lower<'a> {
         for (p, r, ty) in moves {
             self.emit(copy_inst(ty, p, r));
         }
-        let keeps_ymm = f.sig.returns.iter().any(|r| r.ty == Type::V256);
+        let keeps_ymm = f.sig.returns.iter().any(|r| matches!(r.ty, Type::V256 | Type::V512));
         let info = self.add_info(CallInfo { uses, keeps_ymm, ..Default::default() });
         self.emit(MInst::Ret { info });
         Ok(())
@@ -1708,27 +1865,39 @@ impl<'a> Lower<'a> {
         self.cond_flags(cond, user)
     }
 
-    /// `brif (overflow flag)`: compute the overflow op at the branch and
-    /// branch on the flags directly, when the op's value result is not used
-    /// between the op and the branch.
+    /// `brif` or `select` on an overflow flag: compute the overflow op where
+    /// the flags are read and use them directly, when the op's value result
+    /// is not used between the op and that place.
+    ///
+    /// The flags are read where the instruction being lowered (`cur_pos`)
+    /// is emitted: `user` itself, or the `jump` that `user` (a `select`)
+    /// was sunk into, which emits it right before the jump. The op defines
+    /// its value result there too, so every instruction up to that place
+    /// is checked, not only those up to `user`: they are all emitted before
+    /// the value would be defined.
     fn fuse_overflow_flag(&mut self, cond: Value, user: Inst) -> Option<Cc> {
         let f = self.f;
         let cond = f.resolve(cond);
         let ValueDef::Result(d, 1) = f.value_def(cond) else { return None };
         let InstData::Overflow { op, args } = *f.inst(d) else { return None };
-        if self.c.inst_block[d.index()] != self.c.inst_block[user.index()] || self.c.uses[cond.index()] != 1 || self.c.fused[d.index()] {
+        let block = self.c.inst_block[d.index()];
+        if block != self.c.inst_block[user.index()] || block != self.cur_block || self.c.uses[cond.index()] != 1 || self.c.fused[d.index()] {
             return None;
         }
         let val = f.result(d, 0);
-        let insts = f.block_insts(Block(self.c.inst_block[d.index()]));
+        let insts = f.block_insts(Block(block));
         let pos = insts.iter().position(|&i| i == d)?;
-        let mut used_between = false;
-        for &i in &insts[pos + 1..] {
+        let at = self.cur_pos;
+        if at <= pos || at >= insts.len() || (insts[at] != user && !self.c.fused[user.index()]) {
+            return None;
+        }
+        for &i in &insts[pos + 1..at] {
             if i == user {
-                break;
+                continue;
             }
-            f.for_each_arg(i, |v| used_between |= f.resolve(v) == val);
-            if used_between {
+            let mut used = false;
+            f.for_each_arg(i, |v| used |= f.resolve(v) == val);
+            if used {
                 return None;
             }
         }

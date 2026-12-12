@@ -319,7 +319,7 @@ impl FunctionCache {
         // The declaration and summary of every callee, including those an
         // indirect call may resolve to while being optimized.
         let mut common = blake3::Hasher::new();
-        common.update(b"forge-fn-cache-v6");
+        common.update(b"forge-fn-cache-v7");
         common.update(path.file_name()?.as_encoded_bytes());
         common.update(&hash_value(&context()));
         let mut common_buf = Vec::with_capacity(64 + d.home.len() * 4 + d.funcs.len() * 64);
@@ -334,6 +334,10 @@ impl FunctionCache {
                 | ((d.commute_float_nans as u8) << 6)
                 | ((d.msvc_eh as u8) << 7);
             w.u8(flags);
+            // The flags byte above is full. Bit 0: x86-64-specific cost
+            // decisions (`tagsplit` in the early pipeline, the vectorizers
+            // in the late one, both cached per function).
+            w.u8(d.x86_64 as u8);
             if let Some(p) = d.personality {
                 w.varu32(p.0);
             }
@@ -911,6 +915,65 @@ mod tests {
             let bodies = FunctionCache::open(&m, "bodies", || 3u8).unwrap();
             assert!(bodies.key(m.body(id).unwrap(), &m.decls).is_none());
         });
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Every module-level flag the optimizer reads is part of the body key:
+    /// `x86_64`, for one, changes cost decisions (`tagsplit`, the
+    /// vectorizers). A store reused under another flag must not hand out a
+    /// body optimized under the first: that is a stale hit.
+    #[test]
+    fn function_cache_key_covers_every_module_flag() {
+        let dir = std::env::temp_dir().join(format!("forge-body-cache-flags-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("unit.bodies");
+        let _ = std::fs::remove_file(&path);
+
+        let mut m = Module::new();
+        m.decls.whole_program = true;
+        for i in 0..512 {
+            let name = format!("f{i}");
+            let id = m.declare_func(&name, Signature::default(), Linkage::Local);
+            m.define_func(id, Function::new(name, Signature::default()));
+        }
+        let id = FuncId::new(0);
+        m.bodies[0].as_mut().unwrap().insts.resize(32, InstData::Trap { code: crate::TrapCode(1) });
+        let open = |m: &Module| {
+            with_body_cache(Some(path.clone()), || FunctionCache::open(m, "bodies", || 3u8).unwrap())
+        };
+        let key = |c: &FunctionCache, m: &Module| c.key(m.body(id).unwrap(), &m.decls).unwrap();
+
+        // Record the body under the base module. `open` returns the cache out of
+        // its scope, so this publish is synchronous.
+        let c = open(&m);
+        let base = key(&c, &m);
+        c.record_function(id, base, m.body(id).unwrap());
+        c.publish();
+
+        // Every flag the optimizer reads from the module, flipped one at a time
+        // on the same body: each must give the body another key, or the body
+        // recorded above is restored for a module it was not optimized for.
+        type Flip = (&'static str, fn(&mut Module));
+        let flips: [Flip; 9] = [
+            ("unwind", |m| m.decls.unwind = true),
+            ("unreachable_traps", |m| m.decls.unreachable_traps = true),
+            ("no_trap_after_noreturn", |m| m.decls.no_trap_after_noreturn = true),
+            ("commute_float_nans", |m| m.decls.commute_float_nans = true),
+            ("personality", |m| m.decls.personality = Some(FuncId::new(1))),
+            ("ptr_32", |m| m.decls.ptr_32 = true),
+            ("wasm_simd", |m| m.decls.wasm_features.insert(crate::WasmFeatures::SIMD128)),
+            ("msvc_eh", |m| m.decls.msvc_eh = true),
+            ("x86_64", |m| m.decls.x86_64 = true),
+        ];
+        for (name, flip) in flips {
+            let mut changed = m.clone();
+            flip(&mut changed);
+            let c = open(&changed);
+            let k = key(&c, &changed);
+            assert_ne!(base, k, "{name} must change the body key");
+            assert!(c.restore_function(id, k).is_none(), "{name}: restored a body recorded for another module");
+        }
 
         std::fs::remove_dir_all(dir).unwrap();
     }

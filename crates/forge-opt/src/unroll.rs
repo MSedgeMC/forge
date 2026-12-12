@@ -1,7 +1,9 @@
 //! Full unrolling of small loops with a constant trip count (O3).
 //!
 //! Handles loops whose only exit is the header's `brif` on
-//! `icmp cc i, N` (either operand order), where `i` is a header param that
+//! `icmp cc i, N` (either operand order; with constant bounds also
+//! `icmp cc i + k, N`, the test of `while i + 1 < N`, which reads two
+//! elements a trip), where `i` is a header param that
 //! starts at a constant and every back edge advances it by the same constant
 //! `iadd`/`isub`, `imul`, `ishl`, `ushr`, or `sshr` step (including the value
 //! result of checked add/sub), and `N` is a constant. The trip count is found
@@ -640,15 +642,29 @@ fn analyze(
     // loop-invariant value with the same symbolic base as i's start.
     let params = f.block_params(h);
     let cond_r = f.resolve(cond);
-    let (cc, iv, nval, iv_left) = if params.contains(&cond_r) {
-        (IntCC::Ne, cond_r, None, true)
+    // `bias` is the constant the test adds to i first (`i + 1 < N`).
+    let (cc, iv, nval, iv_left, bias) = if params.contains(&cond_r) {
+        (IntCC::Ne, cond_r, None, true, 0)
     } else {
         let &InstData::Icmp { cc, args: [a, b] } = f.value_inst_data(cond)? else { return None };
         let (a, b) = (strip_nonnull(f, a), strip_nonnull(f, b));
+        let biased = |v: Value| match f.value_inst_data(v) {
+            Some(&InstData::Binary { op: BinaryOp::Iadd, args: [x, k] }) => {
+                let (x, k) = if iconst_of(f, k).is_some() { (x, k) } else { (k, x) };
+                Some((f.resolve(x), iconst_of(f, k)?.1)).filter(|&(x, _)| params.contains(&x))
+            }
+            _ => None,
+        };
         if params.contains(&a) && !params.contains(&b) {
-            (cc, a, Some(b), true)
+            (cc, a, Some(b), true, 0)
         } else if params.contains(&b) && !params.contains(&a) {
-            (cc, b, Some(a), false)
+            (cc, b, Some(a), false, 0)
+        } else if params.contains(&a) || params.contains(&b) {
+            return None;
+        } else if let Some((i, k)) = biased(a) {
+            (cc, i, Some(b), true, k)
+        } else if let Some((i, k)) = biased(b) {
+            (cc, i, Some(a), false, k)
         } else {
             return None;
         }
@@ -699,7 +715,8 @@ fn analyze(
         // Constant bounds: simulate exactly in the IV's type.
         let mut x = init;
         loop {
-            let c = if iv_left { fold::icmp(cc, ty, x, n) } else { fold::icmp(cc, ty, n, x) };
+            let y = mask(ty, x.wrapping_add(bias));
+            let c = if iv_left { fold::icmp(cc, ty, y, n) } else { fold::icmp(cc, ty, n, y) };
             let stay = if exit_edge == 1 { c } else { !c };
             if !stay {
                 break;
@@ -716,6 +733,8 @@ fn analyze(
                 IvStep::Sshr(amt) => mask(ty, (sext(ty, x) >> amt) as u128),
             };
         }
+    } else if bias != 0 {
+        return None;
     } else if let (None, Some(init), Some(n), IvStep::Add(step)) = (const_n, const_expr(f, init_v, 0), nval, step)
         && let Some(k) = bounded_guarded_trips(f, decls, cfg, dt, li, l, &in_loop, init_args, iv, init, step, n, cc, iv_left, exit_edge, size, lim, umax_cache)
     {
@@ -1959,5 +1978,81 @@ block3:
                 check_refines(&run_outcome(&orig, id, &args, 200), &run_outcome(&m, id, &args, 200)).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn unrolls_a_loop_tested_on_the_index_plus_a_constant() {
+        // `while i + 1 < N { ..i, i + 1..; i += 2 }` reads two elements a
+        // trip; in `i8` the test also wraps (`255 + 1 < N`).
+        for (ty, init, lim) in [("i64", 0u64, 4), ("i64", 0, 5), ("i64", 0, 1), ("i64", 0, 9), ("i64", 3, 4), ("i8", 255, 4), ("i8", 253, 4), ("i8", 250, 255)] {
+            for test in ["go = icmp ult j, lim", "go = icmp ugt lim, j"] {
+                for bias in ["j = iadd i, one", "j = iadd one, i"] {
+                    let src = format!(
+                        r#"
+func @f(i64) -> i64 export {{
+block0(x: i64):
+  start = iconst.{ty} {init}
+  lim = iconst.{ty} {lim}
+  jump block1(start, x)
+block1(i: {ty}, acc: i64):
+  one = iconst.{ty} 1
+  {bias}
+  {test}
+  brif go, block2, block3
+block2:
+  wi = uext.i64 i
+  wj = uext.i64 j
+  a = imul acc, wj
+  acc1 = iadd a, wi
+  two = iconst.{ty} 2
+  i2 = iadd i, two
+  jump block1(i2, acc1)
+block3:
+  return acc
+}}
+"#
+                    )
+                    .replace("uext.i64 i\n", if ty == "i64" { "iadd i, i\n" } else { "uext.i64 i\n" })
+                    .replace("wj = uext.i64 j", if ty == "i64" { "wj = iadd j, j" } else { "wj = uext.i64 j" });
+                    let orig = parse_module(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+                    verify_module(&orig).unwrap();
+                    let mut m = orig.clone();
+                    let id = m.decls.func_by_name("f").unwrap();
+                    let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+                    crate::run_passes(&["unroll", "instcombine", "cfg_simplify", "dce"], m.bodies[id.index()].as_mut().unwrap(), &cx);
+                    verify_module(&m).unwrap();
+                    let f = m.body(id).unwrap();
+                    assert_eq!(f.layout.len(), 1, "{ty} from {init} below {lim} should fully unroll:\n{f}");
+                    for x in [0i64, 1, 42, -7] {
+                        let args = [Val::i64(x)];
+                        check_refines(&run_outcome(&orig, id, &args, 200), &run_outcome(&m, id, &args, 200)).unwrap();
+                    }
+                }
+            }
+        }
+        // A bound that is not a constant keeps the loop: the trips are not known.
+        let src = r#"
+func @f(i64, i64) -> i64 export {
+block0(x: i64, lim: i64):
+  start = iconst.i64 0
+  jump block1(start, x)
+block1(i: i64, acc: i64):
+  one = iconst.i64 1
+  j = iadd i, one
+  go = icmp ult j, lim
+  brif go, block2, block3
+block2:
+  a = imul acc, j
+  two = iconst.i64 2
+  i2 = iadd i, two
+  jump block1(i2, a)
+block3:
+  return acc
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        let id = m.decls.func_by_name("f").unwrap();
+        let cx = crate::PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+        assert!(!run(m.bodies[id.index()].as_mut().unwrap(), &cx));
     }
 }

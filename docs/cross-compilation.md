@@ -18,8 +18,9 @@ rustup target add --toolchain nightly-2026-11-13 <triple>
 | `x86_64-unknown-linux-musl` | `linux-x64` | **Nothing**: static binary linked with the bundled `rust-lld` |
 | `aarch64-unknown-linux-gnu` | `linux-arm64-gnu` | Native on Linux. From a Mac, a Linux linker (see below) |
 | `x86_64-unknown-linux-gnu` | `linux-x64-gnu` | Native on Linux. From a Mac, a Linux linker (see below) |
-| `wasm32-unknown-unknown` | `wasm`, `wasm32` | `panic = "abort"` (see [WebAssembly](#webassembly)) |
+| `wasm32-unknown-unknown` | `wasm`, `wasm32` | `panic = "abort"`, or [unwinding](#unwinding) with `exception-handling` (see [WebAssembly](#webassembly)) |
 | `wasm32-wasip1` | `wasi`, `wasip1` | `panic = "abort"` |
+| `wasm32-wasip1-threads` | — | `panic = "abort"`. Threads over a shared memory (see [WebAssembly](#webassembly)) |
 | `wasm32-wasip2` | `wasip2` | `panic = "abort"`. The output is a component (see [WASI 0.2 components](#wasi-02-components)) |
 | `aarch64-linux-android` | — | Android NDK, API level 29 or later |
 | `aarch64-apple-ios` / `aarch64-apple-ios-sim` | — | Xcode's iOS SDK |
@@ -28,7 +29,7 @@ rustup target add --toolchain nightly-2026-11-13 <triple>
 | `aarch64-apple-watchos` / `aarch64-apple-watchos-sim` | — | Xcode's watchOS SDK. The device target needs watchOS 26 or later |
 | `aarch64-apple-visionos` / `aarch64-apple-visionos-sim` | — | Xcode's visionOS SDK |
 
-That is 19 targets. Two more are **experimental** and need `FORGE_EXPERIMENTAL_WINDOWS=1`:
+That is 20 targets. Two more are **experimental** and need `FORGE_EXPERIMENTAL_WINDOWS=1`:
 
 | Target | Short name | What else you need |
 |---|---|---|
@@ -84,6 +85,15 @@ forge build --release --target wasm32-wasip1
 forge dist --targets wasm,wasi
 ```
 
+Four WebAssembly targets are supported:
+
+| Target | Output | Notes |
+|---|---|---|
+| `wasm32-unknown-unknown` | Core module | No system interface |
+| `wasm32-wasip1` | Core module | WASI 0.1 |
+| `wasm32-wasip1-threads` | Core module with a shared memory | WASI 0.1 with wasi-threads: threads and atomics (see [Threads](#threads)) |
+| `wasm32-wasip2` | Component | WASI 0.2 and the Component Model (see [WASI 0.2 components](#wasi-02-components)) |
+
 ### WASI 0.2 components
 
 `wasm32-wasip2` builds a WebAssembly **component** (WASI 0.2), not a core module:
@@ -102,9 +112,8 @@ wasmtime run target/wasm32-wasip2/release/app.wasm
 
 The `forge-wasm` crate compiles Forge IR directly into relocatable WebAssembly objects (Linking Convention v2), which `wasm-ld` / `rust-lld -flavor wasm` link. Limitations:
 
-- Units without `-Cpanic=abort` (including tests) are compiled with LLVM, and `forge` prints a note when that happens.
-- Only unshared memory is supported. `+atomics` is refused, so use `--llvm` for threaded Wasm.
-- Only WebAssembly 2.0 is supported (see below).
+- Units without `-Cpanic=abort` (including tests) are compiled with LLVM unless the `exception-handling` feature is on (see [Unwinding](#unwinding)), and `forge` prints a note when that happens.
+- WebAssembly 2.0 is the minimum (see below). Four [WebAssembly 3.0 features](#webassembly-30-features) are supported on top of it.
 
 ### WebAssembly 2.0 only
 
@@ -125,6 +134,47 @@ What happens then depends on how Forge runs:
 The error names what asked: `-Ctarget-cpu=lime1`, `-Ctarget-feature=-sign-ext`, or `target cpu mvp` for a target whose own CPU is `mvp` (`wasm32v1-none`).
 
 The default flags, `-Ctarget-cpu=generic`, `-Ctarget-cpu=bleeding-edge` and `-Ctarget-feature=+simd128` / `-simd128` all stay on Forge.
+
+### WebAssembly 3.0 features
+
+On top of the WebAssembly 2.0 baseline, Forge generates code for four features of WebAssembly 3.0. Each one is off until a flag, a target or a `#[target_feature]` attribute turns it on, as with LLVM:
+
+| Feature | What Forge emits | Turned on by | Test script |
+|---|---|---|---|
+| `relaxed-simd` | The 20 relaxed SIMD instructions of `core::arch::wasm32` | `-Ctarget-feature=+relaxed-simd`, `-Ctarget-cpu=bleeding-edge`, or `#[target_feature(enable = "relaxed-simd")]` | `tests/run_wasm_relaxed_simd.sh` |
+| `tail-call` | `return_call` and `return_call_indirect`, which `become` needs | `-Ctarget-feature=+tail-call`, `-Ctarget-cpu=bleeding-edge`, or `#[target_feature(enable = "tail-call")]` | `tests/run_wasm_tail.sh` |
+| `atomics` | The threads instructions, a shared memory and thread-local segments (see [Threads](#threads)) | `wasm32-wasip1-threads`, `-Ctarget-feature=+atomics`, `-Ctarget-cpu=bleeding-edge`, or `#[target_feature(enable = "atomics")]` | `tests/run_wasm_threads.sh` |
+| `exception-handling` | `try_table`, `throw` and `throw_ref` with `exnref`, for `-Cpanic=unwind` (see [Unwinding](#unwinding)) | `-Ctarget-feature=+exception-handling` or `-Ctarget-cpu=bleeding-edge` | `tests/run_wasm_eh.sh` |
+
+Without `tail-call`, a `become` on wasm32 is an error: Forge does not compile it as a call that grows the stack. Each script compares Forge's build with LLVM's in Node.
+
+### Threads
+
+With the `atomics` target feature Forge emits the instructions of the WebAssembly threads proposal (`i32.atomic.rmw.add`, `memory.atomic.wait32`, ...), thread-local segments (`.tdata`, `.tbss`) addressed through `__tls_base`, and objects the linker accepts in a shared memory. The feature is on for `wasm32-wasip1-threads`, with `-Ctarget-feature=+atomics`, with `-Ctarget-cpu=bleeding-edge`, and in a crate that holds a `#[target_feature(enable = "atomics")]` function. Without it nothing changes: plain loads and stores, and an object that refuses a shared memory.
+
+```sh
+rustup target add --toolchain nightly-2026-11-13 wasm32-wasip1-threads
+forge build --release --target wasm32-wasip1-threads
+```
+
+- `wasm32-wasip1-threads` needs a runtime with wasi-threads. `wasmtime` no longer has it; `tests/wasm/wasi_threads.mjs` runs such a module in Node, one Worker per thread.
+- The prebuilt std of `wasm32-unknown-unknown` has no `atomics`, and the linker refuses to put it in a shared memory: there `--shared-memory` needs `no_std` or `-Zbuild-std`, as with LLVM.
+- Atomics are at most 64 bits wide (`max-atomic-width`), as with LLVM.
+
+### Unwinding
+
+With the `exception-handling` target feature Forge compiles wasm32 code that unwinds (`-Cpanic=unwind`): landing pads are the `try_table` blocks of WebAssembly 3.0 (never the `try` / `catch` / `delegate` of the earlier proposal), a panic is the `throw` of the `__cpp_exception` tag with the address of the exception, cleanups end in `throw_ref`, and `catch_unwind` takes the exceptions of the tag only. An exception of the embedder's (a JavaScript `Error`, another tag) runs every cleanup it unwinds through, inlined under a `catch_unwind` or around one, and goes past, the same object as it came. Every landing pad restores `__stack_pointer` first, so the frames an exception unwound are released. The objects import the tag as LLVM's do (`env.__cpp_exception`, `R_WASM_TAG_INDEX_LEB`), and link with LLVM's.
+
+```sh
+RUSTFLAGS="-Cpanic=unwind -Ctarget-feature=+exception-handling" \
+  forge build --release --target wasm32-wasip1 -Zbuild-std=std,panic_unwind
+```
+
+- The feature is on with `-Ctarget-feature=+exception-handling` or `-Ctarget-cpu=bleeding-edge`, the last `+exception-handling` / `-exception-handling` winning. `forge` gives a unit that unwinds without one of them to LLVM, as before (`--no-llvm-fallback` fails the build instead).
+- The prebuilt std of the wasm32 targets aborts on a panic: a program only unwinds with a std built for it (`-Zbuild-std=std,panic_unwind`), as with LLVM. `FORGE_BUILD_STD=1` adds `panic_unwind` when the build unwinds.
+- The crate that defines the tag does it in `global_asm!` (std's `unwind`: `.globl`, `.tagtype` and a label). Forge writes the object of such assembly itself: no C compiler that knows wasm32 is needed. Other wasm32 `global_asm!` still goes to the system assembler (`clang`).
+- The module needs an engine with `try_table` and `exnref` (Node 22 or later runs them).
+- `tests/run_wasm_eh.sh` compares Forge builds with LLVM builds in Node: a `no_std` crate (with tail calls, `atomics` and `FORGE_LTO=1` too) and a std program, at every optimization level.
 
 ## Apple platforms
 

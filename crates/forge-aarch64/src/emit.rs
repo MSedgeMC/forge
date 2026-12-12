@@ -768,6 +768,15 @@ pub fn finish(lc: &mut LowerCtx, ec: &mut EmitCtx, env: &RegEnv, f: &Function, d
             }
             continue;
         }
+        // A function with a call-free loop that spans fetch lines starts on
+        // a 64-byte line (`align_loops` asks for it): where that loop and its
+        // branches fall in the front end's fetch lines is then its own,
+        // rather than shifted by the size of whatever code the object puts
+        // before it (all of a program's code often shares one section). On
+        // an M4 the same `miniz_oxide` inflate loop ran 0.98x to 1.10x LLVM's
+        // time depending on that phase alone. A loop that calls, or that
+        // fits in the 16 or 32 bytes it is aligned to, keeps the function at
+        // the loop's alignment: 64 would only add padding.
         let mut align = 4u32.max(loop_align);
         if ok && !ec.pool.is_empty() {
             align = align.max(append_literals(&mut ec.code, &mut ec.pool, 0));
@@ -2833,12 +2842,19 @@ fn block_in_loop(lc: &LowerCtx, ir_block: u32, target_loop: u32) -> bool {
     false
 }
 
+/// Alignment of a function with a call-free aligned loop longer than the
+/// alignment it got (see [`finish`]).
+const FN_LOOP_ALIGN: u32 = 64;
+
 /// Aligns genuine non-cold loop headers by inserting AArch64 `nop`
 /// (`0xd503201f`) padding after post-emission optimizations and before final
 /// fixup patching: tight call-free inner loops (`<= 32 B`) to 32 bytes, and
 /// other non-cold loops to 16 bytes, only when every `B14`, `B19`, `B26`,
 /// `Jt8`, `Jt16`, literal-pool `ldr`, and value-pool `adr` remains strictly
-/// within range. Returns `(max_align, added_nops)`.
+/// within range. Returns `(fn_align, added_nops)`: the alignment the
+/// function needs for its loops ([`FN_LOOP_ALIGN`] when a call-free aligned
+/// loop is longer than the alignment it got, the largest loop alignment
+/// otherwise; 0 without aligned loops).
 fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
     if lc.loop_parent.is_empty() || ec.code.len() % 4 != 0 || lc.pgo_entry_count == Some(0) {
         return (0, 0);
@@ -2957,13 +2973,18 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
     }
     raw_headers.sort_unstable_by_key(|&(t, _, _)| t);
     let mut merged: Vec<(u32, u32, bool)> = Vec::with_capacity(raw_headers.len());
+    // Per merged header: one of its loops makes no call.
+    let mut call_free: Vec<bool> = Vec::with_capacity(raw_headers.len());
     for (t, end, loop_id) in raw_headers {
-        let tight = !has_child[loop_id as usize] && !lc.loop_has_call.get(loop_id as usize).copied().unwrap_or(false);
+        let no_call = !lc.loop_has_call.get(loop_id as usize).copied().unwrap_or(false);
+        let tight = !has_child[loop_id as usize] && no_call;
         if let Some(last) = merged.last_mut() && last.0 == t {
             last.1 = last.1.max(end);
             last.2 &= tight;
+            *call_free.last_mut().unwrap() |= no_call;
         } else {
             merged.push((t, end, tight));
+            call_free.push(no_call);
         }
     }
 
@@ -3165,6 +3186,7 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
     let total = prefix[n];
     let final_len = ec.code.len() + total as usize;
     let mut max_align = 0u32;
+    let mut line = false;
     let mut positions: Vec<u32> = Vec::new();
     let mut cum: Vec<u32> = Vec::new();
     for i in 0..n {
@@ -3172,11 +3194,18 @@ fn align_loops(lc: &LowerCtx, ec: &mut EmitCtx, min_off: u32) -> (u32, u32) {
         if w != 0 {
             let eff = if merged[i].0 == 0 && final_len <= 16 { w.min(16) } else { w };
             max_align = max_align.max(eff);
+            // Where the loop falls in the 64-byte fetch lines depends on
+            // where the function starts, unless it makes calls (their cost
+            // hides the phase) or it fits in the block it is aligned to.
+            line |= call_free[i] && merged[i].1 - merged[i].0 > eff;
         }
         if pads[i] > 0 {
             positions.push(merged[i].0);
             cum.push(prefix[i + 1]);
         }
+    }
+    if line {
+        max_align = FN_LOOP_ALIGN;
     }
     if total == 0 {
         return (max_align, 0);
@@ -3390,7 +3419,10 @@ fn pure_def_vreg(mi: &MInst) -> Option<forge_codegen::VReg> {
         | MInst::VecBsl { rd, .. }
         | MInst::VecTbl2 { rd, .. }
         | MInst::VecMla { rd, .. }
+        | MInst::VecMull { rd, .. }
+        | MInst::VecAccum { rd, .. }
         | MInst::VecCrypto { rd, .. }
+        | MInst::VecEorMul { rd, .. }
         | MInst::VecLoadConst { rd, .. }
         | MInst::VecLane0 { rd, .. }
         | MInst::StackAddr { rd, .. }
@@ -5621,7 +5653,7 @@ fn alu_compare_at(lc: &LowerCtx, edits: &[Edit], i: u32, end: u32) -> Option<(u3
             let (fused, exact) = alu_with_compare(alu, next, &lc.insts[j as usize + 1..end as usize])?;
             return Some((j, fused, exact));
         }
-        if !keeps_flags(&next) || matches!(next, MInst::CSel { .. } | MInst::FpuCsel { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. } | MInst::Jump { .. }) {
+        if !keeps_flags(&next) || reads_flags(&next) || matches!(next, MInst::Jump { .. }) {
             break;
         }
         let mut changed = false;
@@ -5671,6 +5703,8 @@ fn alu_with_compare(mut alu: MInst, cmp: MInst, after: &[MInst]) -> Option<(MIns
             MInst::CCmp { cond, .. } | MInst::CCmpImm { cond, .. } | MInst::CondBr { kind: CondBrKind::Cond(cond), .. } =>
                 return nz(cond).then_some((alu, false)),
             MInst::CmpBr3 { .. } => return None,
+            // `adc` / `sbc` read C, which `cmp r, #0` sets.
+            MInst::AluRRR { op, .. } if op.reads_flags() => return None,
             MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::Jump { .. } | MInst::CondBr { .. }
             | MInst::Call { .. } | MInst::CallInd { .. } | MInst::FpuCmp { .. } => return Some((alu, false)),
             _ if keeps_flags(&mi) => continue,
@@ -5728,6 +5762,15 @@ fn is_compare(mi: &MInst) -> bool {
         | MInst::AluRRImm12 { op, rd, .. }
         | MInst::AluRRImmLogic { op, rd, .. } => s(op, rd),
         MInst::FpuCmp { .. } => true,
+        _ => false,
+    }
+}
+
+/// Instructions that leave the flags alone and read them.
+fn reads_flags(mi: &MInst) -> bool {
+    match *mi {
+        MInst::AluRRR { op, .. } => op.reads_flags(),
+        MInst::CSel { .. } | MInst::FpuCsel { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. } => true,
         _ => false,
     }
 }
@@ -7058,6 +7101,34 @@ impl Emitter<'_> {
                     self.put(enc_mla(sub, size, d, n, m));
                 }
             }
+            MInst::VecMull { signed, size, hi, rd, rn, rm } => self.put(enc_vec_mull(signed, size, hi, h(rd), h(rn), h(rm))),
+            MInst::VecAccum { op, size, hi, rd, acc, rn, rm } => {
+                let (d, a, n, m) = (h(rd), h(acc), h(rn), h(rm));
+                let signed = op.signed();
+                if d != a && (d == n || d == m) {
+                    // rd holds an operand: the sum on its own, then the accumulator.
+                    let addlp = if signed { VecOp2::Saddlp } else { VecOp2::Uaddlp };
+                    match op {
+                        VecAccOp::Umlal | VecAccOp::Smlal => self.put(enc_vec_mull(signed, size, hi, d, n, m)),
+                        VecAccOp::Uadalp | VecAccOp::Sadalp => self.put(enc_vec_rr(addlp, size, d, n)),
+                        VecAccOp::Udot | VecAccOp::Sdot => {
+                            self.put(enc_vec_rr(addlp, 0, d, n));
+                            self.put(enc_vec_rr(addlp, 1, d, d));
+                        }
+                    }
+                    let wide = if matches!(op, VecAccOp::Udot | VecAccOp::Sdot) { 2 } else { size + 1 };
+                    self.put(enc_vec_rrr(VecOp3::Add, wide, d, d, a));
+                } else {
+                    if d != a {
+                        self.put(enc_vmov16b(d, a));
+                    }
+                    self.put(match op {
+                        VecAccOp::Umlal | VecAccOp::Smlal => enc_vec_mlal(signed, size, hi, d, n, m),
+                        VecAccOp::Uadalp | VecAccOp::Sadalp => enc_vec_adalp(signed, size, d, n),
+                        VecAccOp::Udot | VecAccOp::Sdot => enc_vec_dot(signed, d, n, m),
+                    });
+                }
+            }
             MInst::Raw { enc, regs, shifts, n, tied, .. } => {
                 if tied != 0 {
                     let (d, s) = (h(regs[0]), h(regs[n as usize]));
@@ -7081,6 +7152,7 @@ impl Emitter<'_> {
                 }
                 self.put(enc_crypto(op, d, h(rn), h(rm), a));
             }
+            MInst::VecEorMul { rd, rn, rm } => self.put(enc_vec_rrr(VecOp3::Eor, 0, h(rd), h(rn), h(rm))),
             MInst::VecTbl2 { rd, a, b, ia, ib } => {
                 self.put(enc_vec_rrr(VecOp3::Tbl, 0, h(rd), h(a), h(ia)));
                 self.put(enc_tbx(h(rd), h(b), h(ib)));
@@ -7601,12 +7673,19 @@ mod post_alloc_tests {
         let fused = |c: &LowerCtx, edits: &[Edit]| alu_compare_at(c, edits, 0, c.insts.len() as u32).is_some();
         assert!(fused(&lc, &[edit(2, Loc::Reg(x(9)), Loc::Stack(0))]));
         assert!(!fused(&lc, &[edit(2, Loc::Stack(0), Loc::Reg(x(9)))]));
-        for gap in [mov(9, 3), sel(Cond::Eq), MInst::CallInd { rn: xr(3), info: 0 }] {
+        // `adc` reads C: setting the flags at the `add` would change its carry.
+        let adc = MInst::AluRRR { op: AluOp::Adc, sz: Size::X, rd: xr(5), rn: xr(6), rm: xr(7) };
+        for gap in [mov(9, 3), sel(Cond::Eq), MInst::CallInd { rn: xr(3), info: 0 }, adc] {
             assert!(!fused(&block(&[alu, gap, cmp, sel(Cond::Eq), ret]), &[]));
         }
         for cond in [Cond::Hs, Cond::Vs, Cond::Gt] {
             assert!(!fused(&block(&[alu, cmp, sel(Cond::Eq), sel(cond), ret]), &[]));
         }
+        // `cmp r, #0` sets C; `adds` sets it from the sum: an `adc` after
+        // the compare keeps it.
+        assert!(!fused(&block(&[alu, cmp, sel(Cond::Eq), adc, ret]), &[]));
+        let sbc = MInst::AluRRR { op: AluOp::Sbc, sz: Size::X, rd: xr(5), rn: xr(6), rm: zr() };
+        assert!(!fused(&block(&[alu, cmp, sbc, sel(Cond::Ne), ret]), &[]));
         let ccmp = |cond| MInst::CCmp { sz: Size::X, rn: xr(1), rm: xr(2), nzcv: 4, cond };
         assert!(fused(&block(&[alu, cmp, ccmp(Cond::Ne), sel(Cond::Vs), ret]), &[]));
         assert!(!fused(&block(&[alu, cmp, ccmp(Cond::Hi), ret]), &[]));
@@ -8554,7 +8633,7 @@ block0(p: ptr):
 
     #[test]
     fn scalar_and_vector_literals_keep_their_width_and_alignment() {
-        let entry = |size| Literal { bits: u128::MAX, hi: 0, size, offset: 0 };
+        let entry = |size| Literal { bits: u128::MAX, hi: 0, upper: [0; 2], size, offset: 0 };
         let mut entries = [entry(4), entry(16), entry(8), entry(4)];
         let mut code = vec![0; 12];
         assert_eq!(append_literals(&mut code, &mut entries, 0), 16);
@@ -8829,7 +8908,7 @@ mod loop_align_and_large_fn_tests {
             Fixup { at: 40, label: 1, kind: FixKind::Jt8 { base: 40, table: 0 }, src: NONE, src_block: NONE },
         ];
         ec.relocs.push(Reloc { offset: 16, kind: RelocKind::Arm64Call26, target: RelocTarget::LibCall(forge_codegen::LibCall::Memcpy), addend: 0 });
-        ec.pool.push(Literal { bits: 0x1122_3344_5566_7788, hi: 0, size: 8, offset: 0 });
+        ec.pool.push(Literal { bits: 0x1122_3344_5566_7788, hi: 0, upper: [0; 2], size: 8, offset: 0 });
         ec.pool_fix.push((20, 0));
         ec.call_sites.push((16, 2, false));
         ec.lines.push((4, 100));
@@ -8943,7 +9022,7 @@ mod loop_align_and_large_fn_tests {
         ec.code[20..24].copy_from_slice(&enc_bcond(Cond::Ne, 0).to_le_bytes());
         ec.label_off = vec![12];
         ec.fixups = vec![Fixup { at: 20, label: 0, kind: FixKind::B19, src: NONE, src_block: 0 }];
-        ec.pool.push(Literal { bits: 0x1234, hi: 0, size: 4, offset: 0 });
+        ec.pool.push(Literal { bits: 0x1234, hi: 0, upper: [0; 2], size: 4, offset: 0 });
         ec.pool_fix.push((0, 0));
         assert_eq!(align_loops(&lc, &mut ec, 0), (0, 0));
         assert_eq!(ec.label_off[0], 12);
@@ -9022,6 +9101,50 @@ block1(acc: i64, i: i64):
 block2(res: i64):
   return res
 }
+func @long_loop(i64, i64) -> i64 export {
+block0(n: i64, k: i64):
+  z = iconst.i64 0
+  jump block1(z, n)
+block1(acc: i64, i: i64):
+  a1 = imul acc, k
+  a2 = bxor a1, i
+  a3 = iadd a2, k
+  a4 = imul a3, i
+  a5 = bxor a4, acc
+  a6 = iadd a5, a1
+  a7 = imul a6, a2
+  a8 = bxor a7, a3
+  a9 = iadd a8, a4
+  a10 = bxor a9, a5
+  one = iconst.i64 1
+  i2 = isub i, one
+  brif i2, block1(a10, i2), block2(a10)
+block2(res: i64):
+  return res
+}
+decl @g(i64) -> i64 import
+func @calling_loop(i64, i64) -> i64 export {
+block0(n: i64, k: i64):
+  z = iconst.i64 0
+  jump block1(z, n)
+block1(acc: i64, i: i64):
+  a1 = imul acc, k
+  a2 = bxor a1, i
+  a3 = iadd a2, k
+  a4 = imul a3, i
+  a5 = bxor a4, acc
+  a6 = iadd a5, a1
+  a7 = imul a6, a2
+  a8 = bxor a7, a3
+  a9 = iadd a8, a4
+  c = call @g(a9)
+  a10 = bxor c, a5
+  one = iconst.i64 1
+  i2 = isub i, one
+  brif i2, block1(a10, i2), block2(a10)
+block2(res: i64):
+  return res
+}
 "#;
         let m = forge_ir::parse::parse_module(ir).unwrap();
         let isa = crate::isa(forge_codegen::Triple::parse("aarch64-apple-darwin").unwrap());
@@ -9038,8 +9161,21 @@ block2(res: i64):
         assert!(straight.code.len() >= 16);
         assert_eq!(straight.align, 4);
 
+        // Its loop fits in the 32 bytes it is aligned to: the function
+        // needs that alignment, not a 64-byte line.
         let tight = compile("tight_loop", &mut ctx);
-        assert!(tight.align == 16 || tight.align == 32);
+        assert!(tight.align == 16 || tight.align == 32, "{}", tight.align);
+
+        // A call-free loop longer than its alignment: where it falls in the
+        // fetch lines depends on where the function starts, which is then
+        // the start of a 64-byte line.
+        let long = compile("long_loop", &mut ctx);
+        assert!(long.code.len() > 48);
+        assert_eq!(long.align, FN_LOOP_ALIGN);
+
+        // The same loop with a call keeps the loop's alignment.
+        let calling = compile("calling_loop", &mut ctx);
+        assert!(calling.align == 16 || calling.align == 32, "{}", calling.align);
 
         let cold = compile("cold_loop", &mut ctx);
         assert_eq!(cold.align, 4);

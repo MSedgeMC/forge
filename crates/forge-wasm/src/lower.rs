@@ -10,7 +10,7 @@ use smallvec::SmallVec;
 
 use crate::abi::{WasmSig, checked_align_up, ir_type_to_wasm, libcall_sig, lower_decl_sig, lower_sig, varargs_layout};
 use crate::cfg::{CfgPlan, ReducibleInfo, analyze_cfg};
-use crate::encode::{ValType, op, sleb32, sleb32_padded5, sleb64, uleb32, uleb32_padded5};
+use crate::encode::{ValType, catch, op, sleb32, sleb32_padded5, sleb64, uleb32, uleb32_padded5};
 use crate::locals::{Ctl, CtlOp, LocalOp, LocalOpKind};
 
 /// Label stack entry for tracking Wasm structured control-flow branch depths.
@@ -27,6 +27,10 @@ enum Label {
     Stub(u32),
     /// Internal anonymous structured block (e.g. `if`, `switch` arm, or helper block).
     Anon,
+    /// Internal anonymous `loop` inside the lowering of one instruction
+    /// (the compare-exchange retry loop of an atomic operation): branching
+    /// jumps to its start.
+    AnonLoop,
 }
 
 /// Wasm local assignment for a single `forge_ir::Value`.
@@ -110,6 +114,67 @@ struct EdgeStub {
     sample: BlockCall,
 }
 
+/// What a tail call calls ([`LowerCx::plan_tail_calls`]).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum TailTarget {
+    /// `return_call` of the function.
+    Direct(forge_ir::FuncId),
+    /// `return_call_indirect` of the function's table slot: its sret
+    /// thunk, when the function itself returns on the operand stack.
+    Table(forge_ir::FuncId),
+    /// `return_call_indirect` of this table index.
+    Indirect(Value),
+}
+
+/// A call that leaves the function: `return_call[_indirect]` in place of
+/// `call[_indirect]` and `return`.
+#[derive(Copy, Clone, Debug)]
+struct TailCall {
+    call: Inst,
+    target: TailTarget,
+    /// Marked by `__forge_wasm_musttail`: it frees the frame first. The
+    /// others are only taken by a function without a frame.
+    guaranteed: bool,
+}
+
+/// The part an instruction has in a tail call.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum TailRole {
+    None,
+    /// The call: emitted by its block's terminator.
+    Call,
+    /// A `__forge_wasm_musttail` marker whose call names its function: no
+    /// code.
+    Marker,
+    /// A marker whose result is read (the table index of its call) or
+    /// marks no call: a copy of its argument.
+    MarkerCopy,
+}
+
+/// What a landing pad reads of the exception that enters it, which decides
+/// the catch clause of the `try_table` around its invoking call
+/// ([`LowerCx::plan_unwind`]).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum PadClass {
+    /// Nothing (a pad that ends the program): `catch_all`.
+    Opaque,
+    /// The exception itself, to throw it again when the cleanup is done or
+    /// to catch it with the `__forge_wasm_catch` pseudo-op (`catch_unwind`):
+    /// `catch_all_ref`, the `exnref` kept in a local.
+    Rethrow,
+    /// The address of the `_Unwind_Exception`, read at once:
+    /// `catch $__cpp_exception`. The exceptions of another tag are not
+    /// Rust's to catch and go past, out of the function.
+    Pointer,
+    /// Both: `catch_all_ref`, then the address out of the `exnref`
+    /// ([`LowerCx::emit_exception_address`]), which an exception of
+    /// another tag does not have: it goes past, as with `Pointer`.
+    Both,
+}
+
+/// Symbol of the call that resumes unwinding at the end of a cleanup.
+const UNWIND_RESUME: &str = "_Unwind_Resume";
+
 /// Offsets below this go in a memarg ([`LowerCx::push_mem_base`]).
 const LOW_MEMORY: i64 = 1024;
 
@@ -147,6 +212,11 @@ struct LowerCx<'a> {
     uses_indirect_table: bool,
     /// The optional WebAssembly features the emitted code uses.
     features_used: WasmFeatures,
+    /// The module has the `atomics` feature: its code may run on several
+    /// threads over one shared memory. Atomic operations are then the
+    /// threads proposal's (`0xFE`) and a thread-local is reached through
+    /// `__tls_base`; without it they are plain accesses of plain data.
+    atomics: bool,
 
     /// Active Wasm structured label stack (top = depth 0).
     labels: Vec<Label>,
@@ -215,6 +285,29 @@ struct LowerCx<'a> {
     edge_stubs: Vec<EdgeStub>,
     /// Merge block index -> indices into `edge_stubs` hosted right inside its `block`.
     merge_stubs: Vec<SmallVec<[u32; 2]>>,
+    /// Block index -> the tail call that ends it
+    /// ([`LowerCx::plan_tail_calls`]).
+    tail_calls: Vec<Option<TailCall>>,
+    /// Instruction index -> its part in a tail call.
+    tail_role: Vec<TailRole>,
+    /// The function has landing pads to lower (`panic=unwind`): its
+    /// `invoke`s take their unwind edge when the invoking call throws.
+    has_pads: bool,
+    /// Instruction index -> an invoking call: emitted by its block's
+    /// terminator, inside a `try_table` (empty without pads).
+    invoking: Vec<bool>,
+    /// Block index -> for the destination of an unwind edge, what it reads
+    /// of the exception and its `landingpad` result (empty without pads).
+    pads: Vec<Option<(PadClass, Option<Value>)>>,
+    /// Value index -> the `exnref` local that follows an exception pointer
+    /// which may reach `_Unwind_Resume` (`u32::MAX`: none; empty when no
+    /// value has one). The pointer says which exception to throw again;
+    /// the `exnref` is what `throw_ref` takes.
+    exn_shadow: Vec<u32>,
+    /// Local holding the `__stack_pointer` of the function's body, which
+    /// every landing pad restores: the callee that threw never ran its
+    /// epilogue.
+    sp_base: Option<u32>,
 }
 
 fn widened_dwords(f: &Function, d: &InstData) -> Option<(Value, bool)> {
@@ -257,9 +350,28 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
             func.name
         )));
     }
-    if decls.unwind {
-        return Err(CodegenError::Unsupported("wasm32 unwinding requires LLVM or -Cpanic=abort".into()));
+    if func.uses_v512() {
+        return Err(CodegenError::Unsupported(format!(
+            "{}: 512-bit vectors (v512) are not supported on wasm32",
+            func.name
+        )));
     }
+    // Landing pads are `try_table`s. Without `panic=unwind` an `invoke` is
+    // a jump to its normal destination, as it always was.
+    let has_pads = decls.unwind && func.has_invoke();
+    if decls.unwind && !decls.wasm_features.contains(WasmFeatures::EXCEPTION_HANDLING) {
+        return Err(CodegenError::Unsupported(
+            "wasm32 unwinding needs the `exception-handling` target feature (or -Cpanic=abort)".into(),
+        ));
+    }
+    // Unwind edges in the form the lowering expects (already the case for
+    // modules compiled through `forge::compile_module`).
+    let split = (has_pads && forge_ir::unwind::needs_unwind_split(func)).then(|| {
+        let mut f = func.clone();
+        forge_ir::unwind::split_unwind_edges(&mut f);
+        f
+    });
+    let func = split.as_ref().unwrap_or(func);
     check_byval(&func.sig)?;
     let entry = func.entry_block().ok_or_else(|| CodegenError::Invalid("function has no entry block".into()))?;
     // A local function returns its results on the operand stack
@@ -289,6 +401,7 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         uses_stack_pointer: false,
         uses_indirect_table: false,
         features_used: WasmFeatures::empty(),
+        atomics: decls.wasm_features.contains(WasmFeatures::ATOMICS),
         labels: Vec::new(),
         scratch_i32: SmallVec::new(),
         scratch_i64: SmallVec::new(),
@@ -315,18 +428,39 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         in_frame: Vec::new(),
         edge_stubs: Vec::new(),
         merge_stubs: Vec::new(),
+        tail_calls: Vec::new(),
+        tail_role: Vec::new(),
+        has_pads,
+        invoking: Vec::new(),
+        pads: Vec::new(),
+        exn_shadow: Vec::new(),
+        sp_base: None,
     };
 
+    cx.plan_tail_calls()?;
     cx.layout_frame()?;
+    // Only a function without a frame takes the tail calls nothing
+    // guarantees: laid out again with the scratch of those calls.
+    if cx.frame_size > 0 && cx.drop_unguaranteed_tail_calls() {
+        cx.slot_offsets.clear();
+        cx.call_scratch_offset = 0;
+        cx.layout_frame()?;
+    }
     cx.assign_locals(entry);
+    if has_pads {
+        cx.plan_unwind()?;
+    }
     cx.plan_zext();
     cx.plan_pairs();
     cx.plan_values();
 
     // Analyze CFG and emit structured control flow.
     let plan = analyze_cfg(func);
+    // A landing pad restores `__stack_pointer` to the frame, which is
+    // then allocated at entry: every pad is entered with the frame live.
     if let CfgPlan::Reducible(ref info) = plan
         && cx.frame_size > 0
+        && !has_pads
     {
         cx.plan_frame_home(info)?;
     }
@@ -334,6 +468,19 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
     // Emit shadow stack prologue if frame_size > 0 (unless it goes later).
     if cx.frame_size > 0 && cx.frame_home.is_none() {
         cx.emit_prologue();
+    }
+    if has_pads {
+        // Without a frame the pads restore the `__stack_pointer` the
+        // function was entered with.
+        cx.sp_base = Some(match cx.fp_local {
+            Some(fp) => fp,
+            None => {
+                let saved = cx.alloc_local(ValType::I32);
+                cx.emit_global_get_sp();
+                cx.emit_local_set(saved);
+                saved
+            }
+        });
     }
 
     match plan {
@@ -360,7 +507,9 @@ pub fn compile_function(decls: &ModuleDecls, func: &Function) -> Result<Compiled
         cx.code.pop();
         cx.ctl_ops.pop();
         cx.num_insts -= 1;
-    } else if !cx.wasm_sig.wasm_type.results.is_empty() && !matches!(cx.last_op, op::UNREACHABLE | op::BR | op::BR_TABLE) {
+    } else if !cx.wasm_sig.wasm_type.results.is_empty()
+        && !matches!(cx.last_op, op::UNREACHABLE | op::BR | op::BR_TABLE | op::RETURN_CALL | op::RETURN_CALL_INDIRECT)
+    {
         cx.emit_exit(op::UNREACHABLE);
     }
 
@@ -476,6 +625,11 @@ impl<'a> LowerCx<'a> {
     /// Bytes and alignment of the frame's call scratch area `inst` uses
     /// (`(0, 1)`: none).
     fn inst_scratch_need(&self, inst: Inst) -> Result<(u32, u32), CodegenError> {
+        // A tail call reads no result: the callee writes where the caller
+        // was told to.
+        if self.tail_role.get(inst.index()) == Some(&TailRole::Call) {
+            return Ok((0, 1));
+        }
         Ok(match *self.func.inst(inst) {
             InstData::Call { callee, args } => {
                 let decl = self.decls.func(callee);
@@ -1275,7 +1429,12 @@ impl<'a> LowerCx<'a> {
     fn deferrable_call(&self, inst: Inst) -> bool {
         let f = self.func;
         let InstData::Call { callee, .. } = *f.inst(inst) else { return false };
-        if self.is_const_query(inst) || f.num_results(inst) != 1 {
+        if self.is_const_query(inst) || f.num_results(inst) != 1 || self.tail_role.get(inst.index()).is_some_and(|&r| r != TailRole::None) {
+            return false;
+        }
+        // An invoking call runs inside its `try_table`, where the block's
+        // terminator emits it: never at the use of its result.
+        if self.invoking.get(inst.index()) == Some(&true) {
             return false;
         }
         let decl = self.decls.func(callee);
@@ -1418,6 +1577,9 @@ impl<'a> LowerCx<'a> {
             InstData::Store { value, addr, offset, flags } => (addr, offset, self.val_ty(value).bytes(), flags),
             InstData::AtomicLoad { ty, addr, .. } | InstData::AtomicCas { ty, addr, .. } => (addr, 0, ty.bytes(), MemFlags::ALIGNED),
             InstData::AtomicStore { value, addr, .. } => (addr, 0, self.val_ty(value).bytes(), MemFlags::ALIGNED),
+            // One instruction on the address with `atomics`; without, the
+            // store that follows the load reads the address itself.
+            InstData::AtomicRmw { ty, addr, .. } if self.atomics => (addr, 0, ty.bytes(), MemFlags::ALIGNED),
             _ => return None,
         };
         let resolved = f.resolve(addr);
@@ -1504,6 +1666,9 @@ impl<'a> LowerCx<'a> {
                     off => 4 + sleb_len(i64::from(off)),
                 }
             }
+            // `global.get __tls_base`, a relocated `i32.const`, `i32.add`.
+            InstData::TlsAddr { .. } if self.atomics => 13,
+            InstData::SymbolAddr { sym: Symbol::Data(data), .. } if self.is_thread_local(data) => 13,
             // A relocated `i32.const` keeps its five-byte immediate.
             InstData::SymbolAddr { sym: Symbol::Data(_), .. } | InstData::TlsAddr { .. } => 6,
             InstData::SymbolAddr { sym: Symbol::Func(_), offset } => {
@@ -1701,6 +1866,9 @@ impl<'a> LowerCx<'a> {
                     let z = |v: Value| zext[f.resolve(v).index()];
                     let ok = match *f.inst(i) {
                         InstData::Icmp { .. } | InstData::Fcmp { .. } | InstData::Load { ty: Type::I8 | Type::I16, .. } => true,
+                        // The narrow instructions of the threads proposal
+                        // (`load8_u`, `rmw8.add_u`, ...) zero-extend.
+                        InstData::AtomicLoad { .. } | InstData::AtomicRmw { .. } | InstData::AtomicCas { .. } if self.atomics => true,
                         InstData::Overflow { .. } => {
                             clear(&mut zext, f.result(i, 0));
                             true
@@ -1809,7 +1977,7 @@ impl<'a> LowerCx<'a> {
 
     /// Emits the instruction of a `__forge_wasm_*` pseudo-op in place of
     /// the call `inst` of it (see [`forge_ir::wasm_intrinsic`]).
-    fn emit_wasm_intrinsic(&mut self, kind: WasmIntrinsicKind, inst: Inst, args: ValueList) {
+    fn emit_wasm_intrinsic(&mut self, kind: WasmIntrinsicKind, inst: Inst, args: ValueList) -> Result<(), CodegenError> {
         match kind {
             // `core::arch::wasm32::memory_{size,grow}` of memory 0.
             WasmIntrinsicKind::MemorySize | WasmIntrinsicKind::MemoryGrow => {
@@ -1821,7 +1989,163 @@ impl<'a> LowerCx<'a> {
                 let dst = self.slot(self.func.first_result(inst));
                 self.emit_local_set(dst.lo);
             }
+            // `core::arch::wasm32::memory_atomic_{wait32,wait64,notify}`:
+            // `(address, expected, timeout)` or `(address, count)`, in
+            // that order on the operand stack, at offset 0 of memory 0.
+            WasmIntrinsicKind::MemoryAtomicWait32 | WasmIntrinsicKind::MemoryAtomicWait64 | WasmIntrinsicKind::MemoryAtomicNotify => {
+                if !self.atomics {
+                    // The object would declare `atomics` while its
+                    // thread-locals and atomic operations are the
+                    // single-threaded ones.
+                    return Err(CodegenError::Unsupported(format!(
+                        "{}: memory.atomic.wait / memory.atomic.notify need the wasm32 `atomics` target feature",
+                        self.func.name
+                    )));
+                }
+                let (subop, operands, align): (u32, &[ValType], u32) = match kind {
+                    WasmIntrinsicKind::MemoryAtomicWait32 => (op::FE_MEMORY_ATOMIC_WAIT32, &[ValType::I32, ValType::I32, ValType::I64], 2),
+                    WasmIntrinsicKind::MemoryAtomicWait64 => (op::FE_MEMORY_ATOMIC_WAIT64, &[ValType::I32, ValType::I64, ValType::I64], 3),
+                    _ => (op::FE_MEMORY_ATOMIC_NOTIFY, &[ValType::I32, ValType::I32], 2),
+                };
+                let args: SmallVec<[Value; 3]> = self.func.list(args).iter().copied().collect();
+                let typed = args.len() == operands.len()
+                    && args.iter().zip(operands).all(|(&a, &want)| ir_type_to_wasm(self.val_ty(a)).as_slice() == [want])
+                    && self.func.num_results(inst) == 1
+                    && self.func.value_type(self.func.first_result(inst)) == Type::I32;
+                if !typed {
+                    return Err(CodegenError::Invalid(format!("{}: wrong signature for a memory.atomic pseudo-op", self.func.name)));
+                }
+                for &a in &args {
+                    self.emit_local_get(self.slot(a).lo);
+                }
+                self.emit_fe(subop);
+                self.emit_memarg(align, 0);
+                let dst = self.slot(self.func.first_result(inst));
+                self.emit_local_set(dst.lo);
+            }
+            // `llvm.wasm.throw(0, exception)`: `throw $__cpp_exception`.
+            WasmIntrinsicKind::Throw => {
+                let args: SmallVec<[Value; 2]> = self.func.list(args).iter().copied().collect();
+                let typed = args.len() == 2 && args.iter().all(|&a| self.val_ty(a) == Type::I32) && self.func.num_results(inst) == 0;
+                if !typed {
+                    return Err(CodegenError::Invalid(format!("{}: wrong signature for the throw pseudo-op", self.func.name)));
+                }
+                if !self.decls.wasm_features.contains(WasmFeatures::EXCEPTION_HANDLING) {
+                    return Err(CodegenError::Unsupported(format!(
+                        "{}: `throw` needs the wasm32 `exception-handling` target feature",
+                        self.func.name
+                    )));
+                }
+                // LLVM numbers the tags it knows: 0 is `__cpp_exception`,
+                // the only one a Rust panic or a C++ exception has.
+                let tag = self.func.resolve(args[0]);
+                if !matches!(self.func.value_inst_data(tag), Some(&InstData::Iconst { imm: 0, .. })) {
+                    return Err(CodegenError::Unsupported(format!(
+                        "{}: only the `__cpp_exception` tag (0) can be thrown on wasm32",
+                        self.func.name
+                    )));
+                }
+                self.features_used.insert(WasmFeatures::EXCEPTION_HANDLING);
+                self.emit_local_get(self.slot(args[1]).lo);
+                self.emit_exit(op::THROW);
+                self.emit_tag_index();
+            }
+            // The address of the exception a pad caught, which one of
+            // another tag does not have: that one is thrown again, to the
+            // pad of this call when it is an invoking call.
+            WasmIntrinsicKind::Catch => {
+                let args: SmallVec<[Value; 1]> = self.func.list(args).iter().copied().collect();
+                let typed = args.len() == 1
+                    && self.val_ty(args[0]) == Type::I32
+                    && self.func.num_results(inst) == 1
+                    && self.func.value_type(self.func.first_result(inst)) == Type::I32;
+                if !typed {
+                    return Err(CodegenError::Invalid(format!("{}: wrong signature for the catch pseudo-op", self.func.name)));
+                }
+                if !self.decls.wasm_features.contains(WasmFeatures::EXCEPTION_HANDLING) {
+                    return Err(CodegenError::Unsupported(format!(
+                        "{}: `catch` needs the wasm32 `exception-handling` target feature",
+                        self.func.name
+                    )));
+                }
+                let dst = self.slot(self.func.first_result(inst)).lo;
+                match self.shadow_of(args[0]) {
+                    Some(shadow) => self.emit_exception_address(shadow, dst),
+                    // No `exnref` follows an address that no landing pad
+                    // of this function received: it is one of the tag's.
+                    None => {
+                        self.emit_local_get(self.slot(args[0]).lo);
+                        self.emit_local_set(dst);
+                    }
+                }
+            }
+            // The marker of a guaranteed tail call is no instruction: its
+            // result is its argument, where the call reads it.
+            WasmIntrinsicKind::MustTail => {
+                if self.tail_role.get(inst.index()) == Some(&TailRole::MarkerCopy) {
+                    let a = self.func.list(args)[0];
+                    self.emit_local_get(self.slot(a).lo);
+                    let dst = self.slot(self.func.first_result(inst));
+                    self.emit_local_set(dst.lo);
+                }
+            }
+            // A baseline SIMD128 instruction (`core::arch::wasm32`): the
+            // `v128` operands in argument order, then `0xFD opcode` with no
+            // immediate, producing `i32` (`ret_i32`) or `v128`.
+            WasmIntrinsicKind::Simd128 { opcode, arity, ret_i32 } => {
+                let ret_ty = if ret_i32 { Type::I32 } else { Type::V128 };
+                let operands = self.func.list(args);
+                if operands.len() != usize::from(arity)
+                    || operands.iter().any(|&a| self.val_ty(a) != Type::V128)
+                    || self.func.num_results(inst) != 1
+                    || self.func.value_type(self.func.first_result(inst)) != ret_ty
+                {
+                    return Err(CodegenError::Invalid(format!(
+                        "SIMD128 instruction 0xFD {opcode:#x} takes {arity} v128 operands and returns one {ret_ty}"
+                    )));
+                }
+                for &a in operands {
+                    self.emit_local_get(self.slot(a).lo);
+                }
+                self.emit_fd(opcode);
+                let dst = self.slot(self.func.first_result(inst));
+                self.emit_local_set(dst.lo);
+            }
+            // A relaxed SIMD instruction (`core::arch::wasm32`'s
+            // `*_relaxed_*`): the `v128` operands in argument order, then
+            // `0xFD opcode` with no immediate. The opcodes start at 0x100,
+            // so the ULEB takes two bytes (`0x100` is `80 02`).
+            WasmIntrinsicKind::RelaxedSimd { opcode, arity } => {
+                let operands = self.func.list(args);
+                if operands.len() != usize::from(arity)
+                    || operands.iter().any(|&a| self.val_ty(a) != Type::V128)
+                    || self.func.num_results(inst) != 1
+                    || self.func.value_type(self.func.first_result(inst)) != Type::V128
+                {
+                    return Err(CodegenError::Invalid(format!(
+                        "relaxed SIMD instruction 0xFD {opcode:#x} takes {arity} v128 operands and returns one v128"
+                    )));
+                }
+                for &a in operands {
+                    self.emit_local_get(self.slot(a).lo);
+                }
+                // `emit_fd` records `simd128`, which `relaxed-simd` implies.
+                self.features_used.insert(WasmFeatures::RELAXED_SIMD);
+                self.emit_fd(opcode);
+                let dst = self.slot(self.func.first_result(inst));
+                self.emit_local_set(dst.lo);
+            }
         }
+        Ok(())
+    }
+
+    /// An instruction of the threads proposal (`0xFE` prefix): the object
+    /// then declares the `atomics` feature.
+    #[inline]
+    fn emit_fe(&mut self, subop: u32) {
+        self.features_used.insert(WasmFeatures::ATOMICS);
+        self.emit_op(op::PREFIX_FE);
+        uleb32(&mut self.code, subop);
     }
 
     #[inline]
@@ -1892,7 +2216,7 @@ impl<'a> LowerCx<'a> {
                 }
             }
             InstData::SymbolAddr { sym, offset } => self.emit_symbol_addr(sym, offset),
-            InstData::TlsAddr { data } => self.emit_symbol_addr(Symbol::Data(data), 0),
+            InstData::TlsAddr { data } => self.emit_tls_addr(data, 0),
             ref other => unreachable!("not rematerializable: {other:?}"),
         }
     }
@@ -2024,7 +2348,7 @@ impl<'a> LowerCx<'a> {
     #[inline]
     fn emit_end(&mut self) {
         // `br 0` to the end of the block it closes: falling through does the same.
-        if self.last_op == op::BR && self.last_br == (self.code.len() - 2, 0) && !matches!(self.labels.last(), Some(Label::Loop(_))) {
+        if self.last_op == op::BR && self.last_br == (self.code.len() - 2, 0) && !matches!(self.labels.last(), Some(Label::Loop(_) | Label::AnonLoop)) {
             self.code.truncate(self.code.len() - 2);
             let br = self.ctl_ops.pop();
             debug_assert!(matches!(br, Some(CtlOp { kind: Ctl::Br(0), .. })));
@@ -2199,7 +2523,7 @@ impl<'a> LowerCx<'a> {
                 // through lost its `br 0`, its argument is on the stack);
                 // anything else before the `end` (a void `if` both arms of
                 // which branch out) is never run past.
-                if !matches!(self.last_op, op::BR | op::BR_TABLE | op::RETURN | op::UNREACHABLE) {
+                if !matches!(self.last_op, op::BR | op::BR_TABLE | op::RETURN | op::UNREACHABLE | op::RETURN_CALL | op::RETURN_CALL_INDIRECT) {
                     self.emit_exit(op::UNREACHABLE);
                 }
                 self.emit_end();
@@ -2231,6 +2555,10 @@ impl<'a> LowerCx<'a> {
     fn merge_type(&self, m: Block) -> Option<ValType> {
         let params = self.func.block_params(m);
         if params.len() != 1 {
+            return None;
+        }
+        // An exception pointer travels with its `exnref`: two locals.
+        if self.shadow_of(params[0]).is_some() {
             return None;
         }
         let tys = ir_type_to_wasm(self.val_ty(params[0]));
@@ -2556,10 +2884,24 @@ impl<'a> LowerCx<'a> {
 
     fn emit_reducible_terminator(&mut self, info: &ReducibleInfo, b: Block) -> Result<(), CodegenError> {
         let term = self.func.terminator(b).ok_or_else(|| CodegenError::Invalid(format!("{b} has no terminator")))?;
+        if let Some(tail) = self.tail_calls.get(b.index()).copied().flatten() {
+            self.emit_tail_call(b, tail)?;
+            self.debug_assert_no_pending(b);
+            return Ok(());
+        }
         match *self.func.inst(term) {
             InstData::Jump { ref dest } => {
                 self.debug_assert_no_pending_multi_use(b);
                 self.emit_reducible_branch(info, b, dest)?;
+            }
+            InstData::Invoke { ref normal, ref unwind, .. } if self.has_pads => {
+                // The landing pad and all it alone leads to sit in the
+                // `block` the call leaves when it returns: the pad never
+                // falls out of it, and the normal path follows.
+                self.emit_invoking_call(b, unwind.block)?;
+                self.emit_reducible_branch(info, b, unwind)?;
+                self.emit_end();
+                self.emit_reducible_branch(info, b, normal)?;
             }
             InstData::Invoke { ref normal, .. } => {
                 // panic=abort on wasm32: unwind edge is never taken.
@@ -2587,7 +2929,7 @@ impl<'a> LowerCx<'a> {
                     self.debug_assert_no_pending_multi_use(b);
                     self.emit_if();
                     self.emit_reducible_branch(info, b, then_dest)?;
-                    if matches!(self.last_op, op::RETURN | op::UNREACHABLE | op::BR | op::BR_TABLE) {
+                    if matches!(self.last_op, op::RETURN | op::UNREACHABLE | op::BR | op::BR_TABLE | op::RETURN_CALL | op::RETURN_CALL_INDIRECT) {
                         // The arm leaves before its end: the other one
                         // needs no `else`, it follows the `if`.
                         self.emit_end();
@@ -2640,6 +2982,11 @@ impl<'a> LowerCx<'a> {
             self.emit_end();
             self.emit_block_body(b)?;
             let term = self.func.terminator(b).ok_or_else(|| CodegenError::Invalid(format!("{b} has no terminator")))?;
+            if let Some(tail) = self.tail_calls.get(b.index()).copied().flatten() {
+                self.emit_tail_call(b, tail)?;
+                self.debug_assert_no_pending(b);
+                continue;
+            }
             let jump_to = |cx: &mut Self, bc: &BlockCall| -> Result<(), CodegenError> {
                 cx.emit_parallel_copy(bc);
                 let target_idx = block_to_idx[bc.block.index()];
@@ -2650,6 +2997,13 @@ impl<'a> LowerCx<'a> {
                 Ok(())
             };
             match *self.func.inst(term) {
+                InstData::Invoke { ref normal, ref unwind, .. } if self.has_pads => {
+                    // The landing pad is the dispatcher's next state.
+                    self.emit_invoking_call(b, unwind.block)?;
+                    jump_to(self, unwind)?;
+                    self.emit_end();
+                    jump_to(self, normal)?;
+                }
                 InstData::Jump { ref dest } | InstData::Invoke { normal: ref dest, .. } => {
                     self.debug_assert_no_pending_multi_use(b);
                     jump_to(self, dest)?;
@@ -2903,6 +3257,31 @@ impl<'a> LowerCx<'a> {
         if params.is_empty() {
             return;
         }
+        // The `exnref` of each exception pointer that has one follows it,
+        // in parallel too. A source that is no exception (the null pointer
+        // of an edge that is not an unwind edge) has none: null.
+        if !self.exn_shadow.is_empty() {
+            let mut shadows: SmallVec<[(Option<u32>, u32); 2]> = SmallVec::new();
+            for (&arg, &param) in args.iter().zip(params) {
+                let Some(dst) = self.shadow_of(param) else { continue };
+                let src = self.shadow_of(arg);
+                if src != Some(dst) {
+                    shadows.push((src, dst));
+                }
+            }
+            for &(src, _) in &shadows {
+                match src {
+                    Some(src) => self.emit_local_get(src),
+                    None => {
+                        self.emit_op(op::REF_NULL);
+                        self.code.push(ValType::ExnRef as u8);
+                    }
+                }
+            }
+            for &(_, dst) in shadows.iter().rev() {
+                self.emit_local_set(dst);
+            }
+        }
         // On a stack machine, pushing all sources first and popping into
         // destinations in reverse order implements arbitrary parallel copies
         // (including permutation cycles) with zero temporary locals.
@@ -3012,7 +3391,12 @@ impl<'a> LowerCx<'a> {
         let insts = self.func.block_insts(b);
         let non_term = insts.len().saturating_sub(1);
         for &inst in &insts[..non_term] {
-            if self.sink[inst.index()] {
+            // A tail call and an invoking call are emitted by the
+            // terminator, a sunk instruction after the others.
+            if self.sink[inst.index()]
+                || self.tail_role.get(inst.index()) == Some(&TailRole::Call)
+                || self.invoking.get(inst.index()) == Some(&true)
+            {
                 continue;
             }
             if !self.skip[inst.index()] {
@@ -3184,9 +3568,8 @@ impl<'a> LowerCx<'a> {
                 self.emit_local_set(res.lo);
             }
             InstData::TlsAddr { data } => {
-                // Single-threaded wasm32: TLS statics live in linear memory.
                 let res = self.slot(self.func.first_result(inst));
-                self.emit_symbol_addr(Symbol::Data(data), 0);
+                self.emit_tls_addr(data, 0);
                 self.emit_local_set(res.lo);
             }
             InstData::Call { callee, args } => {
@@ -3199,13 +3582,18 @@ impl<'a> LowerCx<'a> {
                     }
                     return Ok(());
                 }
+                // The end of a cleanup throws its exception again: no
+                // unwinder is called.
+                if let Some(exception) = self.unwind_resume(inst) {
+                    self.emit_resume(exception);
+                    return Ok(());
+                }
                 // A `__forge_wasm_*` pseudo-op (the frontend's import for a
                 // WebAssembly instruction) is that instruction, not a call.
                 if fdecl.linkage == forge_ir::Linkage::Import
                     && let Some(intrinsic) = forge_ir::wasm_intrinsic::lookup(&fdecl.name)
                 {
-                    self.emit_wasm_intrinsic(intrinsic.kind, inst, args);
-                    return Ok(());
+                    return self.emit_wasm_intrinsic(intrinsic.kind, inst, args);
                 }
                 let sig = fdecl.sig.clone();
                 let arg_vals: SmallVec<[Value; 8]> = self.func.list(args).iter().copied().collect();
@@ -3235,6 +3623,43 @@ impl<'a> LowerCx<'a> {
                     }
                 }
             }
+            // With `atomics` the memory may be shared: the instructions of
+            // the threads proposal, whatever the ordering asked for (they
+            // are all sequentially consistent).
+            InstData::AtomicLoad { ty, addr, .. } if self.atomics => {
+                let form = Self::atomic_form(ty)?;
+                let dst = self.slot(self.func.first_result(inst));
+                let off = self.push_mem_base(addr, 0, ty.bytes(), MemFlags::ALIGNED);
+                self.emit_atomic_access(op::FE_I32_ATOMIC_LOAD, form, off);
+                self.emit_local_set(dst.lo);
+            }
+            InstData::AtomicStore { value, addr, .. } if self.atomics => {
+                let ty = self.val_ty(value);
+                let form = Self::atomic_form(ty)?;
+                let off = self.push_mem_base(addr, 0, ty.bytes(), MemFlags::ALIGNED);
+                self.emit_local_get(self.slot(value).lo);
+                self.emit_atomic_access(op::FE_I32_ATOMIC_STORE, form, off);
+            }
+            InstData::AtomicRmw { op: rmw_op, ty, addr, value, .. } if self.atomics => {
+                let res = self.func.first_result(inst);
+                self.emit_shared_atomic_rmw(rmw_op, ty, addr, value, res)?;
+            }
+            InstData::AtomicCas { ty, addr, expected, replacement, .. } if self.atomics => {
+                let form = Self::atomic_form(ty)?;
+                let dst = self.slot(self.func.first_result(inst));
+                let off = self.push_mem_base(addr, 0, ty.bytes(), MemFlags::ALIGNED);
+                // A narrow `cmpxchg` wraps the expected value itself.
+                self.emit_local_get(self.slot(expected).lo);
+                self.emit_local_get(self.slot(replacement).lo);
+                self.emit_atomic_access(op::FE_I32_ATOMIC_RMW_CMPXCHG, form, off);
+                self.emit_local_set(dst.lo);
+            }
+            InstData::Fence { .. } if self.atomics => {
+                self.emit_fe(op::FE_ATOMIC_FENCE);
+                self.code.push(0x00);
+            }
+            // Without `atomics` the object cannot be linked into a shared
+            // memory (`-shared-mem`): one thread, plain accesses.
             InstData::AtomicLoad { ty, addr, .. } => {
                 let res = self.func.first_result(inst);
                 self.emit_load(ty, MemFlags::ALIGNED, addr, 0, res)?;
@@ -3253,8 +3678,12 @@ impl<'a> LowerCx<'a> {
             InstData::Fence { .. } => {
                 // Single-threaded wasm32: memory fence is a no-op.
             }
-            // Stack-slot lifetime markers have no runtime effect.
+            // Slots keep their own linear-memory range: nothing to do.
             InstData::Lifetime { .. } => {}
+            // What the pad reads of its exception was written where the
+            // `try_table` of its invoking call landed
+            // ([`LowerCx::emit_invoking_call`]).
+            InstData::LandingPad if self.has_pads => {}
             InstData::LandingPad => {
                 let res = self.slot(self.func.first_result(inst));
                 self.emit_i32_const(0);
@@ -3309,8 +3738,16 @@ impl<'a> LowerCx<'a> {
                     | VecShape::I32x8
                     | VecShape::I64x4
                     | VecShape::F32x8
-                    | VecShape::F64x4 => {
-                        return Err(CodegenError::Unsupported("256-bit vectors (v256) are not supported on wasm32".into()));
+                    | VecShape::F64x4
+                    | VecShape::I8x64
+                    | VecShape::I16x32
+                    | VecShape::I32x16
+                    | VecShape::I64x8
+                    | VecShape::F32x16
+                    | VecShape::F64x8 => {
+                        return Err(CodegenError::Unsupported(
+                            "256-bit and 512-bit vectors (v256, v512) are not supported on wasm32".into(),
+                        ));
                     }
                 };
                 self.emit_fd(subop);
@@ -3331,8 +3768,16 @@ impl<'a> LowerCx<'a> {
                     | VecShape::I32x8
                     | VecShape::I64x4
                     | VecShape::F32x8
-                    | VecShape::F64x4 => {
-                        return Err(CodegenError::Unsupported("256-bit vectors (v256) are not supported on wasm32".into()));
+                    | VecShape::F64x4
+                    | VecShape::I8x64
+                    | VecShape::I16x32
+                    | VecShape::I32x16
+                    | VecShape::I64x8
+                    | VecShape::F32x16
+                    | VecShape::F64x8 => {
+                        return Err(CodegenError::Unsupported(
+                            "256-bit and 512-bit vectors (v256, v512) are not supported on wasm32".into(),
+                        ));
                     }
                 };
                 self.emit_fd(subop);
@@ -3355,8 +3800,16 @@ impl<'a> LowerCx<'a> {
                     | VecShape::I32x8
                     | VecShape::I64x4
                     | VecShape::F32x8
-                    | VecShape::F64x4 => {
-                        return Err(CodegenError::Unsupported("256-bit vectors (v256) are not supported on wasm32".into()));
+                    | VecShape::F64x4
+                    | VecShape::I8x64
+                    | VecShape::I16x32
+                    | VecShape::I32x16
+                    | VecShape::I64x8
+                    | VecShape::F32x16
+                    | VecShape::F64x8 => {
+                        return Err(CodegenError::Unsupported(
+                            "256-bit and 512-bit vectors (v256, v512) are not supported on wasm32".into(),
+                        ));
                     }
                 };
                 self.emit_fd(subop);
@@ -3425,8 +3878,16 @@ impl<'a> LowerCx<'a> {
                     | VecShape::I32x8
                     | VecShape::I64x4
                     | VecShape::F32x8
-                    | VecShape::F64x4 => {
-                        return Err(CodegenError::Unsupported("256-bit vectors (v256) are not supported on wasm32".into()));
+                    | VecShape::F64x4
+                    | VecShape::I8x64
+                    | VecShape::I16x32
+                    | VecShape::I32x16
+                    | VecShape::I64x8
+                    | VecShape::F32x16
+                    | VecShape::F64x8 => {
+                        return Err(CodegenError::Unsupported(
+                            "256-bit and 512-bit vectors (v256, v512) are not supported on wasm32".into(),
+                        ));
                     }
                 };
                 self.emit_fd(subop);
@@ -3698,8 +4159,48 @@ impl<'a> LowerCx<'a> {
         }
     }
 
+    /// Is `data` reached through `__tls_base`: a thread-local of a module
+    /// with `atomics`, which every thread has its own copy of?
+    fn is_thread_local(&self, data: forge_ir::DataId) -> bool {
+        self.atomics && self.decls.data(data).kind == forge_ir::DataKind::ThreadLocal
+    }
+
+    /// Pushes the address of the thread-local `data` plus `offset`.
+    ///
+    /// With `atomics` it is `__tls_base` (the running thread's block) plus
+    /// the offset of `data` in the block, which the linker writes
+    /// (`R_WASM_MEMORY_ADDR_TLS_SLEB`): LLVM's local-exec sequence. Without
+    /// it there is one thread, and the thread-local is plain data.
+    fn emit_tls_addr(&mut self, data: forge_ir::DataId, offset: i32) {
+        if !self.atomics {
+            return self.emit_symbol_addr(Symbol::Data(data), offset);
+        }
+        self.emit_op(op::GLOBAL_GET);
+        let global_off = self.code.len() as u32;
+        uleb32_padded5(&mut self.code, 0);
+        self.relocs.push(Reloc {
+            offset: global_off,
+            kind: RelocKind::WasmGlobalIndexLeb,
+            target: RelocTarget::WasmTlsBase,
+            addend: 0,
+        });
+        self.emit_op(op::I32_CONST);
+        let rel_off = self.code.len() as u32;
+        sleb32_padded5(&mut self.code, 0);
+        self.relocs.push(Reloc {
+            offset: rel_off,
+            kind: RelocKind::WasmMemoryAddrTlsSleb,
+            target: RelocTarget::Data(data),
+            addend: i64::from(offset),
+        });
+        self.emit_op(op::I32_ADD);
+    }
+
     fn emit_symbol_addr(&mut self, sym: Symbol, offset: i32) {
         match sym {
+            // The address of a thread-local is never a link-time constant
+            // in a threaded module, however the IR names it.
+            Symbol::Data(data_id) if self.is_thread_local(data_id) => self.emit_tls_addr(data_id, offset),
             Symbol::Data(data_id) => {
                 self.emit_op(op::I32_CONST);
                 let rel_off = self.code.len() as u32;
@@ -3760,7 +4261,7 @@ impl<'a> LowerCx<'a> {
                     return 0;
                 }
                 InstData::TlsAddr { data } => {
-                    self.emit_symbol_addr(Symbol::Data(data), offset);
+                    self.emit_tls_addr(data, offset);
                     return 0;
                 }
                 _ => {}
@@ -3806,6 +4307,7 @@ impl<'a> LowerCx<'a> {
             Type::I64 | Type::F64 | Type::I128 => 3,
             Type::V128 => 4,
             Type::V256 => 5,
+            Type::V512 => 6,
         }
     }
 
@@ -3863,7 +4365,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_fd(op::FD_V128_LOAD);
                 self.emit_memarg(align, off);
             }
-            Type::V256 => return Err(CodegenError::Unsupported("v256 load on wasm32".into())),
+            Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} load on wasm32"))),
             Type::F16 | Type::I128 => unreachable!(),
         }
         self.emit_local_set(dst.lo);
@@ -3939,7 +4441,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_fd(op::FD_V128_STORE);
                 self.emit_memarg(align, off);
             }
-            Type::V256 => return Err(CodegenError::Unsupported("v256 store on wasm32".into())),
+            Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} store on wasm32"))),
             Type::F16 | Type::I128 => unreachable!(),
         }
         Ok(())
@@ -3989,7 +4491,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_memarg(align, off);
             }
             Type::F16 => return Err(CodegenError::Unsupported("f16 load on wasm32".into())),
-            Type::V256 => return Err(CodegenError::Unsupported("v256 load on wasm32".into())),
+            Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} load on wasm32"))),
             Type::I128 => unreachable!(),
         }
         self.emit_local_set(dst.lo);
@@ -4046,7 +4548,7 @@ impl<'a> LowerCx<'a> {
                 self.emit_memarg(align, off);
             }
             Type::F16 => return Err(CodegenError::Unsupported("f16 store on wasm32".into())),
-            Type::V256 => return Err(CodegenError::Unsupported("v256 store on wasm32".into())),
+            Type::V256 | Type::V512 => return Err(CodegenError::Unsupported(format!("{ty} store on wasm32"))),
             Type::I128 => unreachable!(),
         }
         Ok(())
@@ -4203,6 +4705,642 @@ impl<'a> LowerCx<'a> {
                 self.emit_local_set(dst.lo);
             } else {
                 self.emit_op(op::DROP);
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ unwinding
+
+    /// The `exnref` local of an exception pointer that has one.
+    #[inline]
+    fn shadow_of(&self, v: Value) -> Option<u32> {
+        self.exn_shadow.get(self.func.resolve(v).index()).copied().filter(|&local| local != u32::MAX)
+    }
+
+    /// The exception `inst` resumes unwinding with, when it is the call of
+    /// `_Unwind_Resume` that ends a cleanup.
+    fn unwind_resume(&self, inst: Inst) -> Option<Value> {
+        if !self.decls.unwind {
+            return None;
+        }
+        let InstData::Call { callee, args } = *self.func.inst(inst) else { return None };
+        let decl = self.decls.func(callee);
+        let args = self.func.list(args);
+        (decl.linkage == forge_ir::Linkage::Import && decl.name == UNWIND_RESUME && args.len() == 1).then(|| args[0])
+    }
+
+    /// The exception `inst` catches, when it is the `__forge_wasm_catch`
+    /// pseudo-op ([`WasmIntrinsicKind::Catch`]).
+    fn caught_exception(&self, inst: Inst) -> Option<Value> {
+        let InstData::Call { callee, args } = *self.func.inst(inst) else { return None };
+        let decl = self.decls.func(callee);
+        let args = self.func.list(args);
+        (decl.linkage == forge_ir::Linkage::Import
+            && args.len() == 1
+            && forge_ir::wasm_intrinsic::lookup(&decl.name).is_some_and(|i| i.kind == WasmIntrinsicKind::Catch))
+        .then(|| args[0])
+    }
+
+    /// Lowers the unwind edges of a function that has some: checks their
+    /// form, marks the invoking calls and decides what each landing pad
+    /// receives ([`PadClass`]).
+    ///
+    /// A pad is told by the uses of its `landingpad` result, followed
+    /// through the block parameters that carry it, and not by the `catch`
+    /// flag of its `invoke`: the inliner sets that flag on the cleanups of
+    /// a body it inlines under a catching call. A value that reaches
+    /// `_Unwind_Resume` is thrown again, and so may one that reaches the
+    /// `__forge_wasm_catch` pseudo-op, so an `exnref` local follows it
+    /// from parameter to parameter; any other use reads the address of the
+    /// exception.
+    fn plan_unwind(&mut self) -> Result<(), CodegenError> {
+        let f = self.func;
+        let invalid = |what: String| CodegenError::Invalid(format!("{}: {what}", f.name));
+        let mut in_edges = vec![0u32; f.blocks.len()];
+        for &b in &f.layout {
+            if let Some(term) = f.terminator(b) {
+                f.for_each_dest(term, |bc| in_edges[bc.block.index()] += 1);
+            }
+        }
+        self.invoking = vec![false; f.insts.len()];
+        self.pads = vec![None; f.blocks.len()];
+        // Parameter <- argument, over every edge.
+        let mut edges: Vec<(Value, Value)> = Vec::new();
+        // Value index -> read as an address, thrown again.
+        let mut pointer = vec![false; f.values.len()];
+        let mut resumed = vec![false; f.values.len()];
+        let mut landing: Vec<(Block, Value)> = Vec::new();
+        for &b in &f.layout {
+            let insts = f.block_insts(b);
+            for &i in insts {
+                match *f.inst(i) {
+                    InstData::Jump { .. } | InstData::Invoke { .. } | InstData::Trap { .. } => {}
+                    InstData::Brif { cond, .. } => pointer[f.resolve(cond).index()] = true,
+                    InstData::Switch { arg, .. } => pointer[f.resolve(arg).index()] = true,
+                    _ => match self.unwind_resume(i).or_else(|| self.caught_exception(i)) {
+                        Some(exception) => resumed[f.resolve(exception).index()] = true,
+                        None => f.for_each_arg(i, |v| pointer[f.resolve(v).index()] = true),
+                    },
+                }
+            }
+            let Some(&term) = insts.last() else { continue };
+            f.for_each_dest(term, |bc| {
+                for (&arg, &param) in f.list(bc.args).iter().zip(f.block_params(bc.block)) {
+                    edges.push((f.resolve(param), f.resolve(arg)));
+                }
+            });
+            let InstData::Invoke { unwind, .. } = *f.inst(term) else { continue };
+            let pad = unwind.block;
+            let call = insts.len().checked_sub(2).map(|k| insts[k]).filter(|&i| f.inst(i).is_call());
+            let Some(call) = call else {
+                return Err(invalid(format!("the `invoke` of {b} does not follow its invoking call")));
+            };
+            if !unwind.args.is_empty() || !f.block_params(pad).is_empty() || in_edges[pad.index()] != 1 {
+                return Err(invalid(format!("the landing pad {pad} is not entered by one unwind edge without arguments")));
+            }
+            self.invoking[call.index()] = true;
+            let result = f.block_insts(pad).iter().find(|&&i| matches!(*f.inst(i), InstData::LandingPad)).map(|&i| f.first_result(i));
+            self.pads[pad.index()] = Some((PadClass::Opaque, result));
+            if let Some(result) = result {
+                landing.push((pad, result));
+            }
+        }
+        if landing.is_empty() {
+            return Ok(());
+        }
+        // What an argument is read as, its parameters are too: to a fixed
+        // point, from the parameters back to what feeds them.
+        loop {
+            let mut changed = false;
+            for &(param, arg) in &edges {
+                for flags in [&mut pointer, &mut resumed] {
+                    if flags[param.index()] && !flags[arg.index()] {
+                        flags[arg.index()] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // The values an exception pointer flows into.
+        let mut derived = vec![false; f.values.len()];
+        for &(_, result) in &landing {
+            derived[result.index()] = true;
+        }
+        loop {
+            let mut changed = false;
+            for &(param, arg) in &edges {
+                if derived[arg.index()] && !derived[param.index()] {
+                    derived[param.index()] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for &(pad, result) in &landing {
+            let class = match (resumed[result.index()], pointer[result.index()]) {
+                (false, false) => PadClass::Opaque,
+                (true, false) => PadClass::Rethrow,
+                (false, true) => PadClass::Pointer,
+                (true, true) => PadClass::Both,
+            };
+            self.pads[pad.index()] = Some((class, Some(result)));
+        }
+        if (0..f.values.len()).any(|v| derived[v] && resumed[v]) {
+            self.exn_shadow = vec![u32::MAX; f.values.len()];
+            for v in 0..f.values.len() {
+                if derived[v] && resumed[v] {
+                    self.exn_shadow[v] = self.alloc_local(ValType::ExnRef);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `block` with one result.
+    fn emit_typed_block(&mut self, result: ValType) {
+        self.emit_ctl(Ctl::Block);
+        self.emit_op(op::BLOCK);
+        self.code.push(result as u8);
+        self.labels.push(Label::Anon);
+    }
+
+    /// The index of the `__cpp_exception` tag, for the linker to fill in.
+    fn emit_tag_index(&mut self) {
+        let offset = self.code.len() as u32;
+        uleb32_padded5(&mut self.code, 0);
+        self.relocs.push(Reloc { offset, kind: RelocKind::WasmTagIndexLeb, target: RelocTarget::WasmCppException, addend: 0 });
+    }
+
+    /// `try_table` without a result and with these catch clauses: each a
+    /// kind of [`catch`] and the label it branches to, counted from outside
+    /// the `try_table`. The two kinds that name a tag name
+    /// `__cpp_exception`. Each clause is an edge out of the body
+    /// ([`Ctl::Catch`]), recorded here and by [`LowerCx::emit_catch_edges`].
+    fn emit_try_table(&mut self, clauses: &[(u8, u32)]) {
+        self.features_used.insert(WasmFeatures::EXCEPTION_HANDLING);
+        self.emit_ctl(Ctl::Block);
+        self.emit_op(op::TRY_TABLE);
+        self.code.push(op::BLOCK_VOID);
+        uleb32(&mut self.code, clauses.len() as u32);
+        for &(kind, label) in clauses {
+            self.code.push(kind);
+            if matches!(kind, catch::CATCH | catch::CATCH_REF) {
+                self.emit_tag_index();
+            }
+            uleb32(&mut self.code, label);
+        }
+        self.labels.push(Label::Anon);
+        self.emit_catch_edges(clauses);
+    }
+
+    /// The edges of the clauses of the `try_table` being emitted, from
+    /// this point of its body.
+    fn emit_catch_edges(&mut self, clauses: &[(u8, u32)]) {
+        for &(_, label) in clauses {
+            self.emit_ctl(Ctl::Catch(label + 1));
+        }
+    }
+
+    /// Whether reading `v` now would emit a call: the pending result of a
+    /// call, or of an instruction that reads one.
+    fn pending_call(&self, v: Value, depth: u32) -> bool {
+        let f = self.func;
+        let local = self.value_locals[f.resolve(v).index()].lo;
+        let Some(&LocalSrc::Pending(inst)) = self.local_src.get(local as usize) else { return false };
+        if f.inst(inst).is_call() || depth > MAX_DEFER_DEPTH {
+            return true;
+        }
+        let mut found = false;
+        for_each_lowered_arg(f, inst, |a| found |= self.pending_call(a, depth + 1));
+        found
+    }
+
+    /// Throws again the exception whose address is `exception`
+    /// (`_Unwind_Resume`): the `exnref` that came with it, unchanged. An
+    /// address no `exnref` follows is thrown as a new `__cpp_exception`.
+    fn emit_resume(&mut self, exception: Value) {
+        self.features_used.insert(WasmFeatures::EXCEPTION_HANDLING);
+        match self.shadow_of(exception) {
+            Some(shadow) => {
+                self.emit_local_get(shadow);
+                self.emit_exit(op::THROW_REF);
+            }
+            None => {
+                self.emit_local_get(self.slot(exception).lo);
+                self.emit_exit(op::THROW);
+                self.emit_tag_index();
+            }
+        }
+    }
+
+    /// Emits the invoking call of `b` and the entry of its landing pad
+    /// `pad`, in the shape LLVM gives them:
+    ///
+    /// ```text
+    /// block                         ;; left when the call returns
+    ///   block (result exnref)       ;; or i32, or nothing
+    ///     try_table (catch_all_ref 0)
+    ///       <the invoking call>
+    ///       br 2
+    ///     end
+    ///     unreachable
+    ///   end
+    ///   local.set $exception
+    ///   <restore __stack_pointer>
+    ///   ;; the caller emits the pad here, then the `end`
+    /// ```
+    ///
+    /// Only the invoking call runs inside the `try_table`: no other call of
+    /// the block unwinds to this pad.
+    fn emit_invoking_call(&mut self, b: Block, pad: Block) -> Result<(), CodegenError> {
+        let f = self.func;
+        let insts = f.block_insts(b);
+        let call = insts[insts.len() - 2];
+        debug_assert!(self.invoking[call.index()], "{b} ends in an `invoke` without its invoking call");
+        let (class, result) = self.pads[pad.index()].expect("the destination of an unwind edge is a landing pad");
+        // A call still to be emitted where the invoking call reads its
+        // result would run inside the `try_table` too.
+        let mut args: SmallVec<[Value; 8]> = SmallVec::new();
+        f.for_each_arg(call, |v| args.push(v));
+        for v in args {
+            if self.pending_call(v, 0) {
+                self.force_pending(v);
+            }
+        }
+        self.emit_block(Label::Anon);
+        let clause = match class {
+            PadClass::Opaque => {
+                self.emit_block(Label::Anon);
+                catch::CATCH_ALL
+            }
+            PadClass::Rethrow | PadClass::Both => {
+                self.emit_typed_block(ValType::ExnRef);
+                catch::CATCH_ALL_REF
+            }
+            PadClass::Pointer => {
+                self.emit_typed_block(ValType::I32);
+                catch::CATCH
+            }
+        };
+        let clauses = [(clause, 0)];
+        self.emit_try_table(&clauses);
+        self.emit_inst(call)?;
+        self.debug_assert_no_pending_multi_use(b);
+        self.emit_catch_edges(&clauses);
+        self.emit_br(2);
+        self.emit_end();
+        self.emit_exit(op::UNREACHABLE);
+        self.emit_end();
+        match (class, result) {
+            (PadClass::Opaque, _) | (_, None) => {}
+            (PadClass::Pointer, Some(result)) => self.emit_local_set(self.slot(result).lo),
+            (PadClass::Rethrow, Some(result)) => {
+                let shadow = self.shadow_of(result).expect("an exception thrown again has an `exnref` local");
+                self.emit_local_set(shadow);
+            }
+            (PadClass::Both, Some(result)) => {
+                let shadow = self.shadow_of(result).expect("an exception thrown again has an `exnref` local");
+                self.emit_local_set(shadow);
+                self.emit_exception_address(shadow, self.slot(result).lo);
+            }
+        }
+        // The callee that threw never ran its epilogue.
+        let sp = self.sp_base.expect("a function with landing pads keeps its stack pointer");
+        self.emit_local_get(sp);
+        self.emit_global_set_sp();
+        Ok(())
+    }
+
+    /// Sets `dst` to the address of the `_Unwind_Exception` the `exnref`
+    /// local `exn` holds: thrown again inside a `try_table` that catches it
+    /// right back with its value. An exception of another tag (the
+    /// embedder's) has no address to give the pad: nothing catches it here
+    /// and it goes on, as it passes LLVM's `catch` of the tag, to the pad
+    /// of the invoking call this is emitted for (a `__forge_wasm_catch`
+    /// that unwinds to the cleanup around it) or out of the function.
+    ///
+    /// ```text
+    /// block (result i32)
+    ///   try_table (catch $__cpp_exception 0)
+    ///     local.get $exn  throw_ref
+    ///   end
+    ///   unreachable
+    /// end
+    /// local.set $dst
+    /// ```
+    fn emit_exception_address(&mut self, exn: u32, dst: u32) {
+        self.emit_typed_block(ValType::I32);
+        self.emit_try_table(&[(catch::CATCH, 0)]);
+        self.emit_local_get(exn);
+        self.emit_exit(op::THROW_REF);
+        self.emit_end();
+        self.emit_exit(op::UNREACHABLE);
+        self.emit_end();
+        self.emit_local_set(dst);
+    }
+
+    // ------------------------------------------------------------------ tail calls
+
+    /// Whether `inst` calls the `__forge_wasm_musttail` marker.
+    fn is_musttail_marker(&self, inst: Inst) -> bool {
+        let InstData::Call { callee, .. } = *self.func.inst(inst) else { return false };
+        let d = self.decls.func(callee);
+        d.linkage == forge_ir::Linkage::Import
+            && forge_ir::wasm_intrinsic::lookup(&d.name).is_some_and(|i| i.kind == WasmIntrinsicKind::MustTail)
+    }
+
+    /// Whether `call`, the last instruction of `b` before its terminator,
+    /// is followed by the `return` of exactly its results: the terminator
+    /// is that `return`, or a jump to a block that only returns what the
+    /// jump passes it.
+    fn returns_results_of(&self, b: Block, call: Inst) -> bool {
+        let f = self.func;
+        let insts = f.block_insts(b);
+        let n = insts.len();
+        if n < 2 || insts[n - 2] != call {
+            return false;
+        }
+        let results: SmallVec<[Value; 4]> = f.inst_results(call).collect();
+        if results.iter().any(|&r| f.resolve(r) != r) {
+            return false;
+        }
+        let same = |vals: &[Value]| vals.len() == results.len() && vals.iter().zip(&results).all(|(&v, &r)| f.resolve(v) == r);
+        match *f.inst(insts[n - 1]) {
+            InstData::Return { args } => same(f.list(args)),
+            InstData::Jump { ref dest } => {
+                let &[ret] = f.block_insts(dest.block) else { return false };
+                let InstData::Return { args } = *f.inst(ret) else { return false };
+                let params = f.block_params(dest.block);
+                let passed = f.list(dest.args);
+                if params.len() != passed.len() {
+                    return false;
+                }
+                let returned: Option<SmallVec<[Value; 4]>> = f
+                    .list(args)
+                    .iter()
+                    .map(|&v| {
+                        let v = f.resolve(v);
+                        params.iter().position(|&p| p == v).map(|k| passed[k])
+                    })
+                    .collect();
+                returned.is_some_and(|r| same(&r))
+            }
+            _ => false,
+        }
+    }
+
+    /// How a call of `sig` (of the function `direct`, when one is named)
+    /// can replace this function's frame, or why it cannot:
+    /// `return_call` hands the callee's results to the caller's caller, so
+    /// both must return the same way.
+    ///
+    /// | caller | callee | |
+    /// |---|---|---|
+    /// | result | result, same types | `return_call` |
+    /// | sret | sret, same types | the caller's sret pointer, `return_call` |
+    /// | operand stack | operand stack, same types | `return_call` |
+    /// | sret | operand stack | the callee's sret thunk, by its table slot |
+    /// | operand stack | sret | not a tail call |
+    /// | any | C-variadic | not a tail call (the arguments are in the frame) |
+    fn tail_target(&self, sig: &Signature, direct: Option<forge_ir::FuncId>, callee: Option<Value>) -> Result<TailTarget, String> {
+        if sig.variadic_from.is_some() || self.wasm_sig.variadic_from.is_some() {
+            return Err("a C-variadic function keeps its arguments in the frame of its caller".into());
+        }
+        check_byval(sig).map_err(|e| e.to_string())?;
+        let mine = &self.func.sig.returns;
+        let narrow = |ty: Type| matches!(ty, Type::I8 | Type::I16);
+        if sig.returns.len() != mine.len()
+            || sig.returns.iter().zip(mine).any(|(c, m)| c.ty != m.ty || (narrow(m.ty) && m.ext != ArgExt::None && m.ext != c.ext))
+        {
+            return Err("the callee does not return what the caller returns".into());
+        }
+        let wsig = match direct {
+            Some(id) => lower_decl_sig(self.decls.func(id)),
+            None => lower_sig(sig),
+        }
+        .map_err(|e| e.to_string())?;
+        match (self.wasm_sig.sret.is_some(), wsig.sret.is_some()) {
+            (true, false) => match direct {
+                Some(id) => Ok(TailTarget::Table(id)),
+                None => Err("the callee does not return what the caller returns".into()),
+            },
+            (false, true) => {
+                Err("the caller returns its results on the operand stack and the callee through a hidden pointer".into())
+            }
+            _ if wsig.wasm_type.results != self.wasm_sig.wasm_type.results => {
+                Err("the callee does not return what the caller returns".into())
+            }
+            _ => match (direct, callee) {
+                (Some(id), _) => Ok(TailTarget::Direct(id)),
+                (None, Some(v)) => Ok(TailTarget::Indirect(v)),
+                (None, None) => Err("the call names no callee".into()),
+            },
+        }
+    }
+
+    /// Finds the calls that leave the function as `return_call` /
+    /// `return_call_indirect`: a call immediately followed by the `return`
+    /// of exactly its results ([`LowerCx::returns_results_of`]) whose
+    /// callee returns the way this function does
+    /// ([`LowerCx::tail_target`]).
+    ///
+    /// * Guaranteed: an indirect call of the result of a
+    ///   `__forge_wasm_musttail` marker (Rust's `become`). It is taken
+    ///   whatever the frame, which the `return_call` frees first, and
+    ///   whatever the module's features (the frontend only emits the marker
+    ///   where `tail-call` is enabled). A marker whose call is not one is an
+    ///   error: the stack would grow where the program was told it does not.
+    /// * Opportunistic: any other call in tail position, with `tail-call`
+    ///   enabled, kept only by a function without a frame
+    ///   ([`LowerCx::drop_unguaranteed_tail_calls`]): nothing of the caller
+    ///   is then left for the callee to point into, and `__stack_pointer` is
+    ///   what it was at entry. Never an import by its WebAssembly name or a
+    ///   `__forge_*` pseudo-op.
+    ///
+    /// A block that ends in an `invoke` is never one (its call is not
+    /// followed by a `return`), so no `return_call` is inside what catches.
+    fn plan_tail_calls(&mut self) -> Result<(), CodegenError> {
+        let f = self.func;
+        let opportunistic = self.decls.wasm_features.contains(WasmFeatures::TAIL_CALL);
+        let has_marker = self.decls.func_by_name(forge_ir::wasm_intrinsic::MUSTTAIL).is_some();
+        if !opportunistic && !has_marker {
+            return Ok(());
+        }
+        self.tail_calls = vec![None; f.blocks.len()];
+        self.tail_role = vec![TailRole::None; f.insts.len()];
+        let refused = |why: String| CodegenError::Unsupported(format!("{}: guaranteed tail call could not be honored: {why}", f.name));
+
+        // Marker result -> its marker, and how its result is read.
+        let mut marker_of: Vec<Option<Inst>> = Vec::new();
+        let mut markers: SmallVec<[(Block, Inst); 4]> = SmallVec::new();
+        if has_marker {
+            for &b in &f.layout {
+                for &i in f.block_insts(b) {
+                    if !self.is_musttail_marker(i) {
+                        continue;
+                    }
+                    let InstData::Call { args, .. } = *f.inst(i) else { unreachable!() };
+                    let ptr = |v: Value| f.value_type(v) == Type::I32;
+                    if f.num_results(i) != 1 || !ptr(f.first_result(i)) || f.list(args).len() != 1 || !ptr(f.list(args)[0]) {
+                        return Err(CodegenError::Invalid(format!("{}: `{}` is `(ptr) -> ptr`", f.name, forge_ir::wasm_intrinsic::MUSTTAIL)));
+                    }
+                    if marker_of.is_empty() {
+                        marker_of = vec![None; f.values.len()];
+                    }
+                    marker_of[f.first_result(i).index()] = Some(i);
+                    markers.push((b, i));
+                }
+            }
+        }
+        // Marker -> (uses of its result, the call that reads it as its callee).
+        let mut reads: rustc_hash::FxHashMap<Inst, (u32, Option<Inst>)> = rustc_hash::FxHashMap::default();
+        if !markers.is_empty() {
+            for (_, i) in f.layout_insts() {
+                let callee = match *f.inst(i) {
+                    InstData::CallIndirect { callee, .. } => Some(f.resolve(callee)),
+                    _ => None,
+                };
+                f.for_each_arg(i, |v| {
+                    let v = f.resolve(v);
+                    if let Some(m) = marker_of[v.index()] {
+                        let e = reads.entry(m).or_insert((0, None));
+                        e.0 += 1;
+                        if callee == Some(v) {
+                            e.1 = Some(i);
+                        }
+                    }
+                });
+            }
+        }
+        for &(b, m) in &markers {
+            let (uses, call) = reads.get(&m).copied().unwrap_or((0, None));
+            if uses == 0 {
+                // It marks no call.
+                self.tail_role[m.index()] = TailRole::MarkerCopy;
+                continue;
+            }
+            let Some(call) = call.filter(|_| uses == 1) else {
+                return Err(refused("the callee's address is read by more than its call".into()));
+            };
+            let InstData::CallIndirect { sig, .. } = *f.inst(call) else { unreachable!() };
+            if !self.returns_results_of(b, call) {
+                return Err(refused("the call is not followed by the return of its results".into()));
+            }
+            let InstData::Call { args, .. } = *f.inst(m) else { unreachable!() };
+            let addr = f.resolve(f.list(args)[0]);
+            let sig = &f.sigs[sig.index()];
+            // The function the address names, called as it is declared.
+            let named = match f.value_inst_data(addr) {
+                Some(&InstData::SymbolAddr { sym: Symbol::Func(id), offset: 0 }) => Some(id),
+                _ => None,
+            };
+            if named.is_some_and(|id| {
+                let d = self.decls.func(id);
+                d.linkage == forge_ir::Linkage::Import && d.name.starts_with("__forge_")
+            }) {
+                return Err(refused("the callee is a backend pseudo-op".into()));
+            }
+            let direct = named.filter(|&id| self.decls.func(id).sig == *sig);
+            let target = self.tail_target(sig, direct, Some(f.first_result(m))).map_err(refused)?;
+            self.tail_role[m.index()] = if matches!(target, TailTarget::Indirect(_)) { TailRole::MarkerCopy } else { TailRole::Marker };
+            self.tail_role[call.index()] = TailRole::Call;
+            self.tail_calls[b.index()] = Some(TailCall { call, target, guaranteed: true });
+        }
+        if !opportunistic {
+            return Ok(());
+        }
+        for &b in &f.layout {
+            let insts = f.block_insts(b);
+            if insts.len() < 2 || self.tail_calls[b.index()].is_some() {
+                continue;
+            }
+            let call = insts[insts.len() - 2];
+            let target = match *f.inst(call) {
+                InstData::Call { callee, .. } => {
+                    let d = self.decls.func(callee);
+                    if d.wasm_import.is_some() || d.name.starts_with("__forge_") {
+                        continue;
+                    }
+                    self.tail_target(&d.sig, Some(callee), None)
+                }
+                InstData::CallIndirect { sig, callee, .. } => self.tail_target(&f.sigs[sig.index()], None, Some(callee)),
+                _ => continue,
+            };
+            if let Ok(target) = target
+                && self.returns_results_of(b, call)
+            {
+                self.tail_role[call.index()] = TailRole::Call;
+                self.tail_calls[b.index()] = Some(TailCall { call, target, guaranteed: false });
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes plain calls again of the tail calls no marker guarantees (the
+    /// function has a frame) and says whether there was one.
+    fn drop_unguaranteed_tail_calls(&mut self) -> bool {
+        let mut dropped = false;
+        for t in &mut self.tail_calls {
+            if let Some(tail) = *t
+                && !tail.guaranteed
+            {
+                self.tail_role[tail.call.index()] = TailRole::None;
+                *t = None;
+                dropped = true;
+            }
+        }
+        dropped
+    }
+
+    /// Ends `b` with its tail call: the caller's sret pointer (when it has
+    /// one), the arguments, then the frame is freed (the arguments wait on
+    /// the operand stack) and `return_call` / `return_call_indirect` leaves.
+    fn emit_tail_call(&mut self, b: Block, tail: TailCall) -> Result<(), CodegenError> {
+        let (sig, args) = match *self.func.inst(tail.call) {
+            InstData::Call { callee, args } => (self.decls.func(callee).sig.clone(), args),
+            InstData::CallIndirect { sig, args, .. } => (self.func.sigs[sig.index()].clone(), args),
+            _ => unreachable!("tail call of a non-call"),
+        };
+        let args: SmallVec<[Value; 8]> = self.func.list(args).iter().copied().collect();
+        if let Some(sret) = self.sret_local {
+            self.emit_local_get(sret);
+        }
+        for (&v, p) in args.iter().zip(&sig.params) {
+            self.push_abi_arg(v, p.ty, p.ext);
+        }
+        match tail.target {
+            TailTarget::Direct(_) => {}
+            TailTarget::Table(id) => self.emit_symbol_addr(Symbol::Func(id), 0),
+            TailTarget::Indirect(callee) => self.emit_local_get(self.slot(callee).lo),
+        }
+        if self.frame_live(b) {
+            self.emit_epilogue();
+        }
+        self.features_used.insert(WasmFeatures::TAIL_CALL);
+        self.emit_ctl(Ctl::Exit);
+        match tail.target {
+            TailTarget::Direct(callee) => {
+                self.emit_op(op::RETURN_CALL);
+                let offset = self.code.len() as u32;
+                uleb32_padded5(&mut self.code, 0);
+                self.relocs.push(Reloc { offset, kind: RelocKind::WasmFunctionIndexLeb, target: RelocTarget::Func(callee), addend: 0 });
+            }
+            TailTarget::Table(_) | TailTarget::Indirect(_) => {
+                self.uses_indirect_table = true;
+                let sig_idx = self.intern_indirect_sig(&sig);
+                self.emit_op(op::RETURN_CALL_INDIRECT);
+                let offset = self.code.len() as u32;
+                uleb32_padded5(&mut self.code, 0);
+                self.relocs.push(Reloc { offset, kind: RelocKind::WasmTypeIndexLeb, target: RelocTarget::WasmType(sig_idx), addend: 0 });
+                let offset = self.code.len() as u32;
+                uleb32_padded5(&mut self.code, 0);
+                self.relocs.push(Reloc { offset, kind: RelocKind::WasmTableNumberLeb, target: RelocTarget::WasmIndirectTable, addend: 0 });
             }
         }
         Ok(())
@@ -5178,15 +6316,17 @@ impl<'a> LowerCx<'a> {
             BinaryOp::Fmin | BinaryOp::Fmax => {
                 // IEEE minNum / maxNum (NaN-ignoring, matches Rust `f32::min` / `f64::max`):
                 // select(a, select(b, wasm_min(a, b), a != a), b != b)
-                let (ne_op, mm_op) = match (ty, bop) {
-                    (Type::F32, BinaryOp::Fmin) => (op::F32_NE, op::F32_MIN),
-                    (Type::F32, BinaryOp::Fmax) => (op::F32_NE, op::F32_MAX),
-                    (Type::F64, BinaryOp::Fmin) => (op::F64_NE, op::F64_MIN),
-                    (Type::F64, BinaryOp::Fmax) => (op::F64_NE, op::F64_MAX),
+                let (ne_op, mm_op, sub_op) = match (ty, bop) {
+                    (Type::F32, BinaryOp::Fmin) => (op::F32_NE, op::F32_MIN, op::F32_SUB),
+                    (Type::F32, BinaryOp::Fmax) => (op::F32_NE, op::F32_MAX, op::F32_SUB),
+                    (Type::F64, BinaryOp::Fmin) => (op::F64_NE, op::F64_MIN, op::F64_SUB),
+                    (Type::F64, BinaryOp::Fmax) => (op::F64_NE, op::F64_MAX, op::F64_SUB),
                     _ => return Err(CodegenError::Unsupported(format!("{bop:?} on {ty}"))),
                 };
-                // Outer select: if b != b (b is NaN) -> a (or quiet(a) if a is also NaN, handled via mm_op(a,a)?)
-                // Actually: if both are NaN, `mm_op(a, a)` quiets sNaN; if only b is NaN, `a` is returned unchanged.
+                // The selects prefer the non-NaN operand and keep the first of
+                // two NaNs as it was: subtracting zero quiets it, as the
+                // reference (`float_minmax_bits`) does. Exact for every other
+                // value, and keeps -0.
                 self.emit_local_get(sa.lo);
                 self.emit_local_get(sb.lo);
                 self.emit_local_get(sa.lo);
@@ -5200,6 +6340,12 @@ impl<'a> LowerCx<'a> {
                 self.emit_local_get(sb.lo);
                 self.emit_op(ne_op);
                 self.emit_op(op::SELECT);
+                if ty == Type::F32 {
+                    self.emit_f32_const(0);
+                } else {
+                    self.emit_f64_const(0);
+                }
+                self.emit_op(sub_op);
                 self.emit_local_set(dst.lo);
             }
             BinaryOp::Sqdmulh | BinaryOp::Sqrdmulh | BinaryOp::Swizzle => {
@@ -6289,6 +7435,143 @@ impl<'a> LowerCx<'a> {
         Ok(())
     }
 
+    // ------------------------------------------------------------------ atomics (shared memory: the `atomics` feature)
+
+    /// Which instruction of a family of the threads proposal accesses a
+    /// `ty`, as its distance from the family's `i32` one (the families are
+    /// all laid out alike: `i32`, `i64`, `i32` 8-bit, `i32` 16-bit, then
+    /// the narrow `i64` ones, which Forge does not use), and the log2 of
+    /// the size of the access.
+    ///
+    /// That size is the alignment of the memarg: unlike a plain access, an
+    /// atomic one only validates with its natural alignment, and traps on
+    /// an address that is not a multiple of it.
+    fn atomic_form(ty: Type) -> Result<(u32, u32), CodegenError> {
+        match ty {
+            Type::I32 => Ok((0, 2)),
+            Type::I64 => Ok((1, 3)),
+            Type::I8 => Ok((2, 0)),
+            Type::I16 => Ok((3, 1)),
+            _ => Err(CodegenError::Unsupported(format!(
+                "atomic access of {ty} on wasm32 with `atomics`: only integers of at most 64 bits (`max-atomic-width` is 64)"
+            ))),
+        }
+    }
+
+    /// The instruction `form` ([`Self::atomic_form`]) of the family that
+    /// starts at `family`, at `offset` from the address on the stack.
+    fn emit_atomic_access(&mut self, family: u32, form: (u32, u32), offset: u32) {
+        self.emit_fe(family + form.0);
+        self.emit_memarg(form.1, offset);
+    }
+
+    /// Emits now the deferred instruction whose result `v` is, if it still
+    /// waits for its first read: a lowering that reads `v` inside a `loop`
+    /// must not compute it once per iteration.
+    fn force_pending(&mut self, v: Value) {
+        let local = self.slot(v).lo;
+        if let Some(&LocalSrc::Pending(inst)) = self.local_src.get(local as usize) {
+            self.local_src[local as usize] = LocalSrc::Local;
+            if let Err(e) = self.emit_inst(inst) {
+                self.deferred_err.get_or_insert(e);
+            }
+        }
+    }
+
+    /// `atomic_rmw` on a memory that may be shared.
+    ///
+    /// Exchange, add, sub, and, or and xor are one instruction. Nand and
+    /// the four min/max have none: as LLVM does, load the value, then
+    /// compare-exchange it with the new one until no other thread changed
+    /// it in between.
+    fn emit_shared_atomic_rmw(
+        &mut self,
+        rmw_op: AtomicRmwOp,
+        ty: Type,
+        addr: Value,
+        value: Value,
+        res: Value,
+    ) -> Result<(), CodegenError> {
+        let form = Self::atomic_form(ty)?;
+        let old = self.slot(res).lo;
+        let family = match rmw_op {
+            AtomicRmwOp::Xchg => Some(op::FE_I32_ATOMIC_RMW_XCHG),
+            AtomicRmwOp::Add => Some(op::FE_I32_ATOMIC_RMW_ADD),
+            AtomicRmwOp::Sub => Some(op::FE_I32_ATOMIC_RMW_SUB),
+            AtomicRmwOp::And => Some(op::FE_I32_ATOMIC_RMW_AND),
+            AtomicRmwOp::Or => Some(op::FE_I32_ATOMIC_RMW_OR),
+            AtomicRmwOp::Xor => Some(op::FE_I32_ATOMIC_RMW_XOR),
+            AtomicRmwOp::Nand | AtomicRmwOp::Smin | AtomicRmwOp::Smax | AtomicRmwOp::Umin | AtomicRmwOp::Umax => None,
+        };
+        if let Some(family) = family {
+            let off = self.push_mem_base(addr, 0, ty.bytes(), MemFlags::ALIGNED);
+            self.emit_local_get(self.slot(value).lo);
+            self.emit_atomic_access(family, form, off);
+            self.emit_local_set(old);
+            return Ok(());
+        }
+
+        // old = load
+        // loop {
+        //     seen = cmpxchg(expected: old, replacement: f(old, value))
+        //     changed = seen != old
+        //     old = seen
+        //     br_if 0 (changed)
+        // }
+        // `old` is the result: what the memory held when the exchange
+        // succeeded. It is zero-extended (a narrow load and a narrow
+        // `cmpxchg` both are), so comparing it with `seen` is exact; the
+        // narrow `cmpxchg` wraps its other two operands.
+        let wide = ty == Type::I64;
+        let val = self.slot(value).lo;
+        self.force_pending(value);
+        let base = self.alloc_local(ValType::I32);
+        let seen = self.alloc_local(if wide { ValType::I64 } else { ValType::I32 });
+        let off = self.push_mem_base(addr, 0, ty.bytes(), MemFlags::ALIGNED);
+        self.emit_local_tee(base);
+        self.emit_atomic_access(op::FE_I32_ATOMIC_LOAD, form, off);
+        self.emit_local_set(old);
+        self.emit_loop(Label::AnonLoop);
+        self.emit_local_get(base);
+        self.emit_local_get(old);
+        self.emit_local_get(old);
+        self.emit_local_get(val);
+        match rmw_op {
+            AtomicRmwOp::Nand => {
+                if wide {
+                    self.emit_op(op::I64_AND);
+                    self.emit_i64_const(-1);
+                    self.emit_op(op::I64_XOR);
+                } else {
+                    self.emit_op(op::I32_AND);
+                    self.emit_i32_const(-1);
+                    self.emit_op(op::I32_XOR);
+                }
+            }
+            _ => {
+                // `select` keeps `old` where it already is the minimum
+                // (maximum) of the two.
+                let cc = match rmw_op {
+                    AtomicRmwOp::Smin => IntCC::Slt,
+                    AtomicRmwOp::Smax => IntCC::Sgt,
+                    AtomicRmwOp::Umin => IntCC::Ult,
+                    _ => IntCC::Ugt,
+                };
+                self.push_icmp(cc, res, value)?;
+                self.emit_op(op::SELECT);
+            }
+        }
+        self.emit_atomic_access(op::FE_I32_ATOMIC_RMW_CMPXCHG, form, off);
+        self.emit_local_tee(seen);
+        self.emit_local_get(old);
+        self.emit_op(if wide { op::I64_NE } else { op::I32_NE });
+        self.emit_local_get(seen);
+        self.emit_local_set(old);
+        self.emit_br_if(0);
+        self.emit_end();
+        Ok(())
+    }
+
     // ------------------------------------------------------------------ atomics (single-threaded wasm32)
 
     fn emit_atomic_rmw(
@@ -6527,6 +7810,15 @@ impl<'a> LowerCx<'a> {
             self.emit_local_get(sb.lo);
             self.emit_fd(ne);
             self.emit_fd(op::FD_V128_BITSELECT);
+            // A lane where both operands are NaN keeps `a` as it was: quiet
+            // it, as the reference (`float_minmax_bits`) does. Subtracting
+            // zero is exact for every other value (and keeps -0).
+            self.emit_i32_const(0);
+            self.emit_fd(op::FD_I32X4_SPLAT);
+            self.emit_fd(match shape {
+                VecShape::F32x4 => 229, // f32x4.sub
+                _ => 241,               // f64x2.sub
+            });
             self.emit_local_set(dst.lo);
             return Ok(());
         }
@@ -6667,8 +7959,16 @@ impl<'a> LowerCx<'a> {
             | VecShape::I32x8
             | VecShape::I64x4
             | VecShape::F32x8
-            | VecShape::F64x4 => {
-                return Err(CodegenError::Unsupported("256-bit vectors (v256) are not supported on wasm32".into()));
+            | VecShape::F64x4
+            | VecShape::I8x64
+            | VecShape::I16x32
+            | VecShape::I32x16
+            | VecShape::I64x8
+            | VecShape::F32x16
+            | VecShape::F64x8 => {
+                return Err(CodegenError::Unsupported(
+                    "256-bit and 512-bit vectors (v256, v512) are not supported on wasm32".into(),
+                ));
             }
         };
         let lanes = shape.lanes() as u8;

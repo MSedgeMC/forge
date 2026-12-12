@@ -1,6 +1,8 @@
 // Counts the SIMD128 instructions (0xFD prefix) in a module's code section.
 //
-//   node simd_ops.mjs module.wasm     # prints the count
+//   node simd_ops.mjs module.wasm           # prints the count
+//   node simd_ops.mjs module.wasm relaxed   # prints the count of each relaxed
+//                                           # SIMD instruction, 0x100 to 0x113
 //
 // Walks every function body instruction by instruction (a raw byte search
 // would also find 0xFD inside LEB128 immediates).
@@ -61,6 +63,7 @@ function instr() {
     if (op === 0xfd) {
         simd++;
         const sub = u32();
+        if (sub >= 0x100 && sub <= 0x113) relaxed[sub - 0x100]++;
         if (sub <= 11 || sub === 92 || sub === 93) memarg();
         else if (sub === 12 || sub === 13) p += 16;
         else if (sub >= 21 && sub <= 34) p++;
@@ -77,6 +80,7 @@ function instr() {
 }
 
 let simd = 0;
+const relaxed = new Array(20).fill(0);
 p = 8;
 while (p < bytes.length) {
     const id = bytes[p++];
@@ -93,4 +97,4 @@ while (p < bytes.length) {
     }
     p = end;
 }
-console.log(simd);
+console.log(process.argv[3] === "relaxed" ? relaxed.join(" ") : simd);

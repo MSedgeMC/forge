@@ -9,13 +9,59 @@
 
 use std::io;
 use std::process::{Child, Command, ExitStatus};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
 static BUSY: AtomicBool = AtomicBool::new(false);
+
+/// How many process groups may run at once (one per parallel
+/// `forge test --fast` job), kept for a second interrupt to end.
+#[cfg(unix)]
+const RUNNING_GROUPS: usize = 128;
+
+/// The process groups running now, by leader id (0: free). A slot is taken
+/// when a group starts and freed just before its leader is reaped, while
+/// the id is still the group's.
+#[cfg(unix)]
+static RUNNING: [AtomicI32; RUNNING_GROUPS] = [const { AtomicI32::new(0) }; RUNNING_GROUPS];
+
+/// Notes that the group `pid` leads runs, for [`end_groups`].
+#[cfg(unix)]
+fn keep_group(pid: i32) {
+    for slot in &RUNNING {
+        if slot.compare_exchange(0, pid, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            return;
+        }
+    }
+}
+
+/// The group `pid` led is about to be reaped: nothing signals it again.
+#[cfg(unix)]
+fn release_group(pid: i32) {
+    for slot in &RUNNING {
+        let _ = slot.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+/// Ends every running group with SIGKILL. For a second interrupt, which
+/// ends this process: nothing else would stop them afterwards.
+#[cfg(unix)]
+fn end_groups() {
+    for slot in &RUNNING {
+        let pid = slot.load(Ordering::SeqCst);
+        // (Not init's group, which is every process's, nor our own: see
+        // `Group::id`.)
+        // SAFETY: `getpgrp` only reads.
+        if pid > 1 && pid != unsafe { libc::getpgrp() } {
+            // SAFETY: a group of one of our children, which is not reaped
+            // while its id is in `RUNNING`.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+    }
+}
 
 /// Makes `cmd` the leader of a new process group (Unix).
 fn own_group(cmd: &mut Command) {
@@ -27,18 +73,27 @@ fn own_group(cmd: &mut Command) {
 
 /// From now on SIGINT and SIGTERM only raise [`interrupted`] while
 /// [`set_busy`] is on, so that the caller stops its children first. They
-/// end the process as usual otherwise, and the second one always does.
+/// end the process as usual otherwise, and the second one always does:
+/// it ends what still runs (see [`end_groups`]) before it.
 pub fn catch_interrupts() {
     #[cfg(unix)]
     {
         extern "C" fn on_signal(signal: libc::c_int) {
-            if !BUSY.load(Ordering::SeqCst) || INTERRUPTED.swap(true, Ordering::SeqCst) {
+            if !BUSY.load(Ordering::SeqCst) {
                 // SAFETY: `_exit` is async-signal-safe.
+                unsafe { libc::_exit(128 + signal) };
+            }
+            if INTERRUPTED.swap(signal, Ordering::SeqCst) != 0 {
+                // The second one: the caller was told to stop the children,
+                // and gets no more time. End them here, then the process.
+                end_groups();
+                // SAFETY: `getpgrp`, `kill` and `_exit` are async-signal-safe.
                 unsafe { libc::_exit(128 + signal) };
             }
         }
         let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-        // SAFETY: the handler only touches atomics and calls `_exit`.
+        // SAFETY: the handler only touches atomics and calls `getpgrp`,
+        // `kill` and `_exit`.
         unsafe {
             libc::signal(libc::SIGINT, handler);
             libc::signal(libc::SIGTERM, handler);
@@ -53,11 +108,17 @@ pub fn set_busy(busy: bool) {
 
 /// Whether the user asked to stop (see [`catch_interrupts`]).
 pub fn interrupted() -> bool {
-    INTERRUPTED.load(Ordering::SeqCst)
+    INTERRUPTED.load(Ordering::SeqCst) != 0
 }
 
-/// The exit code of a run the user interrupted.
-pub const INTERRUPTED_CODE: i32 = 130;
+/// The exit code of a run the user interrupted: 128 + the signal, as the
+/// shells report it (130, SIGINT, when none was recorded).
+pub fn interrupted_code() -> i32 {
+    match INTERRUPTED.load(Ordering::SeqCst) {
+        0 => 130,
+        signal => 128 + signal,
+    }
+}
 
 /// Is any process of the group `pid` led still running?
 #[cfg(unix)]
@@ -79,8 +140,16 @@ fn group_alive(pid: i32) -> bool {
 /// it cannot be read).
 #[cfg(target_os = "linux")]
 fn group_runs(group: i32) -> Option<bool> {
+    #[cfg(test)]
+    tests::SCANS.with(|scans| scans.set(scans.get() + 1));
     for entry in std::fs::read_dir("/proc").ok()?.flatten() {
-        if !entry.file_name().as_encoded_bytes().first().is_some_and(u8::is_ascii_digit) {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<i32>().ok()) else { continue };
+        // Only the group's own `stat` is read: `getpgid` is one system
+        // call, where a `stat` is opened, written out by the kernel, read
+        // and closed, and this goes over every process of the system once
+        // per test.
+        // SAFETY: `getpgid` only reads.
+        if unsafe { libc::getpgid(pid) } != group {
             continue;
         }
         let Ok(stat) = std::fs::read(entry.path().join("stat")) else { continue };
@@ -113,7 +182,12 @@ impl Group {
     /// Starts `cmd` as the leader of a new process group.
     pub fn spawn(cmd: &mut Command) -> io::Result<Group> {
         own_group(cmd);
-        Ok(Group { child: cmd.spawn()?, status: None })
+        let child = cmd.spawn()?;
+        #[cfg(unix)]
+        if let Ok(pid) = i32::try_from(child.id()) {
+            keep_group(pid);
+        }
+        Ok(Group { child, status: None })
     }
 
     /// Whether the leader ended. It stays a zombie until [`Group::stop`],
@@ -189,18 +263,23 @@ impl Group {
             // not hit by it: once the leader is gone, what is left is told
             // again, once.
             let mut again = self.leader_exited();
-            while self.alive() && Instant::now() < deadline {
+            let mut alive = self.alive();
+            while alive && Instant::now() < deadline {
                 if !again && self.leader_exited() {
                     again = true;
                     self.signal(libc::SIGTERM);
                 }
                 std::thread::sleep(pause);
                 pause = (pause * 2).min(Duration::from_millis(10));
+                alive = self.alive();
             }
+            // (What was seen last still holds unless something was told
+            // again since: a group that ended is not looked at twice.)
             if !again && self.leader_exited() {
                 self.signal(libc::SIGTERM);
+                alive = self.alive();
             }
-            if self.alive() {
+            if alive {
                 self.signal(libc::SIGKILL);
             }
         }
@@ -208,6 +287,12 @@ impl Group {
         {
             let _ = grace;
             let _ = self.child.kill();
+        }
+        // From here on nothing signals it: once the leader is reaped, the
+        // id may be another group's (see `Group`).
+        #[cfg(unix)]
+        if let Ok(pid) = i32::try_from(self.child.id()) {
+            release_group(pid);
         }
         let status = self.child.wait()?;
         self.status = Some(status);
@@ -225,6 +310,12 @@ impl Drop for Group {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// How many times this thread looked through `/proc` for a group.
+        #[cfg(target_os = "linux")]
+        pub(super) static SCANS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
 
     fn sh(script: &str) -> Group {
         let mut cmd = Command::new("sh");
@@ -279,12 +370,27 @@ mod tests {
 
     #[test]
     fn stop_kills_what_ignores_sigterm() {
-        let mut group = sh("trap '' TERM; while :; do sleep 1; done");
-        std::thread::sleep(Duration::from_millis(100));
-        let start = Instant::now();
-        let status = group.stop(Duration::from_millis(150)).unwrap();
-        assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(libc::SIGKILL));
-        assert!(start.elapsed() < Duration::from_secs(5));
+        // A shell takes its time to ignore SIGTERM, more on a loaded machine.
+        // Wait until it says so instead of sleeping a guessed while: a signal
+        // sent before the trap is in place ends it, and the test with it.
+        for delay_ms in [0, 50, 150, 300] {
+            let dir = crate::private_tmp::PrivateDir::new("child-term").unwrap();
+            let ready = dir.path().join("ready");
+            let mut group = sh(&format!(
+                "sleep {}; trap '' TERM; touch '{}'; while :; do sleep 1; done",
+                delay_ms as f64 / 1000.0,
+                ready.display()
+            ));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ready.exists() {
+                assert!(Instant::now() < deadline, "the shell never ignored SIGTERM ({delay_ms} ms)");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let start = Instant::now();
+            let status = group.stop(Duration::from_millis(150)).unwrap();
+            assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(libc::SIGKILL), "{delay_ms} ms");
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
     }
 
     /// A leader that ended is seen without being reaped, and its group is
@@ -315,6 +421,22 @@ mod tests {
         assert!(group.alive(), "the group outlives its leader");
         assert_eq!(group.stop(Duration::from_secs(5)).unwrap().code(), Some(3));
         assert!(goes_away(left));
+    }
+
+    /// The common end of a test: the leader exited alone. Its group is
+    /// looked for once, and `/proc` tells the zombie leader from what runs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_group_that_ended_is_looked_for_once() {
+        let mut group = sh("exit 5");
+        wait_for_the_leader(&mut group);
+        let leader = group.id().unwrap();
+        assert_eq!(group_runs(leader), Some(false), "a zombie leader runs nothing");
+        // SAFETY: `getpgrp` only reads.
+        assert_eq!(group_runs(unsafe { libc::getpgrp() }), Some(true), "this thread runs in its group");
+        SCANS.with(|scans| scans.set(0));
+        assert_eq!(group.stop(Duration::from_secs(5)).unwrap().code(), Some(5));
+        assert_eq!(SCANS.with(std::cell::Cell::get), 1);
     }
 
     #[test]

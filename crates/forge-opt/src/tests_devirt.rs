@@ -817,3 +817,34 @@ fn helper_given_a_joined_vtable_calls_the_method() {
     let t = whole(&m, "helper");
     assert!(t.contains("call @double(v0)") && !t.contains("call_indirect"), "{t}");
 }
+
+/// O1 follows the same addresses through helpers and results (one walk of
+/// the module): a helper every caller gives one vtable or one function
+/// calls it directly, and so does the caller of a function that returns
+/// one vtable. What varies stays indirect.
+#[test]
+fn o1_calls_known_targets_of_helpers_and_results_directly() {
+    let o1 = |src: &str, runs: &[(&str, Vec<Val>)]| {
+        let orig = parse(src);
+        let mut m = orig.clone();
+        optimize_module(&mut m, OptLevel::O1);
+        check(&orig, &m, runs);
+        m
+    };
+    let m = o1(&helper("local", "vt_a", "vt_a", ""), &helper_runs());
+    let t = whole(&m, "helper");
+    assert!(t.contains("call @double(v0)") && !t.contains("call_indirect") && !t.contains("load"), "{t}");
+    let m = o1(&apply("(i64) -> i64", "triple", "triple"), &helper_runs());
+    let t = whole(&m, "apply");
+    assert!(t.contains("call @triple") && !t.contains("call_indirect"), "{t}");
+    let runs: Vec<(&str, Vec<Val>)> = [[0u64, 1], [1, 2], [5, 9]].iter().map(|r| ("f", u(r))).collect();
+    let m = o1(&factory("local", "vt_a", "vt_a"), &runs);
+    let t = whole(&m, "f");
+    assert!(t.contains("call @double") && !t.contains("call_indirect"), "{t}");
+    for (what, src) in [("two vtables", helper("local", "vt_a", "vt_b", "")), ("writable table", helper("local", "vt_rw", "vt_rw", ""))] {
+        let m = o1(&src, &helper_runs());
+        assert!(whole(&m, "helper").contains("call_indirect"), "{what}");
+    }
+    let m = o1(&apply("(i64) -> i64", "triple", "double"), &helper_runs());
+    assert!(whole(&m, "apply").contains("call_indirect"));
+}

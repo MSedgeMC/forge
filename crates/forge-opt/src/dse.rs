@@ -6,9 +6,9 @@
 //!   block fully overwrites its location with no possible read in between
 //!   (calls/atomics read all escaped memory and may not return, so they
 //!   block elimination of non-local stores).
-//! * Several later stores can together overwrite a non-escaping slot's
-//!   scalar or vector store, such as a whole-record store followed by two
-//!   field stores.
+//! * Several later stores can together overwrite a store or a memset,
+//!   such as a whole-record store followed by two field stores, or the
+//!   zeroing of a buffer whose every lane a vector loop then writes.
 //! * Stores into non-escaping slots that are not read before the block
 //!   returns or traps are removed.
 
@@ -35,7 +35,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         let exits = has_slots
             && matches!(insts.last().map(|&i| f.inst(i)), Some(InstData::Return { .. } | InstData::Trap { .. }));
         later.clear();
+        // The block's last write, which nothing after it can overwrite: its
+        // location is only worked out once an earlier write needs it.
         let mut first_write: Option<Inst> = None;
+        let mut seen_write = false;
         for &i in insts.iter().rev() {
             let l = match *f.inst(i) {
                 InstData::Store { flags, addr, value, offset } if !flags.contains(MemFlags::VOLATILE) => {
@@ -45,7 +48,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                         if !may_half
                             && matches!(
                                 f.value_inst_data(v),
-                                Some(InstData::ExtractLane { lane: 0 | 1, shape, .. }) if !shape.wide() && shape.lane_bits() == 64
+                                Some(InstData::ExtractLane { lane: 0 | 1, shape, .. }) if shape.bits() == 128 && shape.lane_bits() == 64
                             )
                         {
                             may_half = true;
@@ -72,7 +75,8 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                         }
                         continue;
                     }
-                    if !has_slots && first_write.is_none() {
+                    if !has_slots && !seen_write {
+                        seen_write = true;
                         first_write = Some(i);
                         continue;
                     }
@@ -94,7 +98,8 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                     if need_full {
                         continue;
                     }
-                    if !has_slots && first_write.is_none() {
+                    if !has_slots && !seen_write {
+                        seen_write = true;
                         first_write = Some(i);
                         continue;
                     }
@@ -120,7 +125,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                 }
                 written_slots.insert(slot.index());
             }
-            if fully_overwritten(&l, &later, matches!(l.base, Base::Slot(_))) {
+            if fully_overwritten(&l, &later) {
                 need_full = true;
                 continue;
             }
@@ -150,7 +155,8 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
         // Only writes to globally unread, non-escaping slots (or private slots at exits) could be dead.
         if let Some(alias) = AliasInfo::try_shared(f, !merged) {
             let exit_hit = !exit_slots.is_empty()
-                && exit_slots.iter().any(|s| alias.is_private(Base::Slot(StackSlot::new(s))));
+                && exit_slots.iter().any(|s| alias.is_private(Base::Slot(StackSlot::new(s))))
+                && may_have_dead_exit_write(f, cx, |s| alias.is_private(Base::Slot(s)), |v| alias.private_slot_of(f, v));
             if !exit_hit {
                 if written_slots.iter().all(|s| alias.escaped.contains(s)) {
                     return merged;
@@ -160,14 +166,23 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                     return merged;
                 }
             }
-        } else if exit_slots.is_empty() {
+        } else {
             let (escaped, slot_of) = AliasInfo::slots(f);
-            if written_slots.iter().all(|s| escaped.contains(s)) {
-                return merged;
-            }
-            let read = read_slots(f, &slot_of);
-            if written_slots.iter().all(|s| escaped.contains(s) || read.contains(s)) {
-                return merged;
+            // Without the capture facts every slot may be private, and a read
+            // is only seen through an address `slot_of` knows.
+            let exit_hit = !exit_slots.is_empty()
+                && may_have_dead_exit_write(f, cx, |_| true, |v| match slot_of.get(f.resolve(v).index()) {
+                    Some(&s) if s.is_valid() => Ok(Some(s)),
+                    _ => Ok(None),
+                });
+            if !exit_hit {
+                if written_slots.iter().all(|s| escaped.contains(s)) {
+                    return merged;
+                }
+                let read = read_slots(f, &slot_of);
+                if written_slots.iter().all(|s| escaped.contains(s) || read.contains(s)) {
+                    return merged;
+                }
             }
         }
     }
@@ -272,17 +287,18 @@ fn memop_size(f: &Function, len: Value) -> u64 {
     iconst_of(f, len).map_or(u64::MAX, |(_, k)| k as u64)
 }
 
-fn fully_overwritten(l: &Loc, later: &[Loc], allow_partial: bool) -> bool {
+/// Whether the writes in `later`, none of them read since, together write
+/// every byte of `l`. The writes are kept apart (not merged into one range)
+/// so that a read invalidates only those it may see.
+fn fully_overwritten(l: &Loc, later: &[Loc]) -> bool {
     if later.iter().any(|k| k.covers(l)) {
         return true;
     }
-    if !allow_partial || !(2..=16).contains(&l.size) || later.len() < 2 {
+    if l.base == Base::Unknown || !(2..=MAX_PARTIAL).contains(&l.size) || later.len() < 2 {
         return false;
     }
-    // Track coverage for this store alone. Keeping the recorded writes
-    // separate lets a read invalidate one without invalidating the others.
-    let mut overwritten = 0u32;
-    let full = (1 << l.size) - 1;
+    // The byte ranges of `l` that each write covers, from its start.
+    let mut parts: SmallVec<[(u64, u64); 16]> = SmallVec::new();
     for k in later {
         if k.base != l.base || k.size == u64::MAX {
             continue;
@@ -291,14 +307,25 @@ fn fully_overwritten(l: &Loc, later: &[Loc], allow_partial: bool) -> bool {
         let end = (start + i128::from(k.size)).min(i128::from(l.size));
         let start = start.max(0);
         if start < end {
-            overwritten |= ((1 << (end - start)) - 1) << start;
-            if overwritten == full {
-                return true;
-            }
+            parts.push((start as u64, end as u64));
         }
     }
-    false
+    if parts.len() < 2 {
+        return false;
+    }
+    parts.sort_unstable();
+    let mut reached = 0;
+    for (start, end) in parts {
+        if start > reached {
+            return false;
+        }
+        reached = reached.max(end);
+    }
+    reached == l.size
 }
+
+/// The largest store or memset that several writes may overwrite together.
+const MAX_PARTIAL: u64 = 1024;
 
 /// A possible overwrite or a slot write at an exit needs the full scan.
 /// Otherwise record the slots whose writes still need a global read check.
@@ -323,7 +350,7 @@ fn may_need_full_dse(f: &Function, block: Block, written_slots: &mut BitSet) -> 
             }
             written_slots.insert(slot.index());
         }
-        if fully_overwritten(&l, &later, matches!(l.base, Base::Slot(_))) {
+        if fully_overwritten(&l, &later) {
             return true;
         }
         if l.size != u64::MAX && l.base != Base::Unknown {
@@ -341,11 +368,11 @@ fn may_need_full_dse(f: &Function, block: Block, written_slots: &mut BitSet) -> 
 /// a 16-byte copy out of a vector's stack slot, once its loads were
 /// forwarded. Nothing between the two stores may touch memory.
 fn merge_half_stores(f: &mut Function) -> bool {
-    if !f.insts.iter().any(|i| matches!(i, InstData::ExtractLane { lane: 0, shape, .. } if !shape.wide() && shape.lane_bits() == 64)) {
+    if !f.insts.iter().any(|i| matches!(i, InstData::ExtractLane { lane: 0, shape, .. } if shape.bits() == 128 && shape.lane_bits() == 64)) {
         return false;
     }
     let half = |f: &Function, v: Value| match f.value_inst_data(f.resolve(v)) {
-        Some(&InstData::ExtractLane { shape, lane, arg }) if !shape.wide() && shape.lane_bits() == 64 => Some((f.resolve(arg), lane)),
+        Some(&InstData::ExtractLane { shape, lane, arg }) if shape.bits() == 128 && shape.lane_bits() == 64 => Some((f.resolve(arg), lane)),
         _ => None,
     };
     let mut changed = false;
@@ -411,7 +438,7 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
     };
     let read = read_slots(f, &alias.slot_of);
     let mut changed = false;
-    let mut killed: SmallVec<[Loc; 16]> = SmallVec::new();
+    let mut killed: SmallVec<[Loc; MAX_KILLED]> = SmallVec::new();
     let mut read_after = BitSet::new(nslots);
     for bi in 0..f.layout.len() {
         let b = f.layout[bi];
@@ -435,9 +462,9 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
                     }
                     let never_read = local_slot(&l).is_some_and(|s| !read.contains(s.index()));
                     let dead_at_exit = exit_dead && private_slot(&l).is_some_and(|s| !read_after.contains(s.index()));
-                    if never_read || dead_at_exit || fully_overwritten(&l, &killed, local_slot(&l).is_some()) {
+                    if never_read || dead_at_exit || fully_overwritten(&l, &killed) {
                         dead.push(i);
-                    } else if l.base != Base::Unknown && killed.len() < 16 {
+                    } else if l.base != Base::Unknown && killed.len() < MAX_KILLED {
                         killed.push(l);
                     }
                 }
@@ -452,9 +479,9 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
                     let ld = loc(f, dst, 0, size);
                     let never_read = local_slot(&ld).is_some_and(|s| !read.contains(s.index()));
                     let dead_at_exit = exit_dead && private_slot(&ld).is_some_and(|s| !read_after.contains(s.index()));
-                    if never_read || dead_at_exit || fully_overwritten(&ld, &killed, local_slot(&ld).is_some()) {
+                    if never_read || dead_at_exit || fully_overwritten(&ld, &killed) {
                         dead.push(i);
-                    } else if size != u64::MAX && ld.base != Base::Unknown && killed.len() < 16 {
+                    } else if size != u64::MAX && ld.base != Base::Unknown && killed.len() < MAX_KILLED {
                         killed.push(ld);
                     }
                     if kind != MemOpKind::Set {
@@ -500,6 +527,72 @@ fn dse(f: &mut Function, cx: &PassCtx, untouched: bool) -> bool {
     }
     changed
 }
+
+/// Whether `dse` may find a write to a private slot at the end of a block
+/// that returns or traps that nothing after it in the block reads
+/// (`dead_at_exit`). `private` and `slot_read` may answer for more slots
+/// and see fewer reads than the alias facts `dse` uses: this only says no
+/// when `dse` finds none.
+fn may_have_dead_exit_write(
+    f: &Function,
+    cx: &PassCtx,
+    private: impl Fn(StackSlot) -> bool,
+    slot_read: impl Fn(Value) -> Result<Option<StackSlot>, ()>,
+) -> bool {
+    let nslots = f.slots.len();
+    let mut read_after = BitSet::new(nslots);
+    let mark = |l: &Loc, read_after: &mut BitSet| {
+        let slot = match l.base {
+            Base::Slot(s) => Ok(Some(s)),
+            Base::Unknown => Err(()),
+            Base::Val(v) => slot_read(v),
+            _ => Ok(None),
+        };
+        mark_slot(slot, read_after, nslots);
+    };
+    let dead = |l: &Loc, read_after: &BitSet| matches!(l.base, Base::Slot(s) if private(s) && !read_after.contains(s.index()));
+    for &b in &f.layout {
+        let insts = f.block_insts(b);
+        if !matches!(insts.last().map(|&i| f.inst(i)), Some(InstData::Return { .. } | InstData::Trap { .. })) {
+            continue;
+        }
+        read_after.clear();
+        for &i in insts.iter().rev() {
+            match *f.inst(i) {
+                InstData::Store { flags, value, addr, offset } => {
+                    if flags.contains(MemFlags::VOLATILE) {
+                        continue;
+                    }
+                    if dead(&loc(f, addr, offset as i64, f.value_type(value).bytes() as u64), &read_after) {
+                        return true;
+                    }
+                }
+                InstData::Load { ty, addr, offset, .. } => mark(&loc(f, addr, offset as i64, ty.bytes() as u64), &mut read_after),
+                InstData::MemOp { kind, args: [dst, src, len] } => {
+                    let size = memop_size(f, len);
+                    if dead(&loc(f, dst, 0, size), &read_after) {
+                        return true;
+                    }
+                    if kind != MemOpKind::Set {
+                        mark(&loc(f, src, 0, size), &mut read_after);
+                    }
+                }
+                InstData::AtomicLoad { addr, ty, .. } | InstData::AtomicRmw { addr, ty, .. } | InstData::AtomicCas { addr, ty, .. } => {
+                    mark(&loc(f, addr, 0, ty.bytes() as u64), &mut read_after);
+                }
+                InstData::Call { .. } | InstData::CallIndirect { .. } if cx.attrs.is_some() => {
+                    f.for_each_arg(i, |a| mark_slot(slot_read(a), &mut read_after, nslots));
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// The later writes `dse` remembers in a block: as many as the 16-byte
+/// stores of a 512-byte memset.
+const MAX_KILLED: usize = 32;
 
 /// Slots read anywhere, including through deeply derived addresses.
 fn read_slots(f: &Function, slots: &[StackSlot]) -> BitSet {
@@ -562,7 +655,9 @@ mod tests {
             (5, "", "", "", 3),
             (4, "v5 = load.i32 volatile v2+4", "", "", 3),
             (4, "", "volatile", "", 3),
-            (4, "", "", "call @escape(v2)", 3),
+            // Escaped, but nothing can read the slot between the stores.
+            (4, "", "", "call @escape(v2)", 2),
+            (4, "call @escape(v2)", "", "", 3),
         ] {
             let src = format!(r#"
 decl @escape(i64) import
@@ -590,6 +685,46 @@ block1:
             let stores = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Store { .. })).count();
             assert_eq!(stores, expected, "{src}");
             assert_eq!(changed, expected == 2, "{src}");
+        }
+    }
+
+    /// `memset(out, 0, 64)` before four 16-byte stores to `out`: the zeroing
+    /// of a cipher's output block that a vector loop then writes whole.
+    #[test]
+    fn memset_through_an_argument_dies_under_stores_that_cover_it() {
+        for (offsets, between, dead) in [
+            ([0, 16, 32, 48], "", true),
+            ([48, 0, 32, 16], "", true),
+            // A gap at 40..48.
+            ([0, 16, 24, 48], "", false),
+            // The loop reads what the memset wrote.
+            ([0, 16, 32, 48], "v9 = load.i32 v0+20", false),
+            ([0, 16, 32, 48], "v9 = load.i32 v1", false),
+            ([0, 16, 32, 48], "call @escape(v1)", false),
+        ] {
+            let [a, b, c, d] = offsets;
+            let src = format!(r#"
+decl @escape(i64) import
+func @f(i64, i64, v128) export {{
+block0(v0: i64, v1: i64, v2: v128):
+  v3 = iconst.i8 0
+  v4 = iconst.i64 64
+  memset v0, v3, v4
+  {between}
+  store v2, v0+{a}
+  store v2, v0+{b}
+  store v2, v0+{c}
+  store v2, v0+{d}
+  return
+}}
+"#);
+            let mut m = forge_ir::parse::parse_module(&src).unwrap();
+            let f = m.bodies.iter_mut().flatten().next().unwrap();
+            let cx = PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None };
+            run(f, &cx);
+            forge_ir::verify::verify_function(f, Some(&m.decls)).unwrap();
+            let memsets = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::MemOp { .. })).count();
+            assert_eq!(memsets == 0, dead, "{src}");
         }
     }
 }

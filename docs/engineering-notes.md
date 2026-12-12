@@ -57,9 +57,12 @@ see `crates/forge-opt/README.md`),
 caller hands a private stack slot is no longer made `noalias` and
 dereferenceable, see `crates/forge-opt/src/argfacts.rs`),
 `FORGE_NO_ICF=1` (no folding of identical functions and constants in the
-object writer), `FORGE_NO_PARAM_MERGE=1` (local functions that differ only
-in a few constants or symbol addresses no longer share one body taking them
-as arguments, see `merge_parameterized` in
+object writer, as with `-Z merge-functions=disabled`; unlike that option it
+also stops the merging of duplicate function bodies in the IR, see
+`crates/forge-opt/src/merge_funcs.rs`), `FORGE_NO_PARAM_MERGE=1` (local functions that differ only
+in a few constants, symbol addresses or callees no longer share one body
+taking them as arguments, see `merge_parameterized` and
+`merge_shared_callees_with_uses` in
 `crates/forge-opt/src/merge_funcs.rs`), `FORGE_NO_CONST_KEYS=1` (Mach-O: a crate's anonymous
 constants keep local names, so the linker no longer merges them with the
 identical ones of other crates), `FORGE_NO_ALLOC_REDIRECT=1` (an executable's allocations go
@@ -211,7 +214,7 @@ forge doctor                      # is the installation sound?
 forge build --release             # in any Rust project, instead of cargo
 forge run / test / check / clippy / doc / install / bench ...
 forge store status                # size, units, space saved
-forge store gc [--older-than DAYS] [--max-size 5G] [--all]
+forge store gc [--older-than AGE] [--max-size 5G] [--all]
 forge store verify [--dry-run]    # rehash every file, quarantine what is damaged or tampered
 forge du                          # what ./target really costs on disk
 forge worktree seed [FROM]        # start a git worktree with the dependencies built in another
@@ -519,6 +522,18 @@ bounded by cargo alone. Extra threads need macOS, Linux or Android; elsewhere
 only the number of rustc processes is shared. Under an inherited jobserver
 (`make -j`) that is the case too: rustc's threads are the ones make has tokens
 for. `FORGE_SCHEDULER=0` turns all of it off.
+
+**Memory.** A rustc also waits for memory: the estimated peaks of the
+running jobs (each crate's last peak RSS) must fit in the RAM less a headroom
+of 15%. While less than the headroom is available, a job is admitted while it
+and the running ones, at their estimates, fit above a floor of 5%: the number
+of rustc falls with the memory left instead of dropping to one, and one runs
+below the floor. On macOS, the file cache counts as available, also the part
+a build keeps active. A job that memory holds back takes no CPU slot, and one
+that waited 3 s goes before the jobs that came after it. A build in which
+memory held a rustc back for a second or more ends with a note (not with
+`--quiet`). `FORGE_SCHEDULER_MEM=0` turns it off, `FORGE_MAX_MEMORY` sets the
+budget.
 
 **Threads inside rustc.** Under a pipe jobserver (the one of plain cargo
 with `-Zcodegen-backend`, of `FORGE_SCHEDULER=0`, or of `make -j`) the
@@ -885,6 +900,26 @@ Changing the backend binary, switching `--llvm`, or changing a `FORGE_*`
 code-generation option rebuilds affected artifacts in an existing target
 directory. An unchanged configuration still gives a no-op build; store
 hits and `--no-store` builds record the same dependency.
+
+Each unit depends on the settings that change what it is, and on no other,
+so that the commands of an edit loop (`forge check`, `forge build`,
+`forge test --no-run`) keep the units cargo shares between them:
+
+* target code depends on all of them;
+* the host code LLVM compiles in a Forge build (proc-macros; the build
+  scripts and host libraries of a cross or `panic = "abort"` build) depends
+  on what makes it host code and on what LLVM is told, not on the plugin or
+  on its options: a new plugin leaves it alone;
+* a unit that only writes metadata (`check`, `clippy`) depends on what
+  changes the paths in it, whichever backend the build uses.
+
+`check`, `clippy`, `doc` and `fix` generate no target code, but they compile
+host code: build scripts, proc-macros and their libraries, the same units
+`build` and `test` compile. They are given the configuration of `build`,
+with the Forge backend where `build` uses it. A check that gave that code
+to LLVM would have cargo compile it again, and every crate that depends on
+it, each time the user goes from one command to the other.
+
 After upgrading from a version without this dependency, run `forge clean`
 once in an existing target directory to enable configuration tracking.
 
@@ -902,7 +937,13 @@ output:
 * the working directory. A crate of the workspace is at the same place in
   every checkout of it (next section); a path crate outside the workspace is
   tied to where it lives;
-* the build script's `OUT_DIR` by content, and what the script printed;
+* the build script's `OUT_DIR` by content, and what the script printed. A
+  file there that spells the directory's own path (the dep-info of a compiler
+  probe, as `anyhow`'s build script leaves one) is hashed around the path,
+  and the wrapper's own records of a probe's artifacts are left out: the same
+  files generated in another checkout give the same key. A source that spells
+  the path is still hashed as it is with the other sources, and an output
+  that holds it is not stored;
 * files named by codegen flags (linker scripts, PGO profiles);
 * the identity of each `--extern`;
 * the hash of every source file rustc read and every `env!` variable it
@@ -1980,7 +2021,9 @@ tests/torture_gen.py --seeds 0:200 # random UB-free Rust programs, LLVM vs Forge
 tests/run_interop.sh              # Forge <-> LLVM ABI interop
 tests/run_wasm.sh                 # wasm32-wasip1 programs and wasm32-unknown-unknown exports in Node, LLVM vs Forge -O0 and -O3
 tests/run_wasip2.sh               # the same programs as wasm32-wasip2 components in wasmtime, LLVM vs Forge -O0 and -O3 (skips without wasmtime or the std)
+tests/run_wasm_relaxed_simd.sh    # the 20 relaxed SIMD instructions on wasm32-wasip1 in Node, LLVM vs Forge -O0 and -O3
 tests/run_wasm_torture.sh         # tests/rust_torture on wasm32-wasip1 in Node vs LLVM -O2, Forge O0 O2 O3 Os Oz, +lto, +simd128
+tests/run_wasm_threads.sh         # wasm32-wasip1-threads and +atomics on a shared memory in Node Workers, LLVM vs Forge -O0 and -O3
 tests/torture_gen.py --seeds 0:250 --target wasm32-wasip1 --opts "0 2 3 s z 3+simd128"  # random programs on wasm32
 tests/run_unwind.sh               # panic=unwind programs + libtest, -Copt-level 0..3
 tests/run_stack_protector.sh      # -Zstack-protector=none/strong/all: canary aborts an overflow (+ x86-64 under Rosetta 2)
@@ -2200,10 +2243,85 @@ YMM registers (`Type::V256`) with VEX encodings across Linux, macOS, and Win64,
 inserting `vzeroupper` at non-AVX call and return boundaries. Win64 functions
 save and describe the low 128 bits of any nonvolatile XMM registers they
 allocate in the unwind record. Runtime feature detection unmasks AVX, AVX2,
-FMA, and XSAVE/OSXSAVE in CPUID and executes native `xgetbv` without masking
-`XCR0`, while keeping F16C and AVX-512*/VAES/VPCLMULQDQ/GFNI/SHA-512/SM3/SM4
-masked identically across Linux, macOS, and Win64 (`FORGE_NO_V256=1` disables
-`Type::V256` inside function bodies while preserving ABI boundaries).
+FMA, VPCLMULQDQ, XSAVE/OSXSAVE and the AVX-512 group below in CPUID and
+executes native `xgetbv` without masking `XCR0`, while keeping the other
+AVX-512 features, VAES, GFNI, SHA-512 and SM3/SM4 masked identically across
+Linux, macOS, and Win64 (`FORGE_NO_V256=1` disables `Type::V256` inside
+function bodies while preserving ABI boundaries).
+
+The IR also has a 512-bit vector type (`Type::V512`, with the lane shapes
+`i8x64`, `i16x32`, `i32x16`, `i64x8`, `f32x16` and `f64x8`). `vconcat` joins
+two `v256` into a `v512` and `vhalf` splits one, the way they do between
+`v128` and `v256`, and `vbitmask.i8x64` returns an `i64`. The reference
+interpreter evaluates all of it. `forge-x86_64` has the `EVEX` encoder
+(`src/evex.rs`: one table row per instruction, for `xmm0`-`xmm31`, `ymm`,
+`zmm`, write masks, broadcasts and `disp8*N`) and the `VEX` encodings of the
+opmask instructions; `tests/evex_encoding.rs` builds its cases from that
+table and compares every one with LLVM's assembler and disassembler.
+
+An x86-64 function with AVX512F keeps `v512` values in `zmm0`-`zmm14`
+(`zmm15` is the vector scratch; the allocator's vector unit is 64 bytes in
+such a function, so spills are 64-byte unaligned `vmovups` on the
+16-byte-aligned stack). Moves, loads, stores and constants are one `EVEX.512`
+instruction each (zero is `vpxord`, all ones `vpternlogd $0xff`, a repeated
+16-byte pattern `vbroadcasti32x4`, anything else a 64-byte literal), and so
+is each lane-wise operation whose instruction the function's features
+enable (AVX512BW for byte and word lanes, AVX512DQ for `vpmullq`, the
+64-bit conversions and the mask moves). The rest runs on the two 256-bit
+halves (`vextracti64x4` / `vinserti64x4`) with the AVX2 lowering. Compares
+go through `k1`, which never outlives the instruction that writes it. SysV
+passes `__m512` in `zmm0`-`zmm7` and 64-byte-aligned stack slots (a variadic
+one is an ABI error), Win64 by reference to a 64-byte-aligned copy; both
+return it in `zmm0`. `vzeroupper` follows the `ymm` rules. A function
+without AVX512F that uses a `v512` is an `Unsupported` error on every
+target. `FORGE_NO_V512=1` has the contract of `FORGE_NO_V256=1`: no `v512`
+inside function bodies, `zmm` kept at ABI boundaries, the same program
+output (`tests/run_x86_avx512_p1.sh` compares LLVM, Forge and Forge with the
+switch on a host with AVX-512).
+
+Runtime feature detection exposes AVX512F, AVX512VL, AVX512BW, AVX512DQ and
+AVX512IFMA by default, together or not at all, and only where the OS saves
+the opmask and `zmm` state: `codegen_cpuid` keeps their CPUID bits when
+`cpuid(1).ecx` has OSXSAVE and `xgetbv(0) & 0xE6 == 0xE6` (`xgetbv` runs
+only behind the OSXSAVE test). The prebuilt `std_detect` applies the same
+`XCR0` test to them. F16C follows AVX instead, with no `XCR0` test, as
+`std_detect` reports it from its CPUID bit alone, so that the raw bit and
+`is_x86_feature_detected!("f16c")` agree whatever the OS saves; Forge lowers
+F16C with `VEX` instructions or in software, never with `EVEX`. The
+extensions CMPXCHG16B, MOVBE, RDRAND, RDSEED, ADX, ERMSB, GFNI, VAES and
+AVX-VNNI are exposed too (#1158; see
+[x86-64 CPU features](x86-64-cpu-features.md)). AVX-512 CD, VBMI, VBMI2,
+VNNI, BITALG, VPOPCNTDQ, BF16, FP16 and VP2INTERSECT stay masked; with
+AVX512CD masked,
+`x86-64-v4` code is not selected at run time for now. Every `llvm.x86.*`
+intrinsic of the exposed features is lowered natively, by an exact model,
+or rejected at compile time; none falls back to `abort()`. An unhandled
+intrinsic that only a still-masked feature uses keeps that fallback, which
+run-time detection never reaches, so a crate with such a function still
+compiles. Code can still reach a masked feature without detection, such as
+`fearless_simd` with its level forced to AVX-512 (#1188), so AVX512-VBMI's
+byte permutes and `vpmultishiftqb` are lowered although VBMI stays masked:
+one `EVEX` instruction in a function with VBMI (and VL below 512 bits), an
+exact model otherwise (`tests/run_x86_avx512_vbmi.sh`). The common AVX512F, VL and DQ intrinsics are lowered:
+`_mm512_{max,min}_{ps,pd}` and `_mm512_permutevar_{ps,pd}` natively; the
+float/integer and `f32`/`f64` conversions (`_mm512_cvtps_epi32`,
+`_mm512_cvttpd_epu32`, `_mm256_cvtpd_epi64`, `_mm512_cvt_roundepi64_ps`,
+...) with an exact model, or each 256-bit half with the `VEX` instruction
+when it has one; every gather and scatter lane by lane, a lane the mask
+clears never touching memory (`tests/run_x86_avx512_common.sh`). The
+14-bit estimates `vrcp14p{s,d}` and `vrsqrt14p{s,d}` are always the
+instruction, `FORGE_NO_V512=1` included: their results are the CPU's own
+(Zen 4's depend on every mantissa bit), so no model could match them.
+`_mm{,256,512}_roundscale_{ps,pd}` and their masked forms are one
+`vrndscalep{s,d}` (an exact model of it under `FORGE_NO_V512=1`), and the
+scalar `_mm_roundscale_{ss,sd}` that model always: `x` rounded to a
+multiple of `2^-M`, `M = imm[7:4]`, as `imm[2:0]` says, a NaN quieted with
+its payload kept (`tests/run_x86_avx512_rndscale.sh`).
+`FORGE_X86_EXPOSE=avx,avx2,fma,ext` masks the AVX-512 group again for one
+build (`avx,avx2,fma,avx512` masks the extensions instead).
+`FORGE_NO_V512=1` keeps it exposed but removes Forge's own `zmm` and `EVEX`
+code with the same program output, which tells a wrong instruction from a
+wrong dispatch path when triaging.
 
 From a native Windows GNU PowerShell, select the same nightly for the DLL and
 its clients. The November 13 nightly was used for these tests.
@@ -2531,6 +2649,44 @@ read rsp, rbp (any width) or a rip-relative address without a symbol
 in the wrapper it would read the wrapper's frame. `tests/run_inline_asm.sh`
 and `crates/forge-x86_64/tests/inline_asm.rs` run these cases.
 
+### `label` operands, and operands that name a symbol
+
+A block with `label` operands (asm goto) ends in one of several places,
+and the backend has no instruction with more than one way out. The plugin
+turns the choice into a value (`exit_stubs` in
+`crates/rustc_codegen_forge/src/asm.rs`): after the template come one stub
+per `label` operand and one for falling through, each recording its number
+(0 for falling through, `k` for the `k`-th `label` operand) before all of
+them meet at the end of the code. The template names the stubs
+(`.Lforge_asm_exit_<k>`, `Lforge_asm_exit_<k>` on Mach-O: labels the
+assembler keeps to itself). The block is then code with one way in and one
+way out, as any other, plus one more result; the function `switch`es on it
+to the blocks of the labels once the outputs are written, so an output is
+set on every way out, as rustc defines it.
+
+| Where the block is | Where the number is recorded |
+|---|---|
+| x86-64, in place | a general register no operand uses, declared as one more `oq<n>` output |
+| x86-64, wrapper | a slot of the wrapper's frame (the code may use every register), returned in rax |
+| aarch64, wrapper | x0, saved first, then a slot of the wrapper's frame, returned in x0 |
+
+In place, the block goes out of line when its operands leave no general
+register. A wrapper adds the hash of its name to its labels: the wrappers
+of a crate are assembled in one file. A template without an instruction
+has nothing to jump with, and falls through. `options(noreturn)` leaves
+only the labels: falling through is a trap.
+
+`sym` operands name what a pointer to the item would call (the shim of a
+`#[track_caller]` function), a thread-local `static` under its own name on
+ELF (the template applies the relocations of its thread-local model; on
+x86-64 such a block is out of line), and are written quoted, as LLVM
+prints them, when the name has characters outside `[0-9A-Za-z_$.]`
+(`exit@GLIBC_2.2.5`, any `#[export_name]`). A `const` operand that is an
+address (`asm_const_ptr`) is written `symbol+offset` when it points into a
+`static` or to a function, and is a compile error when it points into a
+constant without a name, whose data each codegen unit names for itself.
+`tests/rust/inline_asm_goto.rs` runs all of these against LLVM.
+
 ## Not supported yet
 
 * Rust panic unwinding on Windows ARM64 MSVC. Foreign
@@ -2540,7 +2696,7 @@ and `crates/forge-x86_64/tests/inline_asm.rs` run these cases.
   fast-math), strided or early-exit loops. Only the common
   `llvm.aarch64.neon.*` intrinsic families are supported; 32-byte and
   larger SIMD types are emulated lane by lane.
-* Inline assembly with `label` operands, and register classes outside
+* Inline assembly with register classes outside
   aarch64 general/vector registers or x86-64 general/XMM registers.
   x86-64 templates run in place (see "Inline assembly on x86-64"), with an
   assembled SysV wrapper as the fallback. Explicit x86 high-byte register
@@ -2556,7 +2712,7 @@ and `crates/forge-x86_64/tests/inline_asm.rs` run these cases.
   supported on AArch64 and x86-64 (direct `q`/`xmm` registers on AAPCS64
   and SysV x86-64, indirect/sret on Win64). On x86-64, half SIMD
   shuffles, half-to-f32 casts, and the F16C f32-to-half intrinsics are supported.
-  Apple and Windows AArch64 and Windows x64 GNU support C-variadic definitions, including passing and copying a `va_list`. Other targets support calls to variadic functions. LTO is Forge's own
+  Apple and Windows AArch64, Windows x64 GNU and System V x86-64 (Linux, macOS) support C-variadic definitions, including passing and copying a `va_list`; on System V x86-64 the definition spills the free argument registers to a register save area and `va_arg` follows the AMD64 ABI for integers, pointers, `f64`, `i128` and `f128`. Other targets (AArch64 Linux) support calls to variadic functions only. `extern "sysv64"` and `extern "win64"` variadic functions can be called on every x86-64 target. `--emit=llvm-ir` writes the Forge IR of each codegen unit. LTO is Forge's own
   whole-program mode (the default of `forge` for release executables,
   `FORGE_LTO=1` elsewhere).
 * Apple device binaries have SDK link coverage. Simulator and Mac Catalyst

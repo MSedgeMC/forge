@@ -662,6 +662,21 @@ block2:
     }
 
     #[test]
+    fn ptr32_sret_comparison_is_not_vacuous() {
+        // `main` passes its 32-bit stack address as the callee's `i32 sret`
+        // parameter. Before promotion it must run to completion: if the
+        // original trapped as UB, `check_refines` would accept any optimized
+        // outcome and the comparison in `promote` would prove nothing.
+        let orig = parse(&format!("{PARSE}{MAIN}"));
+        let id = orig.decls.func_by_name("main").unwrap();
+        for x in [0, 3, 9, 10, 11, 1000] {
+            let o = run_outcome(&orig, id, &[Val::i32(x)], 100_000);
+            assert!(o.result.is_ok(), "main({x}) traps before promotion: {:?}", o.result);
+        }
+        promote(&format!("{PARSE}{MAIN}"), &[0, 3, 9, 10, 11, 1000]);
+    }
+
+    #[test]
     fn pass_through_sret_is_stored_through() {
         let src = format!(
             "{PARSE}{}",

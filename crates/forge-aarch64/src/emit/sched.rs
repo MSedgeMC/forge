@@ -15,7 +15,7 @@
 //!
 //! * registers: read after write, write after read, write after write;
 //! * NZCV: flag writers (`adds`/`subs`/`ands`, `ccmp`) and readers (`csel`,
-//!   `ccmp`) keep their order; an ALU instruction whose result a compare
+//!   `ccmp`, `adc`/`sbc`) keep their order; an ALU instruction whose result a compare
 //!   of the region reads counts as a flag writer, so no flag reader or
 //!   writer lands between the two, and the compare goes right after it
 //!   when it can (`alu_compare_at` folds the two);
@@ -183,6 +183,7 @@ fn node_of(mi: &MInst) -> Option<Node> {
             n.push_use(rn);
             n.push_use(rm);
             n.flags_def = sets_flags(op);
+            n.flags_use = op.reads_flags();
             n.lat = alu_lat(op);
         }
         MInst::AluRRRShift { op, rd, rn, rm, .. } | MInst::AluRRRExt { op, rd, rn, rm, .. } => {
@@ -762,6 +763,31 @@ mod tests {
         assert!(c1 < s1 && s1 < c2 && c2 < s2, "{out:?}");
         // The loads still move up.
         assert_eq!(pos(&out, ld(11, 7, 0)), 0, "{out:?}");
+    }
+
+    #[test]
+    fn keeps_carry_reads_after_their_flag_writer() {
+        // adds v1 ; adc v2 ; [loads] ; adds v3 ; adc v4 (two 128-bit sums):
+        // each `adc` reads the carry of the `adds` before it, so the second
+        // `adds` may not move above the first `adc`.
+        let adds = |rd, rn, rm| MInst::AluRRR { op: AluOp::Adds, sz: Size::X, rd: v(rd), rn: v(rn), rm: v(rm) };
+        let adc = |rd, rn, rm| MInst::AluRRR { op: AluOp::Adc, sz: Size::X, rd: v(rd), rn: v(rn), rm: v(rm) };
+        let src = [
+            adds(1, 5, 6),
+            adc(2, 7, 8),
+            add(16, 5, 6),
+            add(17, 16, 6),
+            ld(11, 9, 0),
+            ld(12, 11, 0),
+            adds(3, 12, 6),
+            adc(4, 7, 12),
+            add(14, 3, 4),
+        ];
+        let out = run(&src, &[1, 2, 14, 17]);
+        assert_permutation(&src, &out);
+        let (a1, c1, a2, c2) = (pos(&out, adds(1, 5, 6)), pos(&out, adc(2, 7, 8)), pos(&out, adds(3, 12, 6)), pos(&out, adc(4, 7, 12)));
+        assert!(a1 < c1 && c1 < a2 && a2 < c2, "{out:?}");
+        assert_eq!(pos(&out, ld(11, 9, 0)), 0, "{out:?}");
     }
 
     #[test]

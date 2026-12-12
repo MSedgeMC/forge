@@ -295,7 +295,9 @@ impl Function {
     }
 
     /// True if this function's signature, values, or laid-out instructions use
-    /// `Type::V256`, `VConcat`, `VHalf`, or any 256-bit `VecShape`.
+    /// `Type::V256`, `VConcat`, `VHalf`, or any 256-bit `VecShape`. A
+    /// `VConcat` or `VHalf` between `v256` and `v512` counts: one of its
+    /// values is a `v256`.
     pub fn uses_v256(&self) -> bool {
         self.sig.uses_v256()
             || self.sigs.iter().any(Signature::uses_v256)
@@ -315,9 +317,85 @@ impl Function {
                 | InstData::VIcmp { shape, .. }
                 | InstData::VFcmp { shape, .. }
                 | InstData::VReduce { shape, .. }
-                | InstData::VBitmask { shape, .. } => shape.wide(),
+                | InstData::VBitmask { shape, .. } => shape.bits() == 256,
                 _ => false,
             })
+    }
+
+    /// True if this function's signature, values, or laid-out instructions use
+    /// `Type::V512` or any 512-bit `VecShape`.
+    pub fn uses_v512(&self) -> bool {
+        self.sig.uses_v512()
+            || self.sigs.iter().any(Signature::uses_v512)
+            || self.values.iter().any(|v| v.ty == Type::V512)
+            || self.layout_insts().any(|(_, i)| match *self.inst(i) {
+                InstData::Load { ty: Type::V512, .. }
+                | InstData::AtomicLoad { ty: Type::V512, .. }
+                | InstData::AtomicRmw { ty: Type::V512, .. }
+                | InstData::AtomicCas { ty: Type::V512, .. } => true,
+                InstData::Splat { shape, .. }
+                | InstData::ExtractLane { shape, .. }
+                | InstData::InsertLane { shape, .. }
+                | InstData::VUnary { shape, .. }
+                | InstData::VBinary { shape, .. }
+                | InstData::VIcmp { shape, .. }
+                | InstData::VFcmp { shape, .. }
+                | InstData::VReduce { shape, .. }
+                | InstData::VBitmask { shape, .. } => shape.bits() == 512,
+                _ => false,
+            })
+    }
+
+    /// `(self.uses_v256(), self.uses_v512())` in one walk over the values and
+    /// the laid-out instructions instead of two: a code generator asks both
+    /// for every function it compiles, and almost none uses either.
+    pub fn vector_widths(&self) -> (bool, bool) {
+        let mut w256 = self.sig.uses_v256() || self.sigs.iter().any(Signature::uses_v256);
+        let mut w512 = self.sig.uses_v512() || self.sigs.iter().any(Signature::uses_v512);
+        if w256 && w512 {
+            return (true, true);
+        }
+        for v in &self.values {
+            match v.ty {
+                Type::V256 => w256 = true,
+                Type::V512 => w512 = true,
+                _ => continue,
+            }
+            if w256 && w512 {
+                return (true, true);
+            }
+        }
+        for (_, i) in self.layout_insts() {
+            match *self.inst(i) {
+                InstData::VConcat { .. } | InstData::VHalf { .. } => w256 = true,
+                InstData::Load { ty, .. }
+                | InstData::AtomicLoad { ty, .. }
+                | InstData::AtomicRmw { ty, .. }
+                | InstData::AtomicCas { ty, .. } => match ty {
+                    Type::V256 => w256 = true,
+                    Type::V512 => w512 = true,
+                    _ => continue,
+                },
+                InstData::Splat { shape, .. }
+                | InstData::ExtractLane { shape, .. }
+                | InstData::InsertLane { shape, .. }
+                | InstData::VUnary { shape, .. }
+                | InstData::VBinary { shape, .. }
+                | InstData::VIcmp { shape, .. }
+                | InstData::VFcmp { shape, .. }
+                | InstData::VReduce { shape, .. }
+                | InstData::VBitmask { shape, .. } => match shape.bits() {
+                    256 => w256 = true,
+                    512 => w512 = true,
+                    _ => continue,
+                },
+                _ => continue,
+            }
+            if w256 && w512 {
+                break;
+            }
+        }
+        (w256, w512)
     }
 
     // ---------------------------------------------------------------- blocks
@@ -560,6 +638,7 @@ impl Function {
             | InstData::Fconst { .. }
             | InstData::VariadicStart
             | InstData::StackAddr { .. }
+            | InstData::Lifetime { .. }
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
             | InstData::Fence { .. }
@@ -631,7 +710,6 @@ impl Function {
                 lst(normal.args, &mut f);
                 lst(unwind.args, &mut f)
             }
-            InstData::Lifetime { addr, .. } => f(*addr),
         }
     }
 
@@ -655,6 +733,7 @@ impl Function {
             | InstData::Fconst { .. }
             | InstData::VariadicStart
             | InstData::StackAddr { .. }
+            | InstData::Lifetime { .. }
             | InstData::SymbolAddr { .. }
             | InstData::TlsAddr { .. }
             | InstData::Fence { .. }
@@ -726,7 +805,6 @@ impl Function {
                 lst(pool, normal.args, &mut f);
                 lst(pool, unwind.args, &mut f)
             }
-            InstData::Lifetime { addr, .. } => *addr = f(*addr),
         }
     }
 

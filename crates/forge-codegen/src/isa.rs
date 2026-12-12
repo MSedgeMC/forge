@@ -110,6 +110,13 @@ pub enum RelocTarget {
     WasmType(u32),
     /// WebAssembly object-local unsigned 64x64->high64 multiply helper.
     WasmUmulhi64,
+    /// WebAssembly `__tls_base` global: the address of the running
+    /// thread's block of thread-local data.
+    WasmTlsBase,
+    /// WebAssembly `__cpp_exception` tag: the exceptions of the Itanium
+    /// C++ ABI, which Rust panics are (one `i32`, the address of the
+    /// `_Unwind_Exception`).
+    WasmCppException,
 }
 
 /// Relocation kinds. Names follow the instruction field being patched, not a
@@ -183,6 +190,11 @@ pub enum RelocKind {
     X86TpOff32,
     /// x86-64 ELF initial-exec TLS: RIP-relative GOT entry of the offset (`add r, [rip + sym@GOTTPOFF]`).
     X86GotTpOff32,
+    /// WebAssembly `R_WASM_MEMORY_ADDR_TLS_SLEB` (5-byte padded SLEB128,
+    /// with addend): the offset of a thread-local from `__tls_base`.
+    WasmMemoryAddrTlsSleb,
+    /// WebAssembly `R_WASM_TAG_INDEX_LEB` (5-byte padded ULEB128).
+    WasmTagIndexLeb,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -309,9 +321,12 @@ pub struct CxxHandler {
 }
 
 /// A literal shared by all loads of its low bits, at their widest width.
+/// `bits` holds bytes `0..16`, `hi` bytes `16..32` and `upper` bytes `32..64`
+/// (zero for a literal of 32 bytes or fewer).
 pub struct Literal {
     pub bits: u128,
     pub hi: u128,
+    pub upper: [u128; 2],
     pub size: u32,
     pub offset: u32,
 }
@@ -321,12 +336,16 @@ pub fn append_literals(code: &mut Vec<u8>, pool: &mut [Literal], padding: u8) ->
     let align = pool.iter().map(|c| c.size).max().unwrap_or(4);
     code.resize(code.len().next_multiple_of(align as usize), padding);
     // Widest first keeps every narrower entry naturally aligned.
-    for size in [32, 16, 8, 4] {
+    for size in [64, 32, 16, 8, 4] {
         for c in pool.iter_mut().filter(|c| c.size == size) {
             c.offset = code.len() as u32;
-            if size == 32 {
+            if size >= 32 {
                 code.extend_from_slice(&c.bits.to_le_bytes());
                 code.extend_from_slice(&c.hi.to_le_bytes());
+                if size == 64 {
+                    code.extend_from_slice(&c.upper[0].to_le_bytes());
+                    code.extend_from_slice(&c.upper[1].to_le_bytes());
+                }
             } else {
                 code.extend_from_slice(&c.bits.to_le_bytes()[..size as usize]);
             }
@@ -342,13 +361,20 @@ pub fn intern_literal(pool: &mut Vec<Literal>, bits: u128, size: u32) -> u32 {
 
 /// Intern a literal up to 32 bytes wide (`lo` in bytes `0..16`, `hi` in bytes `16..32`).
 pub fn intern_literal256(pool: &mut Vec<Literal>, lo: u128, hi: u128, size: u32) -> u32 {
-    let index = match pool.iter().position(|c| c.bits == lo && c.hi == hi) {
+    intern_literal512(pool, [lo, hi, 0, 0], size)
+}
+
+/// Intern a literal up to 64 bytes wide: `words[i]` holds bytes
+/// `16 * i..16 * i + 16`. A full-width entry is 64-byte aligned.
+pub fn intern_literal512(pool: &mut Vec<Literal>, words: [u128; 4], size: u32) -> u32 {
+    let [lo, hi, upper @ ..] = words;
+    let index = match pool.iter().position(|c| c.bits == lo && c.hi == hi && c.upper == upper) {
         Some(i) => {
             pool[i].size = pool[i].size.max(size);
             i
         }
         None => {
-            pool.push(Literal { bits: lo, hi, size, offset: 0 });
+            pool.push(Literal { bits: lo, hi, upper, size, offset: 0 });
             pool.len() - 1
         }
     };
@@ -600,5 +626,73 @@ mod literal256_tests {
         assert_eq!(pool[i0 as usize].offset, 96);
         assert_eq!(&code[32..48], &0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10u128.to_le_bytes());
         assert_eq!(&code[48..64], &0x1112_1314_1516_1718_191a_1b1c_1d1e_1f20u128.to_le_bytes());
+    }
+
+    #[test]
+    fn literal512_intern_and_append_aligns_to_64_bytes() {
+        let words = [
+            0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10,
+            0x1112_1314_1516_1718_191a_1b1c_1d1e_1f20,
+            0x2122_2324_2526_2728_292a_2b2c_2d2e_2f30,
+            0x3132_3334_3536_3738_393a_3b3c_3d3e_3f40,
+        ];
+        let mut pool = Vec::new();
+        let i0 = intern_literal(&mut pool, 0x1122_3344, 4);
+        let i1 = intern_literal512(&mut pool, words, 64);
+        let i2 = intern_literal256(&mut pool, words[0], words[1], 32);
+        let i3 = intern_literal(&mut pool, words[0], 16);
+        // The same 64 bytes reuse their entry.
+        assert_eq!(intern_literal512(&mut pool, words, 64), i1);
+        // The same low words with other upper words are other literals.
+        assert!(i1 != i2 && i2 != i3 && i1 != i3);
+        let mut other = words;
+        other[3] ^= 1;
+        let i4 = intern_literal512(&mut pool, other, 64);
+        assert_ne!(i4, i1);
+        // A narrower literal has no upper words, whichever way it is interned.
+        assert_eq!(intern_literal512(&mut pool, [words[0], words[1], 0, 0], 32), i2);
+        assert_eq!(intern_literal512(&mut pool, [words[0], 0, 0, 0], 16), i3);
+        assert_eq!(pool.len(), 5);
+
+        let mut code = vec![0x90; 13];
+        let align = append_literals(&mut code, &mut pool, 0xCC);
+        assert_eq!(align, 64);
+        assert!(code[13..64].iter().all(|&b| b == 0xCC));
+        // Widest first: each entry is aligned to its own size.
+        assert_eq!(pool[i1 as usize].offset, 64);
+        assert_eq!(pool[i4 as usize].offset, 128);
+        assert_eq!(pool[i2 as usize].offset, 192);
+        assert_eq!(pool[i3 as usize].offset, 224);
+        assert_eq!(pool[i0 as usize].offset, 240);
+        assert_eq!(code.len(), 244);
+        for (i, word) in words.iter().enumerate() {
+            assert_eq!(&code[64 + 16 * i..80 + 16 * i], &word.to_le_bytes());
+        }
+        assert_eq!(&code[176..192], &other[3].to_le_bytes());
+        assert_eq!(&code[192..208], &words[0].to_le_bytes());
+        assert_eq!(&code[208..224], &words[1].to_le_bytes());
+        assert_eq!(&code[224..240], &words[0].to_le_bytes());
+        assert_eq!(&code[240..244], &0x1122_3344u32.to_le_bytes());
+    }
+
+    /// A pool without a 64-byte entry is laid out as it was before the
+    /// pool could hold one.
+    #[test]
+    fn literal_pools_without_wide_entries_are_unchanged() {
+        let mut pool = Vec::new();
+        let a = intern_literal(&mut pool, 0xdead_beef, 4);
+        let b = intern_literal(&mut pool, 0x0123_4567_89ab_cdef, 8);
+        let c = intern_literal(&mut pool, 0xdead_beef, 8);
+        assert_eq!(a, c, "one entry, at its widest load");
+        let mut code = vec![0x90; 5];
+        assert_eq!(append_literals(&mut code, &mut pool, 0xCC), 8);
+        assert_eq!((pool[a as usize].offset, pool[b as usize].offset), (8, 16));
+        assert_eq!(code.len(), 24);
+        assert!(pool.iter().all(|l| l.hi == 0 && l.upper == [0; 2]));
+
+        let mut empty: Vec<Literal> = Vec::new();
+        let mut code = vec![0x90; 5];
+        assert_eq!(append_literals(&mut code, &mut empty, 0xCC), 4);
+        assert_eq!(code.len(), 8);
     }
 }

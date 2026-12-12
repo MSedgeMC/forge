@@ -558,37 +558,37 @@ pub fn atomic_rmw(op: AtomicRmwOp, ty: Type, old: u128, v: u128) -> u128 {
     )
 }
 
-// ---- vectors (128-bit and 256-bit) ----
+// ---- vectors (128-bit, 256-bit and 512-bit) ----
 
 /// Lane `i` of 128-bit `v` viewed as `shape` (zero-extended bits).
 pub fn lane(shape: VecShape, v: u128, i: u32) -> u128 {
-    debug_assert!(!shape.wide());
+    debug_assert!(shape.bits() == 128);
     let w = shape.lane_bits();
     (v >> (i * w)) & ty_mask(shape.lane_ty())
 }
 
 /// 128-bit `v` with lane `i` replaced by `x`.
 pub fn set_lane(shape: VecShape, v: u128, i: u32, x: u128) -> u128 {
-    debug_assert!(!shape.wide());
+    debug_assert!(shape.bits() == 128);
     let w = shape.lane_bits();
     let m = ty_mask(shape.lane_ty()) << (i * w);
     (v & !m) | ((x << (i * w)) & m)
 }
 
 pub fn splat(shape: VecShape, x: u128) -> u128 {
-    debug_assert!(!shape.wide());
+    debug_assert!(shape.bits() == 128);
     (0..shape.lanes()).fold(0, |v, i| set_lane(shape, v, i, x))
 }
 
 fn lanewise(shape: VecShape, f: impl Fn(u32) -> u128) -> u128 {
-    debug_assert!(!shape.wide());
+    debug_assert!(shape.bits() == 128);
     (0..shape.lanes()).fold(0, |v, i| set_lane(shape, v, i, f(i)))
 }
 
 /// Lane-wise unary op; for conversions `shape` is the result shape and the
 /// operand has same-width lanes of the other kind.
 pub fn vunary(op: UnaryOp, shape: VecShape, x: u128) -> u128 {
-    debug_assert!(!shape.wide());
+    debug_assert!(shape.bits() == 128);
     let from = match op {
         UnaryOp::SToF | UnaryOp::UToF => shape.as_int(),
         UnaryOp::FToSSat | UnaryOp::FToUSat => shape.as_float().expect("ftos on a shape without float lanes"),
@@ -598,7 +598,7 @@ pub fn vunary(op: UnaryOp, shape: VecShape, x: u128) -> u128 {
 }
 
 pub fn vbinary(op: BinaryOp, shape: VecShape, a: u128, b: u128) -> u128 {
-    debug_assert!(!shape.wide());
+    debug_assert!(shape.bits() == 128);
     if op == BinaryOp::Swizzle {
         return lanewise(shape, |i| {
             let k = lane(shape, b, i);
@@ -611,13 +611,13 @@ pub fn vbinary(op: BinaryOp, shape: VecShape, a: u128, b: u128) -> u128 {
 }
 
 pub fn vicmp(cc: IntCC, shape: VecShape, a: u128, b: u128) -> u128 {
-    debug_assert!(!shape.wide());
+    debug_assert!(shape.bits() == 128);
     let t = shape.lane_ty();
     lanewise(shape, |i| if icmp(cc, t, lane(shape, a, i), lane(shape, b, i)) { ty_mask(t) } else { 0 })
 }
 
 pub fn vfcmp(cc: FloatCC, shape: VecShape, a: u128, b: u128) -> u128 {
-    debug_assert!(!shape.wide());
+    debug_assert!(shape.bits() == 128);
     let t = shape.lane_ty();
     lanewise(shape, |i| if fcmp(cc, t, lane(shape, a, i), lane(shape, b, i)) { ty_mask(t) } else { 0 })
 }
@@ -637,86 +637,88 @@ pub fn shuffle(a: u128, b: u128, idx: &[u8; 16]) -> u128 {
 
 /// Bit `i` = most significant bit of lane `i`.
 pub fn vbitmask(shape: VecShape, v: u128) -> u128 {
-    debug_assert!(!shape.wide());
+    debug_assert!(shape.bits() == 128);
     let w = shape.lane_bits();
     (0..shape.lanes()).fold(0, |acc, i| acc | ((v >> (i * w + w - 1)) & 1) << i)
 }
 
 /// Sequential left fold over the lanes: `op(op(l0, l1), l2) ...`.
 pub fn vreduce(op: BinaryOp, shape: VecShape, v: u128) -> u128 {
-    debug_assert!(!shape.wide());
+    debug_assert!(shape.bits() == 128);
     let t = shape.lane_ty();
     (1..shape.lanes()).fold(lane(shape, v, 0), |acc, i| {
         binary(op, t, acc, lane(shape, v, i)).expect("trapping vector reduction")
     })
 }
 
-pub fn splat_256(shape: VecShape, x: u128) -> [u128; 2] {
-    debug_assert!(shape.wide());
-    let half = splat(shape.half(), x);
-    [half, half]
+// The functions below take any shape. A value is four 128-bit words, least
+// significant first; a shape narrower than 512 bits uses the low words and
+// leaves the others zero. Each word holds whole lanes, so every lane-wise
+// operation runs word by word on the 128-bit shape of the same lane type.
+
+/// Number of 128-bit words a value of `shape` occupies: 1, 2 or 4.
+#[inline]
+fn words_of(shape: VecShape) -> usize {
+    (shape.bits() / 128) as usize
 }
 
-pub fn lane_256(shape: VecShape, v: [u128; 2], i: u32) -> u128 {
-    debug_assert!(shape.wide());
+fn wordwise(shape: VecShape, f: impl Fn(VecShape, usize) -> u128) -> [u128; 4] {
     let h = shape.half();
-    let half_lanes = h.lanes();
-    if i < half_lanes { lane(h, v[0], i) } else { lane(h, v[1], i - half_lanes) }
-}
-
-pub fn set_lane_256(shape: VecShape, mut v: [u128; 2], i: u32, x: u128) -> [u128; 2] {
-    debug_assert!(shape.wide());
-    let h = shape.half();
-    let half_lanes = h.lanes();
-    if i < half_lanes {
-        v[0] = set_lane(h, v[0], i, x);
-    } else {
-        v[1] = set_lane(h, v[1], i - half_lanes, x);
+    let mut out = [0u128; 4];
+    for (w, word) in out.iter_mut().enumerate().take(words_of(shape)) {
+        *word = f(h, w);
     }
+    out
+}
+
+pub fn splat_wide(shape: VecShape, x: u128) -> [u128; 4] {
+    let word = splat(shape.half(), x);
+    wordwise(shape, |_, _| word)
+}
+
+pub fn lane_wide(shape: VecShape, v: [u128; 4], i: u32) -> u128 {
+    let h = shape.half();
+    lane(h, v[(i / h.lanes()) as usize], i % h.lanes())
+}
+
+pub fn set_lane_wide(shape: VecShape, mut v: [u128; 4], i: u32, x: u128) -> [u128; 4] {
+    let h = shape.half();
+    let w = (i / h.lanes()) as usize;
+    v[w] = set_lane(h, v[w], i % h.lanes(), x);
     v
 }
 
-pub fn vunary_256(op: UnaryOp, shape: VecShape, x: [u128; 2]) -> [u128; 2] {
-    debug_assert!(shape.wide());
-    let h = shape.half();
-    [vunary(op, h, x[0]), vunary(op, h, x[1])]
+pub fn vunary_wide(op: UnaryOp, shape: VecShape, x: [u128; 4]) -> [u128; 4] {
+    wordwise(shape, |h, w| vunary(op, h, x[w]))
 }
 
-pub fn vbinary_256(op: BinaryOp, shape: VecShape, a: [u128; 2], b: [u128; 2]) -> [u128; 2] {
-    debug_assert!(shape.wide());
-    let h = shape.half();
-    [vbinary(op, h, a[0], b[0]), vbinary(op, h, a[1], b[1])]
+pub fn vbinary_wide(op: BinaryOp, shape: VecShape, a: [u128; 4], b: [u128; 4]) -> [u128; 4] {
+    wordwise(shape, |h, w| vbinary(op, h, a[w], b[w]))
 }
 
-pub fn vicmp_256(cc: IntCC, shape: VecShape, a: [u128; 2], b: [u128; 2]) -> [u128; 2] {
-    debug_assert!(shape.wide());
-    let h = shape.half();
-    [vicmp(cc, h, a[0], b[0]), vicmp(cc, h, a[1], b[1])]
+pub fn vicmp_wide(cc: IntCC, shape: VecShape, a: [u128; 4], b: [u128; 4]) -> [u128; 4] {
+    wordwise(shape, |h, w| vicmp(cc, h, a[w], b[w]))
 }
 
-pub fn vfcmp_256(cc: FloatCC, shape: VecShape, a: [u128; 2], b: [u128; 2]) -> [u128; 2] {
-    debug_assert!(shape.wide());
-    let h = shape.half();
-    [vfcmp(cc, h, a[0], b[0]), vfcmp(cc, h, a[1], b[1])]
+pub fn vfcmp_wide(cc: FloatCC, shape: VecShape, a: [u128; 4], b: [u128; 4]) -> [u128; 4] {
+    wordwise(shape, |h, w| vfcmp(cc, h, a[w], b[w]))
 }
 
-pub fn vselect_256(m: [u128; 2], a: [u128; 2], b: [u128; 2]) -> [u128; 2] {
-    [vselect(m[0], a[0], b[0]), vselect(m[1], a[1], b[1])]
+pub fn vselect_wide(m: [u128; 4], a: [u128; 4], b: [u128; 4]) -> [u128; 4] {
+    std::array::from_fn(|w| vselect(m[w], a[w], b[w]))
 }
 
-pub fn vbitmask_256(shape: VecShape, v: [u128; 2]) -> u128 {
-    debug_assert!(shape.wide());
+/// Bit `i` = most significant bit of lane `i` (up to 64 lanes).
+pub fn vbitmask_wide(shape: VecShape, v: [u128; 4]) -> u128 {
     let h = shape.half();
-    vbitmask(h, v[0]) | (vbitmask(h, v[1]) << h.lanes())
+    (0..words_of(shape)).fold(0, |acc, w| acc | (vbitmask(h, v[w]) << (w as u32 * h.lanes())))
 }
 
-pub fn vreduce_256(op: BinaryOp, shape: VecShape, v: [u128; 2]) -> u128 {
-    debug_assert!(shape.wide());
-    let h = shape.half();
+/// Sequential left fold over all the lanes, lowest lane first.
+pub fn vreduce_wide(op: BinaryOp, shape: VecShape, v: [u128; 4]) -> u128 {
     let t = shape.lane_ty();
-    let acc = vreduce(op, h, v[0]);
-    (0..h.lanes()).fold(acc, |acc, i| {
-        binary(op, t, acc, lane(h, v[1], i)).expect("trapping vector reduction")
+    (1..shape.lanes()).fold(lane_wide(shape, v, 0), |acc, i| {
+        binary(op, t, acc, lane_wide(shape, v, i)).expect("trapping vector reduction")
     })
 }
 

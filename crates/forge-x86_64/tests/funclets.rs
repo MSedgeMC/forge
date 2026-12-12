@@ -110,6 +110,61 @@ fn a_cleanup_runs_in_a_funclet_entered_with_its_selector() {
     assert!(note > funclet.start && note < funclet.end);
 }
 
+/// The normal code and the cleanup of the first call take the same panic
+/// path, whose call may unwind (#1199: tokio's `CurrentThread::shutdown`
+/// after tail merging).
+const SHARED_PANIC: &str = "func @shared_panic(i64, i64) -> i64 export {
+block0(v0: i64, v1: i64):
+  v2 = call @thrower(v0)
+  invoke block1, unwind block4
+block1:
+  brif v1, block2, block3
+block2: cold
+  v10 = call @thrower(v1)
+  invoke block6, unwind block7
+block3:
+  return v2
+block4: cold
+  v3 = landingpad
+  call @note(v0)
+  brif v1, block2, block5(v3)
+block5(v4: ptr): cold
+  call @_Unwind_Resume(v4)
+  trap 1
+block6: cold
+  trap 1
+block7: cold
+  v5 = landingpad
+  jump block5(v5)
+}
+";
+
+#[test]
+fn a_cleanup_runs_a_copy_of_the_panic_path_it_shares_with_the_parent() {
+    let m = module(SHARED_PANIC);
+    let cf = compile(&m, "shared_panic").unwrap();
+    let (parent_len, ranges, cxx) = parts(&cf);
+    // The cleanup funclet, then the entries of the two cleanups.
+    let [funclet, e0, e1] = ranges else { panic!("{ranges:?}") };
+    assert!(!funclet.handler && !e0.handler && !e1.handler);
+    assert!(find(&cf.code, funclet.start, &FUNCLET_ENTRY));
+    // Both calls of the parent unwind to a cleanup of their own, which
+    // continues to the caller.
+    assert_eq!(cxx.unwind_map.len(), 2);
+    assert!(cxx.unwind_map.iter().all(|s| s.to_state == -1 && s.action.is_some()));
+    assert!(cxx.try_blocks.is_empty());
+    // The panic's call: in the parent, with a state, and in the funclet.
+    let calls = calls_to(&m, &cf, "thrower");
+    let (parent, funclet_calls): (Vec<u32>, Vec<u32>) = calls.iter().partition(|&&c| c < parent_len);
+    assert_eq!(parent.len(), 2, "{calls:?}");
+    assert_eq!(funclet_calls.len(), 1, "{calls:?}");
+    assert!(funclet_calls[0] > funclet.start && funclet_calls[0] < funclet.end);
+    for c in parent {
+        let state = cxx.ip_to_state.iter().rev().find(|&&(ip, _)| ip <= c + 1).unwrap().1;
+        assert!(state >= 0, "call at {c}: {:?}", cxx.ip_to_state);
+    }
+}
+
 const CATCHER: &str = "func @catcher(i64) -> i64 export {
 block0(v0: i64):
   v1 = iconst.i64 1000
@@ -218,7 +273,7 @@ block5(v5: ptr): cold
 ",
     );
     let e = compile(&m, "f").unwrap_err().to_string();
-    assert!(e.contains("f: MSVC C++ EH: ") && e.contains("cleanup code returns"), "{e}");
+    assert!(e.contains("f: MSVC C++ EH: ") && e.contains("cleanup code continues in the code of catch handler"), "{e}");
 }
 
 #[test]
@@ -685,5 +740,7 @@ block4: cold
 }
 ";
     let cf = emit_and_check(aligned_loop, "loop_and_catch");
+    // 11. A cleanup that shares a panic path with the parent
+    emit_and_check(SHARED_PANIC, "shared_panic");
     assert!(cf.align >= 32, "expected 32-byte loop alignment to be preserved, got {}", cf.align);
 }

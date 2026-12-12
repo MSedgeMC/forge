@@ -497,6 +497,7 @@ impl PgoProfile {
         let mut files = Vec::new();
         collect_fprof_files(path, &mut files)?;
         files.sort();
+        dedupe_profile_files(&mut files);
         let mut merged = PgoProfile::new();
         for file in files {
             match std::fs::read(&file) {
@@ -520,6 +521,34 @@ impl PgoProfile {
         }
         merged.finalize();
         Ok(merged)
+    }
+}
+
+/// Drops the second and later names of one profile file. A file reachable
+/// through a symlink or a hard link has several directory entries but one set
+/// of counters: merging it once per name multiplies every counter and skews
+/// the hot/cold decisions FORGE_PGO_USE makes. `files` is sorted first, so the
+/// surviving name is deterministic.
+fn dedupe_profile_files(files: &mut Vec<PathBuf>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mut seen = FxHashSet::default();
+        files.retain(|path| match std::fs::metadata(path) {
+            Ok(meta) => seen.insert((meta.dev(), meta.ino())),
+            // Keep it: `load` reports it as unreadable and counts it ignored.
+            Err(_) => true,
+        });
+    }
+    #[cfg(not(unix))]
+    {
+        // Without a portable file identity, resolve the links instead: a
+        // symlinked profile still loads once (hard links load once per name).
+        let mut seen = FxHashSet::default();
+        files.retain(|path| match std::fs::canonicalize(path) {
+            Ok(real) => seen.insert(real),
+            Err(_) => true,
+        });
     }
 }
 
@@ -638,10 +667,44 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn directory_load_does_not_double_count_a_file_with_several_names() {
+        use std::os::unix::fs::symlink;
+
+        let dir =
+            std::env::temp_dir().join(format!("forge-fprof-file-alias-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = PgoProfile::from_entries(vec![FuncProfile {
+            name: "f".into(),
+            cfg_hash: 0xfeed,
+            num_blocks: 1,
+            num_counters: 1,
+            counters: vec![7],
+        }]);
+        std::fs::write(dir.join("a.fprof"), p.write_bytes()).unwrap();
+        // One file, three names: a hard link and a symlink to it.
+        std::fs::hard_link(dir.join("a.fprof"), dir.join("b.fprof")).unwrap();
+        symlink(dir.join("a.fprof"), dir.join("c.fprof")).unwrap();
+
+        let merged = PgoProfile::load(&dir).expect("directory load should succeed");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            merged.files_loaded(),
+            1,
+            "one file under three names must be loaded once"
+        );
+        assert_eq!(merged.files_ignored(), 0);
+        assert_eq!(merged.get("f", 0xfeed).unwrap().counters, vec![7]);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn directory_load_does_not_double_count_symlinked_alias() {
         use std::os::unix::fs::symlink;
 
-        let dir = std::env::temp_dir().join(format!("forge-fprof-symlink-alias-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("forge-fprof-symlink-alias-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let real = dir.join("real");
         std::fs::create_dir_all(&real).unwrap();
@@ -668,7 +731,8 @@ mod tests {
     fn directory_load_terminates_on_symlink_cycle() {
         use std::os::unix::fs::symlink;
 
-        let dir = std::env::temp_dir().join(format!("forge-fprof-symlink-cycle-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("forge-fprof-symlink-cycle-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let real = dir.join("real");
         std::fs::create_dir_all(&real).unwrap();

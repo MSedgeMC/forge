@@ -1466,12 +1466,32 @@ pub fn repair_block_counts(f: &mut Function) {
     //    loops with unknown backedges) from any known non-zero predecessor.
     // 3. Partial fallback pass: resolve remaining cyclic cold / disconnected blocks from
     //    partial zero predecessors or all-known successors.
+    //
+    // Walk in reverse post-order, not layout order: every predecessor but a back
+    // edge comes first, so a chain resolves in one sweep however the layout orders
+    // it. In layout order a chain placed behind its known head resolves one block
+    // per round; past the round cap the blocks still unknown are connected, not
+    // disconnected, and got the fallback (or a partial-predecessor underestimate).
+    // Unreachable blocks are not in the RPO and keep their layout order after it.
+    let mut order = reverse_postorder(f, &cfg);
+    {
+        let mut listed = vec![false; nb];
+        for &b in &order {
+            listed[b.index()] = true;
+        }
+        for &b in &f.layout {
+            if !listed[b.index()] {
+                listed[b.index()] = true;
+                order.push(b);
+            }
+        }
+    }
     let max_iters = f.layout.len().clamp(8, 64);
     let propagate = |f: &mut Function, allow_partial_nonzero: bool, allow_partial_any: bool| {
         for _ in 0..max_iters {
             let mut progress = false;
             let mut remaining = false;
-            for &b in &f.layout {
+            for &b in &order {
                 let bi = b.index();
                 if f.pgo_block_counts[bi] != PGO_COUNT_UNKNOWN {
                     continue;
@@ -2477,6 +2497,52 @@ block3:
                     panic!("post-O3 verify failed for target={target:?} counters={total_counters}: {e}")
                 });
             }
+        }
+    }
+
+    #[test]
+    fn repair_block_counts_resolves_a_chain_that_the_layout_reverses() {
+        // `blockM` is placed before a 250-block chain while its hot
+        // predecessor is the last link of that chain: in layout order the
+        // chain resolves one block per round and the round cap leaves
+        // `blockM` with the 500 of its other predecessor instead of the
+        // Kirchhoff bound 1000 + 500.
+        let n = 250usize;
+        let mut ir = String::from(
+            "func @long_chain(i8) -> i64 export {\nblock0(c: i8):\n  brif c, block1, blockC\nblockM(r: i64):\n  return r\n",
+        );
+        for k in (1..=n).rev() {
+            if k == n {
+                ir.push_str(&format!("block{k}:\n  v{k} = iconst.i64 {k}\n  jump blockM(v{k})\n"));
+            } else {
+                ir.push_str(&format!("block{k}:\n  v{k} = iconst.i64 {k}\n  jump block{}\n", k + 1));
+            }
+        }
+        ir.push_str("blockC:\n  vc = iconst.i64 7\n  jump blockM(vc)\n}\n");
+        let mut m = parse_module(&ir).unwrap();
+        verify_module(&m).unwrap();
+        let f = m.bodies.iter_mut().flatten().next().unwrap();
+        let (b0, bm, bc) = (f.layout[0], f.layout[1], *f.layout.last().unwrap());
+        f.pgo_entry_count = Some(1000);
+        f.pgo_block_counts = vec![PGO_COUNT_UNKNOWN; f.blocks.len()];
+        f.pgo_block_counts[b0.index()] = 1000;
+        f.pgo_block_counts[bc.index()] = 500;
+        repair_block_counts(f);
+        assert_eq!(
+            f.pgo_block_counts[bm.index()],
+            1500,
+            "merge block must get both predecessor flows, not a partial 500"
+        );
+
+        // The counts only steer the passes: the program still refines.
+        let before: Vec<_> = {
+            let mut i1 = forge_interp::Interpreter::new(&m);
+            [0i8, 1].iter().map(|&c| i1.call("long_chain", &[forge_interp::Val::i8(c)]).unwrap()).collect()
+        };
+        crate::optimize_module(&mut m, crate::OptLevel::O2);
+        let mut i2 = forge_interp::Interpreter::new(&m);
+        for (k, &c) in [0i8, 1].iter().enumerate() {
+            assert_eq!(i2.call("long_chain", &[forge_interp::Val::i8(c)]).unwrap(), before[k]);
         }
     }
 }

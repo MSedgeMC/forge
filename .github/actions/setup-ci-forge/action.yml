@@ -1,0 +1,75 @@
+name: Set up the Forge release CI builds with
+description: Unpacks a Forge release and restores the build store that scripts/ci/forge.sh compiles with.
+inputs:
+  version:
+    description: Release tag (v0.1.10), one whose archives have their SHA-256 below.
+    required: true
+  target:
+    description: Target triple of the runner.
+    required: true
+  store:
+    description: Name of the job's store among the caches (the jobs that run together each have their own).
+    required: true
+  repository:
+    description: Repository whose releases carry the archive.
+    default: 0xtlt/forge
+runs:
+  using: composite
+  steps:
+    - name: Install Forge ${{ inputs.version }}
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        TARGET: ${{ inputs.target }}
+        REPOSITORY: ${{ inputs.repository }}
+      run: |
+        set -euo pipefail
+        # Not ~/.forge: the tests must never find this release as the
+        # installed Forge. Only scripts/ci/forge.sh knows where it is.
+        home="$RUNNER_TEMP/ci-forge"
+        echo "CI_FORGE_HOME=$home" >> "$GITHUB_ENV"
+        echo "CI_FORGE_STORE=$RUNNER_TEMP/ci-forge-store" >> "$GITHUB_ENV"
+        asset="forge-$VERSION-$TARGET.tar.gz"
+        # The archives CI runs, by their SHA-256: written here and not read
+        # from the release's SHA256SUMS.txt, which whoever can replace an
+        # archive can replace too. A new version needs its three lines (from
+        # its SHA256SUMS.txt) before CI_FORGE_VERSION names it.
+        case "$asset" in
+          forge-v0.1.10-x86_64-unknown-linux-gnu.tar.gz) expected=f60adb6b3b7697d621ac3382e4b6426c4827ce35602b68d8bfb3b8d735cdbf9d ;;
+          forge-v0.1.10-aarch64-unknown-linux-gnu.tar.gz) expected=4a73ff791cccd591cb50ab8eb2d0b92fd28044d4b4fd47aba71c6658e140a4b4 ;;
+          forge-v0.1.10-aarch64-apple-darwin.tar.gz) expected=774fa31a2d416062dbde959a3955ac2f0f8f0c26a86d2223d6ab2049286ba825 ;;
+          *)
+            echo "::error::no SHA-256 for $asset in .github/actions/setup-ci-forge/action.yml"
+            exit 1
+            ;;
+        esac
+        base="https://github.com/$REPOSITORY/releases/download/$VERSION"
+        tmp=$(mktemp -d)
+        trap 'rm -rf "$tmp"' EXIT
+        # A release that cannot be downloaded is not a failed build:
+        # scripts/ci/forge.sh goes back to plain cargo.
+        if ! curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 300 -o "$tmp/$asset" "$base/$asset"; then
+          echo "::warning::could not download Forge $VERSION for $TARGET: building with plain cargo"
+          exit 0
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          actual=$(sha256sum "$tmp/$asset" | cut -d' ' -f1)
+        else
+          actual=$(shasum -a 256 "$tmp/$asset" | cut -d' ' -f1)
+        fi
+        if [ "$expected" != "$actual" ]; then
+          echo "::error::SHA-256 mismatch for $asset: expected $expected, got $actual"
+          exit 1
+        fi
+        mkdir -p "$home"
+        tar -xzf "$tmp/$asset" -C "$home"
+        "$home/bin/forge" --forge-version
+
+    - name: Restore the build store
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ${{ runner.temp }}/ci-forge-store
+          ${{ runner.temp }}/ci-forge/native-cache
+        key: forge-store-${{ inputs.version }}-${{ inputs.store }}-${{ inputs.target }}-${{ github.sha }}
+        restore-keys: forge-store-${{ inputs.version }}-${{ inputs.store }}-${{ inputs.target }}-

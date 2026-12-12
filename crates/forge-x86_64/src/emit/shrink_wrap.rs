@@ -133,7 +133,7 @@ fn rewrite_pre_inst(
         | MInst::Asm { .. }
         | MInst::Invoke { .. }
         | MInst::TailCall { .. }
-        | MInst::TailCallInd { .. }
+        | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. }
         | MInst::TlsAddr { .. }
         | MInst::StackAddr { .. }
         | MInst::JumpTable { .. }
@@ -155,6 +155,7 @@ fn rewrite_pre_inst(
         | MInst::Store { mem, .. }
         | MInst::StoreImm { mem, .. }
         | MInst::VAluMem { mem, .. }
+        | MInst::EvexTernMem { mem, .. }
         | MInst::LockCmpxchg { mem, .. }
         | MInst::LockXadd { mem, .. }
         | MInst::Xchg { mem, .. }
@@ -399,6 +400,7 @@ fn analyze_guard_block(
             | MInst::FConst { rd, .. }
             | MInst::VConst { rd, .. }
             | MInst::VConst256 { rd, .. }
+            | MInst::VConst512 { rd, .. }
             | MInst::SymbolAddr { rd, .. }
             | MInst::Load { rd, mem: AMode::InArg { .. }, .. }
                 if !rd.is_virtual() && callee_saved.contains(rd.to_preg()) =>
@@ -509,7 +511,7 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             | MInst::Asm { .. }
             | MInst::Invoke { .. }
             | MInst::TailCall { .. }
-            | MInst::TailCallInd { .. }
+            | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. }
             | MInst::TlsAddr { .. }
             | MInst::StackAddr { .. }
             | MInst::JumpTable { .. }
@@ -529,6 +531,7 @@ fn block_ret_candidate(lc: &LowerCtx, li: usize, edits: &[Edit], remat_def: &[u3
             | MInst::Store { mem, .. }
             | MInst::StoreImm { mem, .. }
             | MInst::VAluMem { mem, .. }
+            | MInst::EvexTernMem { mem, .. }
             | MInst::LockCmpxchg { mem, .. }
             | MInst::LockXadd { mem, .. }
             | MInst::Xchg { mem, .. }
@@ -608,7 +611,7 @@ pub(super) fn plan(
                 | MInst::Asm { .. }
                 | MInst::Invoke { .. }
                 | MInst::TailCall { .. }
-                | MInst::TailCallInd { .. }
+                | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. }
                 | MInst::TlsAddr { .. }
                 | MInst::JumpTable { .. }
                 | MInst::LoadFs { .. }
@@ -628,6 +631,7 @@ pub(super) fn plan(
                 | MInst::Store { mem, .. }
                 | MInst::StoreImm { mem, .. }
                 | MInst::VAluMem { mem, .. }
+                | MInst::EvexTernMem { mem, .. }
                 | MInst::LockCmpxchg { mem, .. }
                 | MInst::LockXadd { mem, .. }
                 | MInst::Xchg { mem, .. }
@@ -702,7 +706,7 @@ pub(super) fn plan(
                     }
                     has_term = true;
                 }
-                MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::Trap { .. } => {
+                MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. } | MInst::Trap { .. } => {
                     has_term = true;
                 }
                 _ => {}
@@ -1071,6 +1075,8 @@ mod tests {
             avx: false,
             avx2: false,
             ymm: false,
+            zmm: false,
+            features: crate::X86Features::default(),
             needs_vzeroupper: false,
             xscratch: 15,
             needs_frame: true,

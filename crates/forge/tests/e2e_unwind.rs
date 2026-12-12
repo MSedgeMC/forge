@@ -894,3 +894,170 @@ int main() {
         assert_eq!(common::run_lang(tag, &ir, cpp, opt, "cpp"), want, "{tag}");
     }
 }
+
+/// `@teardown` takes the same panic path (`@fail`, which does not return)
+/// in its normal code and in the cleanup of its first call, as tokio's
+/// `CurrentThread::shutdown` does with a failed `RefCell::borrow_mut`
+/// (#1199). The call of `@fail` unwinds to a cleanup that does some work,
+/// so it stays an `invoke`. `merged`: one block for both, as tail merging
+/// leaves them; otherwise a copy each, which tail merging merges at O2.
+fn teardown_ir(merged: bool) -> String {
+    let cleanup_panic = if merged { "block2" } else { "block8" };
+    let mut ir = format!(
+        "unwind
+decl @thrower(i64) -> i64 import
+decl @note(i64) import nounwind
+decl @fail(i64) import cold
+decl @_Unwind_Resume(ptr) import cold
+func @teardown(i64, i64) -> i64 export noinline {{
+block0(v0: i64, v1: i64):
+  v2 = call @thrower(v0)
+  invoke block1, unwind block4
+block1:
+  brif v1, block2, block3
+block2: cold
+  v10 = iconst.i64 7
+  call @fail(v10)
+  invoke block6, unwind block7
+block3:
+  return v2
+block4: cold
+  v3 = landingpad
+  call @note(v0)
+  brif v1, {cleanup_panic}, block5(v3)
+block5(v4: ptr): cold
+  call @_Unwind_Resume(v4)
+  trap 1
+block6: cold
+  trap 1
+block7: cold
+  v5 = landingpad
+  jump block11(v5)
+block11(v13: ptr): cold
+  call @note(v1)
+  jump block5(v13)
+"
+    );
+    if !merged {
+        ir += "block8: cold
+  v11 = iconst.i64 7
+  call @fail(v11)
+  invoke block9, unwind block10
+block9: cold
+  trap 1
+block10: cold
+  v12 = landingpad
+  jump block11(v12)
+";
+    }
+    ir += "}\n";
+    ir
+}
+
+/// A cleanup that continues in the normal code's panic path runs it to its
+/// end (on MSVC, a copy of it in the cleanup funclet: #1199), and the
+/// normal code's own call of it still unwinds through its pad.
+#[test]
+fn a_cleanup_runs_the_panic_path_it_shares_with_normal_code() {
+    require_cc!();
+    let t = common::test_triple();
+    if !landing_pads(&t) {
+        eprintln!("skipping: no landing pads on {t}");
+        return;
+    }
+    let cpp = r#"
+#include <cstdio>
+#include <cstdint>
+#include <cstdlib>
+#include <stdexcept>
+#include "forge-test-personality.h"
+extern "C" int64_t teardown(int64_t, int64_t);
+static bool exit_in_fail;
+extern "C" void note(int64_t v) { std::printf("note %lld\n", (long long)v); }
+extern "C" int64_t thrower(int64_t a) {
+  if (a == 13) throw std::runtime_error("boom");
+  return a * 2;
+}
+extern "C" void fail(int64_t v) {
+  std::printf("fail %lld\n", (long long)v);
+  if (exit_in_fail) {
+    std::fflush(stdout);
+    std::exit(0);
+  }
+  throw std::runtime_error("fail");
+}
+int main(int argc, char **) {
+  if (argc > 1) {
+    // The cleanup of the first call takes the panic path: `fail` ends the
+    // program there (an exception would leave the cleanup). Without a
+    // handler, unwinding would terminate before running the cleanup.
+    exit_in_fail = true;
+    try {
+      teardown(13, 1);
+    } catch (...) {
+    }
+    std::printf("returned\n");
+    return 1;
+  }
+  const int64_t cases[][2] = {{5, 0}, {13, 0}, {5, 1}};
+  for (auto &c : cases) {
+    try {
+      std::printf("%lld\n", (long long)teardown(c[0], c[1]));
+    } catch (const std::exception &e) {
+      std::printf("caught %s\n", e.what());
+    }
+  }
+  return 0;
+}
+"#;
+    for merged in [true, false] {
+        let ir = teardown_ir(merged);
+        for (k, opt) in [forge::OptLevel::O0, forge::OptLevel::O1, forge::OptLevel::O2, forge::OptLevel::O3].into_iter().enumerate() {
+            let tag = format!("teardown{}{k}", if merged { "_merged" } else { "" });
+            let driver = common::build_driver(&tag, &ir, cpp, opt, "cpp");
+            assert_eq!(driver.run(&[]), "10\nnote 13\ncaught boom\nfail 7\nnote 1\ncaught fail\n", "{tag}");
+            assert_eq!(driver.run(&["cleanup"]), "note 13\nfail 7\n", "{tag}");
+        }
+    }
+}
+
+/// `@teardown` for `x86_64-pc-windows-msvc`, on any host: its cleanup
+/// funclet gets a copy of the panic path it shares with the normal code
+/// (#1199: "cleanup code continues in the function's normal code"), and
+/// the function's unwind info names `__CxxFrameHandler3`.
+#[test]
+fn msvc_cleanup_funclets_copy_the_panic_path_they_share() {
+    let test = "msvc_cleanup_funclets_copy_the_panic_path_they_share";
+    if std::env::var("FORGE_EXPERIMENTAL_WINDOWS").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env("FORGE_EXPERIMENTAL_WINDOWS", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _, RelocationTarget};
+    for merged in [true, false] {
+        for opt in [forge::OptLevel::O0, forge::OptLevel::O1, forge::OptLevel::O2, forge::OptLevel::O3] {
+            let m = forge::ir::parse::parse_module(&teardown_ir(merged)).unwrap();
+            let opts = forge::CompileOptions { triple: "x86_64-pc-windows-msvc".to_string(), opt_level: opt, verify: true, threads: 1, ..Default::default() };
+            let obj = forge::compile_module(m, &opts).unwrap_or_else(|e| panic!("merged {merged}, {opt:?}: {e}"));
+            let file = object::File::parse(&*obj).unwrap();
+            let named = |r: &object::Relocation, name: &str| {
+                let RelocationTarget::Symbol(s) = r.target() else { return false };
+                file.symbol_by_index(s).ok().and_then(|s| s.name().ok()) == Some(name)
+            };
+            let relocs = |prefix: &str, name: &str| {
+                file.sections()
+                    .filter(|s| s.name().is_ok_and(|n| n.starts_with(prefix)))
+                    .flat_map(|s| s.relocations().collect::<Vec<_>>())
+                    .filter(|(_, r)| named(r, name))
+                    .count()
+            };
+            // The normal code's call and the cleanup funclet's copy.
+            assert_eq!(relocs(".text", "fail"), 2, "merged {merged}, {opt:?}");
+            assert_eq!(relocs(".xdata", "__CxxFrameHandler3"), 1, "merged {merged}, {opt:?}");
+        }
+    }
+}

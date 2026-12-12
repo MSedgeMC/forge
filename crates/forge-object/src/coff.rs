@@ -97,7 +97,7 @@ fn retention_groups(
                         independent[nf + dcanon[d.index()] as usize] = true;
                     }
                 }
-                RelocTarget::WasmStackPointer | RelocTarget::WasmIndirectTable | RelocTarget::WasmType(_) | RelocTarget::WasmUmulhi64 => {}
+                RelocTarget::WasmStackPointer | RelocTarget::WasmIndirectTable | RelocTarget::WasmType(_) | RelocTarget::WasmUmulhi64 | RelocTarget::WasmTlsBase | RelocTarget::WasmCppException => {}
             }
         }
     }
@@ -216,10 +216,11 @@ pub(crate) fn write(
             text_leader.push(text_leader[rep]);
             continue;
         }
-        // Addends go into the instructions.
+        // Addends go into the instructions. An Abs64 field is its own
+        // addend (the object writer puts it in the 8 bytes), as on AMD64.
         let mut code = std::borrow::Cow::Borrowed(cf.code.as_slice());
         for r in &cf.relocs {
-            if !amd64 && r.addend != 0 {
+            if !amd64 && r.addend != 0 && r.kind != RelocKind::Abs64 {
                 patch_addend(code.to_mut(), r.offset as usize, r.kind, r.addend)
                     .map_err(|m| ObjectError(format!("{}: {m}", d.name)))?;
             }
@@ -374,9 +375,12 @@ pub(crate) fn write(
             size: 0,
             kind: SymbolKind::Data,
             scope: scope_of(d.linkage),
-            // Thread-locals have no COMDAT either, so a weak one stays a weak
-            // external instead of a strong copy.
-            weak: tls && d.linkage == Linkage::Weak,
+            // Weak data is a weak external whose default symbol holds the
+            // definition (object writes both). In a COMDAT, a strong
+            // definition in another object must override it, not collide
+            // with it; thread-locals have no COMDAT, so a weak one must not
+            // become a strong copy either.
+            weak: d.linkage == Linkage::Weak,
             section: SymbolSection::Undefined,
             flags: SymbolFlags::None,
         });
@@ -431,6 +435,7 @@ pub(crate) fn write(
                 match r.kind {
                     RelocKind::X86SecRel32 => (pe::IMAGE_REL_AMD64_SECREL, r.addend),
                     RelocKind::X86CallPc32 | RelocKind::X86PcRel32 => (pe::IMAGE_REL_AMD64_REL32, r.addend - 4),
+                    RelocKind::Abs64 => (pe::IMAGE_REL_AMD64_ADDR64, r.addend),
                     _ => return err(format!("{}: unsupported AMD64 COFF relocation {:?}", decls.func(*id).name, r.kind)),
                 }
             } else {
@@ -438,7 +443,8 @@ pub(crate) fn write(
                 let word = obj.section(sec).data().get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
                 let typ = aarch64_reloc(r.kind, word)
                     .ok_or_else(|| ObjectError(format!("{}: relocation {:?} on {word:#010x} has no COFF form", decls.func(*id).name, r.kind)))?;
-                (typ, 0)
+                // An Abs64 field holds its addend itself, as on AMD64.
+                (typ, if r.kind == RelocKind::Abs64 { r.addend } else { 0 })
             };
             let symbol = syms.target(&mut obj, r.target);
             let addend = match r.target {
@@ -543,6 +549,13 @@ pub(crate) fn write(
             return err(format!("{}: malformed Win64 unwind record", d.name));
         }
         if let Some(mut record) = record {
+            if !amd64 && !cf.lsda.is_empty() {
+                // The ARM64 .xdata header's X bit says that an exception handler
+                // RVA (and the handler data) follows the unwind codes.
+                let mut header = u32::from_le_bytes(record[..4].try_into().unwrap());
+                header |= 1 << 20;
+                record.to_mut()[..4].copy_from_slice(&header.to_le_bytes());
+            }
             let own = own_section(d.linkage);
             let section = |obj: &mut Object<'_>, name: &[u8], slot: &mut Option<SectionId>| {
                 *slot.get_or_insert_with(|| {
@@ -706,6 +719,29 @@ pub(crate) fn write(
             group.extend(associated[k].1);
             group.extend(debug_s[k]);
             comdat(&mut obj, d.linkage, syms.funcs[id.index()].unwrap(), group);
+        }
+    }
+    // `#[used]`: the linker drops an unreferenced COMDAT of an archive
+    // member, so name each used global in `/INCLUDE:` as LLVM does on MSVC.
+    if triple.is_msvc() {
+        let mut directives = Vec::new();
+        let mut seen = rustc_hash::FxHashSet::default();
+        for (i, d) in decls.datas.iter().enumerate() {
+            if !d.used || d.linkage == Linkage::Import { continue; }
+            // A local symbol is invisible to the linker, which would fail
+            // on its `/INCLUDE:`; its section is kept with its object anyway.
+            let Some(sym) = syms.datas[i].filter(|&s| obj.symbol(s).scope != SymbolScope::Compilation) else { continue };
+            if !seen.insert(sym) { continue; }
+            let name = &obj.symbol(sym).name;
+            let bare = name.iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'@' | b'#'));
+            directives.extend_from_slice(b" /INCLUDE:");
+            if !bare { directives.push(b'"'); }
+            directives.extend_from_slice(name);
+            if !bare { directives.push(b'"'); }
+        }
+        if !directives.is_empty() {
+            let sec = obj.add_section(Vec::new(), b".drectve".to_vec(), SectionKind::Linker);
+            obj.append_section_data(sec, &directives, 1);
         }
     }
 
@@ -1491,6 +1527,31 @@ data @third export rodata align 8 zero 8 reloc 0 @__forge_alloc.e
     }
 
     #[test]
+    fn arm64_xdata_marks_the_exception_handler() {
+        let mut m = forge_ir::Module::new();
+        let f = m.declare_func("f", Default::default(), Linkage::Export);
+        let cf = CompiledFunction {
+            code: 0xD65F_03C0u32.to_le_bytes().to_vec(),
+            align: 4,
+            unwind: UnwindInfo::WindowsArm64 { frame: 0x0400_0000, varargs_home: false, reset_sp: false, epilogues: Vec::new().into() },
+            lsda: vec![0xff, 0xff, 0x01, 0x00],
+            num_insts: 1,
+            ..Default::default()
+        };
+        // Not MSVC: the Itanium LSDA goes after the handler RVA.
+        let target = Triple::parse("aarch64-pc-windows-gnu").unwrap();
+        let bytes = write(&target, &m.decls, &[(f, cf)], &ObjectOptions { unwind_info: true, ..Default::default() }).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let xdata = obj.section_by_name(".xdata").unwrap();
+        let header = u32::from_le_bytes(xdata.data().unwrap()[..4].try_into().unwrap());
+        assert_ne!(header & (1 << 20), 0, "the X bit marks the exception handler RVA");
+        assert!(
+            xdata.relocations().any(|(_, r)| matches!(r.flags(), RF::Coff { typ } if typ == pe::IMAGE_REL_ARM64_ADDR32NB)),
+            "the handler RVA follows the unwind codes"
+        );
+    }
+
+    #[test]
     fn windows_variadic_register_home_unwinds() {
         // With no saved pairs, fp/lr pop 16 + 64 bytes in the epilogue.
         let record = xdata(0x0400_0000, 64, true, true, &[48]).unwrap().unwrap();
@@ -2091,6 +2152,26 @@ block0(v0: i64):
     }
 
     #[test]
+    fn used_statics_are_included_on_msvc() {
+        let mut m = forge_ir::Module::new();
+        let f = m.declare_func("f", Default::default(), Linkage::Export);
+        for (name, linkage, used) in [("kept", Linkage::Export, true), ("a$b", Linkage::Export, true), ("hidden", Linkage::Local, true), ("plain", Linkage::Export, false)] {
+            let d = m.declare_data(name, linkage, DataKind::ReadOnly);
+            m.decls.define_data(d, 4, name.as_bytes().to_vec(), Vec::new());
+            m.decls.datas[d.index()].used = used;
+        }
+        let body = CompiledFunction { code: vec![0xc3], align: 4, ..Default::default() };
+        let drectve = |target: &str| {
+            let bytes = write(&Triple::parse(target).unwrap(), &m.decls, &[(f, body.clone())], &ObjectOptions::default()).unwrap();
+            let obj = object::File::parse(&*bytes).unwrap();
+            obj.section_by_name(".drectve").map(|s| String::from_utf8(s.data().unwrap().to_vec()).unwrap())
+        };
+        assert_eq!(drectve("x86_64-pc-windows-msvc").as_deref(), Some(" /INCLUDE:kept /INCLUDE:\"a$b\""));
+        assert_eq!(drectve("aarch64-pc-windows-msvc").as_deref(), Some(" /INCLUDE:kept /INCLUDE:\"a$b\""));
+        assert_eq!(drectve("x86_64-pc-windows-gnu"), None);
+    }
+
+    #[test]
     fn cold_text_section_emits_text_cold_and_pdata() {
         let mut m = forge_ir::Module::new();
         let hot = m.declare_func("hot_fn", Default::default(), Linkage::Export);
@@ -2144,5 +2225,59 @@ block0(v0: i64):
         }
         // Strong thread-locals keep their ordinary symbol.
         assert!(!obj.symbol_by_name("strong_tls").unwrap().is_weak());
+    }
+
+    #[test]
+    fn absolute_code_relocations_use_addr64() {
+        // An 8-byte absolute reference in code (`Abs64`, which `check_bounds`
+        // measures as 8 bytes) is an ADDR64 relocation on both COFF
+        // architectures, with its addend in the field.
+        for (target, text) in [("x86_64-pc-windows-msvc", ".text"), ("aarch64-pc-windows-msvc", ".text$f")] {
+            let mut m = forge_ir::Module::new();
+            let f = m.declare_func("f", Default::default(), Linkage::Export);
+            let d = m.declare_data("d", Linkage::Export, DataKind::ReadOnly);
+            m.decls.define_data(d, 8, vec![0; 8], vec![]);
+            let body = CompiledFunction {
+                code: vec![0x90; 12],
+                align: 8,
+                relocs: vec![Reloc { offset: 4, kind: K::Abs64, target: RelocTarget::Data(d), addend: 0x1234 }],
+                ..Default::default()
+            };
+            let bytes = write(&Triple::parse(target).unwrap(), &m.decls, &[(f, body)], &ObjectOptions::default()).unwrap();
+            let obj = object::File::parse(&*bytes).unwrap();
+            let sec = obj.section_by_name(text).unwrap();
+            let relocs: Vec<_> = sec.relocations().collect();
+            assert_eq!(relocs.len(), 1, "{target}");
+            let (off, r) = &relocs[0];
+            assert_eq!(*off, 4, "{target}");
+            let RF::Coff { typ } = r.flags() else { panic!() };
+            assert_eq!(typ, if text == ".text" { pe::IMAGE_REL_AMD64_ADDR64 } else { pe::IMAGE_REL_ARM64_ADDR64 }, "{target}");
+            let object::RelocationTarget::Symbol(sym) = r.target() else { panic!() };
+            assert_eq!(obj.symbol_by_index(sym).unwrap().name(), Ok("d"), "{target}");
+            assert_eq!(u64::from_le_bytes(sec.data().unwrap()[4..12].try_into().unwrap()), 0x1234, "{target}");
+        }
+    }
+
+    #[test]
+    fn weak_data_in_a_comdat_stays_weak() {
+        let mut m = forge_ir::Module::new();
+        let weak = m.declare_data("weak_data", Linkage::Weak, DataKind::Writable);
+        m.decls.define_data(weak, 4, 1u32.to_le_bytes().to_vec(), Vec::new());
+        let strong = m.declare_data("strong_data", Linkage::Export, DataKind::Writable);
+        m.decls.define_data(strong, 4, 2u32.to_le_bytes().to_vec(), Vec::new());
+        let target = Triple::parse("x86_64-pc-windows-msvc").unwrap();
+        let bytes = write(&target, &m.decls, &[], &ObjectOptions::default()).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        // The weak definition keeps its COMDAT, but its symbol is a weak
+        // external whose default holds the data: a strong definition in
+        // another object overrides it instead of being a duplicate.
+        let sym = obj.symbol_by_name("weak_data").unwrap();
+        assert!(sym.is_weak(), "a weak definition in a COMDAT must stay a weak external");
+        let default = obj.symbols().find(|s| s.name().unwrap_or("").starts_with(".weak.weak_data")).unwrap();
+        assert!(!default.is_weak() && default.section_index().is_some(), "the default symbol holds the definition");
+        let section = obj.section_by_index(default.section_index().unwrap()).unwrap();
+        let object::SectionFlags::Coff { characteristics } = section.flags() else { panic!() };
+        assert_ne!(characteristics & pe::IMAGE_SCN_LNK_COMDAT, 0, "the data keeps its discardable COMDAT");
+        assert!(!obj.symbol_by_name("strong_data").unwrap().is_weak());
     }
 }

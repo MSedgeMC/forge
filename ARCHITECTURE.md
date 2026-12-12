@@ -34,7 +34,7 @@ every layer small and fast.
 | `forge-codegen` | ISA-independent backend layer: `TargetIsa`, target triple lookup, legalization, register allocation. |
 | `forge-aarch64` | AArch64 backend (Apple / AAPCS64 / Windows ABIs). |
 | `forge-x86_64` | x86-64 backend for Darwin, Linux and Windows GNU. |
-| `forge-wasm` | wasm32 backend: relocatable WebAssembly objects for `wasm32-unknown-unknown`, `wasm32-wasip1` and `wasm32-wasip2`. |
+| `forge-wasm` | wasm32 backend: relocatable WebAssembly objects for `wasm32-unknown-unknown`, `wasm32-wasip1`, `wasm32-wasip1-threads` and `wasm32-wasip2`. |
 | `forge-object` | Object file emission behind a format-agnostic interface: native Mach-O, ELF and COFF writers, and Wasm through `forge-wasm`. |
 | `forge` | Facade: verify → optimize → parallel codegen → object bytes. |
 | `forge-tool` | `forge` CLI: the Cargo front-end and shared store ([docs/cli.md](docs/cli.md)), plus compile/disasm/bench of IR text files (like `llc`). |
@@ -82,9 +82,21 @@ only asks rustc's `FnAbi` how values are passed and maps it onto IR signatures.
 * Unwinding (`panic=unwind`) works on AArch64 Darwin/Linux, x86-64
   Darwin/Linux and x86_64-pc-windows-gnu.
   The MinGW runtime reads the handler RVA and LSDA from COFF `.xdata`.
-* SIMD: 128-bit vectors only. One `v128` type; each vector instruction names
-  its lane shape (`f64x2`, `i8x16`, ...), so scalar passes never see vector
-  operands by accident. 8-byte SIMD types run in the low half of a `v128`;
-  32-byte and larger SIMD types are still emulated lane by lane.
+* SIMD: `v128` on every target, plus `v256` (`ymm`, in a function with AVX)
+  and `v512` (`zmm`, in a function with AVX512F) on x86-64. Each vector
+  instruction names its lane shape (`f64x2`, `i8x16`, ...), so scalar passes
+  never see vector operands by accident. 8-byte SIMD types run in the low
+  half of a `v128`. Otherwise, lane-wise operations on 32-byte and larger
+  SIMD types run as one `v128` operation per 16-byte chunk, and the rest is
+  emulated lane by lane.
+* x86-64 run-time feature detection reports AVX512F, VL, BW, DQ and IFMA
+  by default (#1148): together, and only where the OS saves the `zmm` and
+  opmask state (`cpuid` OSXSAVE, then `XCR0 & 0xE6 == 0xE6`). It also
+  reports F16C with AVX, and CMPXCHG16B, MOVBE, RDRAND, RDSEED, ADX, ERMSB,
+  GFNI, VAES and AVX-VNNI (#1158), whose every intrinsic Forge lowers. The
+  other AVX-512 extensions stay masked. `FORGE_X86_EXPOSE=avx,avx2,fma,ext`
+  masks the AVX-512 group again for one build, and
+  `FORGE_X86_EXPOSE=avx,avx2,fma,avx512` the extensions
+  ([x86-64 CPU features](docs/x86-64-cpu-features.md)).
 * Scalar f128 arithmetic and casts are available on Windows x64 GNU.
   Debug information is target-dependent (see README). LTO is Forge's own whole-program mode (`forge`'s default for the executables of a release profile, `FORGE_LTO=1` elsewhere; the libraries hand over their bodies after inlining and the early pipeline): see `crates/rustc_codegen_forge/src/lto.rs`. Under `forge`, a library whose object no link will load stops after writing that module (a stub object; the crates that link it without the whole-program step compile the module: "libraries without native code" in the same file).

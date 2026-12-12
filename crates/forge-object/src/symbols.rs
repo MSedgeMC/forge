@@ -97,7 +97,7 @@ impl<'a> Symbols<'a> {
                 self.extra.insert(n, s);
                 s
             }
-            RelocTarget::WasmStackPointer | RelocTarget::WasmIndirectTable | RelocTarget::WasmType(_) | RelocTarget::WasmUmulhi64 => {
+            RelocTarget::WasmStackPointer | RelocTarget::WasmIndirectTable | RelocTarget::WasmType(_) | RelocTarget::WasmUmulhi64 | RelocTarget::WasmTlsBase | RelocTarget::WasmCppException => {
                 unreachable!("Wasm relocation target in ELF/COFF symbol table")
             }
         }

@@ -997,14 +997,19 @@ fn fold_and_sort_funcs_in(sections: &[(u8, Vec<u8>)], bodies: &mut Vec<Vec<u8>>)
         if let Some(segs) = &elems {
             for seg in segs {
                 for &f in &seg.funcs {
-                    if f >= num_imports {
-                        let d = (f - num_imports) as usize;
-                        if d < nd {
-                            freq[d] = freq[d].saturating_add(1);
-                        }
-                    }
+                    count_func_ref(f, num_imports, &mut freq);
                 }
             }
+        }
+        // An export or the start function also names a function index, and its
+        // LEB128 is as long as a call immediate of the same index.
+        if let Some(exps) = &exports {
+            for e in exps.iter().filter(|e| e.kind == 0x00) {
+                count_func_ref(e.index, num_imports, &mut freq);
+            }
+        }
+        if let Some(s) = start_fn {
+            count_func_ref(s, num_imports, &mut freq);
         }
         // Partition into the hottest `hot_slots` functions (which receive
         // 1-byte LEB128 indices < 128) followed by the rest, preserving
@@ -1243,6 +1248,16 @@ fn rewrite_body(body: &[u8], type_map: Option<&[u32]>, func_map: Option<&[u32]>)
         }
     }
     Some(o)
+}
+
+/// Count one reference to function `f` in the frequency table.
+fn count_func_ref(f: u32, num_imports: u32, freq: &mut [u32]) {
+    if f >= num_imports {
+        let d = (f - num_imports) as usize;
+        if d < freq.len() {
+            freq[d] = freq[d].saturating_add(1);
+        }
+    }
 }
 
 /// Count `call` / `return_call` / `ref.func` references to defined functions in
@@ -2238,5 +2253,63 @@ mod tests {
         let once = shrink_wasm(&m).unwrap();
         assert_eq!(outline(&once).unwrap().funcs.len(), levels as usize);
         assert_eq!(shrink_wasm(&once).unwrap(), once, "a second shrink must not fold more");
+    }
+
+    #[test]
+    fn frequency_sort_counts_export_references() {
+        // 129 functions: f0 calls f128, f128 is exported once and f127 is
+        // exported a hundred times. Ranking only call and element references
+        // puts f128 in the 1-byte index window and pushes f127 past index 127,
+        // which lengthens all hundred export entries naming f127: the module
+        // grew by 98 bytes. Counting export references keeps f127 in the
+        // window and the module shrinks.
+        let n = 129u32;
+        let types = vec![1, 0x60, 0, 0];
+        let mut funcs = Vec::new();
+        uleb(&mut funcs, n as u64);
+        funcs.extend(std::iter::repeat_n(0u8, n as usize));
+        let mut bodies = Vec::new();
+        for k in 0..n {
+            let mut b = vec![0u8]; // no locals
+            match k {
+                0 => {
+                    b.push(0x10); // call f128
+                    uleb(&mut b, 128);
+                }
+                1..=127 => {
+                    b.push(0x41); // i32.const k; drop
+                    sleb(&mut b, k as i128);
+                    b.push(0x1A);
+                }
+                _ => b.push(0x01), // nop
+            }
+            b.push(0x0B);
+            bodies.push(b);
+        }
+        // Canonical body lengths, so the only size change comes from the sort.
+        let mut code_sec = Vec::new();
+        uleb(&mut code_sec, bodies.len() as u64);
+        for b in &bodies {
+            uleb(&mut code_sec, b.len() as u64);
+            code_sec.extend_from_slice(b);
+        }
+        let mut exports = Vec::new();
+        uleb(&mut exports, 101);
+        for i in 0..100 {
+            let name = format!("e{i:03}");
+            uleb(&mut exports, name.len() as u64);
+            exports.extend_from_slice(name.as_bytes());
+            exports.push(0);
+            uleb(&mut exports, 127);
+        }
+        uleb(&mut exports, 2);
+        exports.extend_from_slice(b"zz");
+        exports.push(0);
+        uleb(&mut exports, 128);
+        let m = module(&[(1, types), (3, funcs), (7, exports), (10, code_sec)]);
+        let s = shrink_wasm(&m).unwrap();
+        check_shrunk(&m, &s).unwrap();
+        assert_eq!(shrink_wasm(&s).unwrap(), s, "frequency sorting must be idempotent");
+        assert!(s.len() <= m.len(), "the shrinker grew the module: {} -> {} bytes", m.len(), s.len());
     }
 }

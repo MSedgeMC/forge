@@ -58,6 +58,8 @@ fn transfer_safe_inst(f: &Function, cx: &PassCtx, d: &InstData) -> bool {
             flags.contains(MemFlags::NOTRAP) && !flags.contains(MemFlags::VOLATILE)
         }
         InstData::Call { callee, .. } => is_pure_backend_intrinsic(cx.decls.func(callee)),
+        // A lifetime marker neither traps nor leaves.
+        InstData::Lifetime { .. } => true,
         _ => d.is_pure(),
     }
 }
@@ -261,6 +263,11 @@ pub fn licm(f: &mut Function, cx: &PassCtx) -> bool {
                     InstData::MemOp { args: [d, _, n], .. } => {
                         let len = iconst_of(f, n).map_or(u64::MAX, |(_, k)| k as u64);
                         writes.push((crate::alias::loc(f, d, 0, len), b, i));
+                    }
+                    // A lifetime marker clobbers its slot, and only it.
+                    InstData::Lifetime { slot, .. } => {
+                        let size = u64::from(f.slots[slot.index()].size);
+                        writes.push((crate::alias::Loc { base: crate::alias::Base::Slot(slot), off: 0, size }, b, i));
                     }
                     ref d @ (InstData::Call { .. } | InstData::CallIndirect { .. }) => {
                         has_call = true;

@@ -24,13 +24,37 @@
 //! B:       jump H(c - 1, i')
 //! ```
 //! It runs `c0 + 1` times; `i'` may be used after the loop (the new length).
+//!
+//! A loop that copies adjacent elements forward becomes a `memcpy`
+//! ([`try_copy`]):
+//!
+//! ```text
+//! H(i, d, s): c = icmp ult i, n ; brif c, B, E(..)      G(i0, d0, s0): t = umax(n, i0) - i0
+//! B:          x = load.i32 s                         =>                memcpy d0, s0, t << 2
+//!             store x, d                                               jump E(..)
+//!             jump H(i + 1, d + 4, s + 4)
+//! ```
+//! (`chunks_exact_mut(4).zip(words)` copying words out as bytes: the
+//! `fill_bytes` of a block RNG.) Every header param steps by a constant, the
+//! tested one by 1; both addresses advance by the element size, from a
+//! pointer param or `base + (i << s)`. Blocks between `H` and the latch may
+//! branch to a `trap 1` that is never reached. A param used after the loop
+//! gets its final value, `p0 + step * t`.
+//!
+//! The source and the destination must be apart (`noalias` params, the alias
+//! analysis). When the destination instead starts a constant distance below
+//! the source (`a[i] = a[i + 1]`), every element is read before a store
+//! reaches it: a `memmove`. Above the source the loop repeats what it wrote,
+//! and stays a loop.
 
+use forge_ir::analysis::Cfg;
 use forge_ir::*;
 
 use crate::PassCtx;
+use crate::alias::{AliasInfo, Base, Loc, loc};
 use crate::util::*;
 
-pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
+pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
     let mut changed = false;
     for (h, b) in crate::vectorize::two_block_loops(f) {
         changed |= try_memset(f, h, b) || try_memset_countdown(f, h, b);
@@ -40,16 +64,386 @@ pub fn run(f: &mut Function, _cx: &PassCtx) -> bool {
         // `try_memset_countdown` aliases the value used after the loop.
         resolve_aliases(f);
     }
+    changed | copy_loops(f, cx)
+}
+
+/// Most instructions in the body of a copy loop.
+const MAX_COPY_BODY: usize = 48;
+
+fn copy_loops(f: &mut Function, cx: &PassCtx) -> bool {
+    // A copy stores what it loaded.
+    let copies = |f: &Function| {
+        f.layout_insts().any(|(_, i)| {
+            matches!(*f.inst(i), InstData::Store { value, .. } if matches!(f.value_inst_data(f.resolve(value)), Some(InstData::Load { .. })))
+        })
+    };
+    if !copies(f) {
+        return false;
+    }
+    let mut cfg = Cfg::compute(f);
+    let mut changed = false;
+    for chain in crate::vectorize::chain_loops(f, &cfg) {
+        if try_copy(f, cx, &cfg, &chain) {
+            changed = true;
+            remove_unreachable_blocks(f);
+            cfg = Cfg::compute(f);
+        }
+    }
     changed
 }
 
-enum FillByte {
+/// `c` if `v` is `p + c`, through `nonnull` and constant offsets.
+pub(crate) fn step_from(f: &Function, mut v: Value, p: Value) -> Option<i64> {
+    let mut c = 0i64;
+    for _ in 0..8 {
+        v = f.resolve(v);
+        if v == p {
+            return Some(c);
+        }
+        match *f.value_inst_data(v)? {
+            InstData::Unary { op: UnaryOp::NonNull, arg, .. } => v = arg,
+            InstData::Binary { op: BinaryOp::Iadd, args: [a, b] } => {
+                let (a, b) = (f.resolve(a), f.resolve(b));
+                if let Some(k) = iconst_sext(f, b) {
+                    c = c.wrapping_add(k);
+                    v = a;
+                } else {
+                    c = c.wrapping_add(iconst_sext(f, a)?);
+                    v = b;
+                }
+            }
+            InstData::Binary { op: BinaryOp::Isub, args: [a, b] } => {
+                c = c.wrapping_sub(iconst_sext(f, f.resolve(b))?);
+                v = a;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The loop `[H, B1, .., Bk]` of [`try_copy`]: the header params and what
+/// each gains per iteration.
+struct CopyLoop<'a> {
+    chain: &'a [Block],
+    body: Vec<Inst>,
+    params: Vec<Value>,
+    steps: Vec<i64>,
+}
+
+impl CopyLoop<'_> {
+    fn defines(&self, f: &Function, v: Value) -> bool {
+        match f.value_def(f.resolve(v)) {
+            ValueDef::Param(b, _) => self.chain.contains(&b),
+            ValueDef::Result(i, _) => self.body.contains(&i) || f.block_insts(self.chain[0]).contains(&i),
+            ValueDef::Alias(_) => true,
+        }
+    }
+
+    fn param(&self, f: &Function, v: Value) -> Option<usize> {
+        let v = f.resolve(v);
+        self.params.iter().position(|&p| p == v)
+    }
+
+    /// What `v` gains per iteration, modulo the pointer width, if it is
+    /// linear in the header params: `v` is then its value in the first
+    /// iteration plus that much per iteration.
+    fn delta(&self, f: &Function, v: Value, fuel: &mut u32) -> Option<i64> {
+        *fuel = fuel.checked_sub(1)?;
+        if let Some(k) = self.param(f, v) {
+            return Some(self.steps[k]);
+        }
+        if !self.defines(f, v) {
+            return Some(0);
+        }
+        match *f.value_inst_data(f.resolve(v))? {
+            InstData::Iconst { .. } => Some(0),
+            InstData::Unary { op: UnaryOp::NonNull, arg, .. } => self.delta(f, arg, fuel),
+            InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } => Some(self.delta(f, x, fuel)?.wrapping_add(self.delta(f, y, fuel)?)),
+            InstData::Binary { op: BinaryOp::Isub, args: [x, y] } => Some(self.delta(f, x, fuel)?.wrapping_sub(self.delta(f, y, fuel)?)),
+            InstData::Binary { op: BinaryOp::Ishl, args: [x, c] } => {
+                let c = iconst_of(f, f.resolve(c))?.1;
+                (c < u128::from(f.ptr_ty().bits())).then_some(())?;
+                Some(self.delta(f, x, fuel)?.wrapping_shl(c as u32))
+            }
+            _ => None,
+        }
+    }
+
+    /// The value of `v` (linear, see [`Self::delta`]) in the first
+    /// iteration, computed in `out` from the entry values `entry` of the
+    /// header params.
+    fn at_entry(&self, f: &mut Function, v: Value, entry: &[Value], out: &mut Vec<Inst>) -> Value {
+        let v = f.resolve(v);
+        if let Some(k) = self.param(f, v) {
+            return entry[k];
+        }
+        if !self.defines(f, v) {
+            return v;
+        }
+        let ty = f.value_type(v);
+        let data = match *f.value_inst_data(v).unwrap() {
+            InstData::Unary { op, ty, arg } => InstData::Unary { op, ty, arg: self.at_entry(f, arg, entry, out) },
+            InstData::Binary { op, args: [x, y] } => {
+                let x = self.at_entry(f, x, entry, out);
+                InstData::Binary { op, args: [x, self.at_entry(f, y, entry, out)] }
+            }
+            constant => constant,
+        };
+        let (i, r) = make1(f, data, ty);
+        out.push(i);
+        r
+    }
+}
+
+/// The accesses at `a` and `b`, whatever their extents, are in different
+/// objects.
+fn apart(f: &Function, cfg: &Cfg, a: &Loc, b: &Loc) -> bool {
+    let (Base::Val(x), Base::Val(y)) = (a.base, b.base) else { return false };
+    // `AliasInfo` may keep the root of the first source of a loop param.
+    crate::vectorize::noalias_roots(f, cfg).is_some_and(|roots| roots[x.index()].proven() && roots[y.index()].proven())
+        && !AliasInfo::compute(f).may_alias(a, b)
+}
+
+/// The copy loop of the module docs, over the blocks `chain` (the header
+/// first, the latch last).
+fn try_copy(f: &mut Function, cx: &PassCtx, cfg: &Cfg, chain: &[Block]) -> bool {
+    let (h, latch) = (chain[0], chain[chain.len() - 1]);
+    let pty = f.ptr_ty();
+    let params = f.block_params(h).to_vec();
+    if params.iter().any(|&p| f.value_type(p) != pty)
+        || chain.iter().any(|&b| f.entry_block() == Some(b))
+        || chain[1..].iter().any(|&b| !f.block_params(b).is_empty())
+        // The call would be the function itself.
+        || matches!(f.name.as_str(), "memcpy" | "memmove")
+    {
+        return false;
+    }
+    let body: Vec<Inst> = chain[1..].iter().flat_map(|&b| f.block_insts(b).iter().copied()).collect();
+    if body.len() > MAX_COPY_BODY {
+        return false;
+    }
+    let norm = |x: i64| if f.ptr_32 { i64::from(x as i32) } else { x };
+    // Latch: jump H(p + step, ..).
+    let Some(InstData::Jump { dest }) = f.terminator(latch).map(|t| *f.inst(t)) else { return false };
+    if dest.block != h || f.list(dest.args).len() != params.len() {
+        return false;
+    }
+    let Some(steps) = params.iter().zip(f.list(dest.args)).map(|(&p, &next)| step_from(f, next, p).map(norm)).collect::<Option<Vec<i64>>>() else {
+        return false;
+    };
+    let lp = CopyLoop { chain, body, params, steps };
+    // Header: [consts] icmp; brif. Stay while i < n, or while i != n.
+    let (&ht, hbody) = f.block_insts(h).split_last().unwrap();
+    let InstData::Brif { cond, then_dest, else_dest } = *f.inst(ht) else { return false };
+    let (stay_true, exit) = match (then_dest.block == chain[1], else_dest.block == chain[1]) {
+        (true, false) => (true, else_dest),
+        (false, true) => (false, then_dest),
+        _ => return false,
+    };
+    if !hbody.iter().all(|&i| matches!(f.inst(i), InstData::Icmp { .. } | InstData::Iconst { .. })) {
+        return false;
+    }
+    let Some(&InstData::Icmp { cc, args: [x, y] }) = f.value_inst_data(f.resolve(cond)) else { return false };
+    let (iv, n) = match (cc, stay_true) {
+        (IntCC::Ult, true) | (IntCC::Uge, false) | (IntCC::Ne, true) | (IntCC::Eq, false) if lp.param(f, x).is_some() => (x, y),
+        (IntCC::Ugt, true) | (IntCC::Ule, false) | (IntCC::Ne, true) | (IntCC::Eq, false) if lp.param(f, y).is_some() => (y, x),
+        _ => return false,
+    };
+    let (iv, n) = (lp.param(f, iv).unwrap(), f.resolve(n));
+    let ne_form = matches!(cc, IntCC::Ne | IntCC::Eq);
+    if lp.steps[iv] != 1 || lp.defines(f, n) {
+        return false;
+    }
+    // The header test is the only way out: the other blocks go on, but for
+    // traps that are never reached.
+    for (k, &b) in chain.iter().enumerate().skip(1).take(chain.len() - 2) {
+        match f.terminator(b).map(|t| *f.inst(t)) {
+            Some(InstData::Jump { .. }) => {}
+            Some(InstData::Brif { then_dest, else_dest, .. }) => {
+                let side = if then_dest.block == chain[k + 1] { else_dest } else { then_dest };
+                if !cx.decls.unreachable_traps || !never_reached(f, &side) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    // Body: one load, one store of it, and the arithmetic of the addresses,
+    // the steps and the tests.
+    let (mut load, mut store) = (None, None);
+    for &i in &lp.body {
+        match *f.inst(i) {
+            InstData::Iconst { .. }
+            | InstData::Icmp { .. }
+            | InstData::Unary { op: UnaryOp::NonNull, .. }
+            | InstData::Binary { op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Ishl, .. }
+            | InstData::Jump { .. }
+            | InstData::Brif { .. } => {}
+            InstData::Load { .. } if load.is_none() => load = Some(i),
+            InstData::Store { .. } if store.is_none() => store = Some(i),
+            _ => return false,
+        }
+    }
+    let (Some(load), Some(store)) = (load, store) else { return false };
+    let InstData::Load { ty, flags: lf, addr: la, offset: lo } = *f.inst(load) else { return false };
+    let InstData::Store { flags: sf, value, addr: sa, offset: so } = *f.inst(store) else { return false };
+    // As for a fill: with 32-bit addresses the accesses must not trap, or
+    // the byte count could be the one that wraps around.
+    if f.resolve(value) != f.first_result(load)
+        || !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64)
+        || [lf, sf].iter().any(|fl| fl.contains(MemFlags::VOLATILE) || (f.ptr_32 && !fl.contains(MemFlags::NOTRAP)))
+    {
+        return false;
+    }
+    // Both addresses move up by one element per iteration.
+    let size = ty.bytes();
+    let mut fuel = 64;
+    for addr in [la, sa] {
+        if lp.delta(f, addr, &mut fuel).map(norm) != Some(i64::from(size)) {
+            return false;
+        }
+    }
+    // Only header params are used after the loop.
+    let exit_args: Vec<Value> = f.list(exit.args).iter().map(|&v| f.resolve(v)).collect();
+    let mut live = vec![false; lp.params.len()];
+    for &a in &exit_args {
+        match lp.param(f, a) {
+            Some(k) => live[k] = true,
+            None if lp.defines(f, a) => return false,
+            None => {}
+        }
+    }
+    for &blk in &f.layout {
+        if chain.contains(&blk) {
+            continue;
+        }
+        for &i in f.block_insts(blk) {
+            let mut bad = false;
+            f.for_each_arg(i, |v| match lp.param(f, v) {
+                Some(k) => live[k] = true,
+                None => bad |= lp.defines(f, v),
+            });
+            if bad {
+                return false;
+            }
+        }
+    }
+    let mut entries: Vec<(Inst, usize)> = Vec::new();
+    for &blk in &f.layout {
+        if blk == latch {
+            continue;
+        }
+        let Some(t) = f.terminator(blk) else { continue };
+        entries.extend((0..num_edges(f, t)).filter(|&e| edge(f, t, e).block == h).map(|e| (t, e)));
+    }
+    if entries.is_empty() {
+        return false;
+    }
+    let entry_args: Option<Vec<Value>> = match entries[..] {
+        [(t, e)] => Some(f.list(edge(f, t, e).args).iter().map(|&v| f.resolve(v)).collect()),
+        _ => None,
+    };
+    let kind = if apart(f, cfg, &loc(f, la, i64::from(lo), u64::MAX), &loc(f, sa, i64::from(so), u64::MAX)) {
+        MemOpKind::Copy
+    } else {
+        // The distance in the first iteration is the one in all of them.
+        match crate::vectorize::const_addr_diff(f, la, lo, sa, so, entry_args.as_deref().map(|a| (h, a))) {
+            Some(d) if d < 0 => MemOpKind::Move,
+            _ => return false,
+        }
+    };
+    // G, taking the entry edges: its params are the entry values, unless
+    // the only edge gives them.
+    let g = f.create_block();
+    let merged = entry_args.is_none();
+    let entry: Vec<Value> = entry_args.unwrap_or_else(|| lp.params.iter().map(|_| f.append_block_param(g, pty)).collect());
+    let mut gi: Vec<Inst> = Vec::new();
+    let ins = |f: &mut Function, gi: &mut Vec<Inst>, d: InstData| {
+        let (i, v) = make1(f, d, pty);
+        gi.push(i);
+        v
+    };
+    let binary = |op, x, y| InstData::Binary { op, args: [x, y] };
+    let trips = if iconst_of(f, entry[iv]).is_some_and(|(_, k)| k == 0) {
+        n
+    } else {
+        let top = if ne_form { n } else { ins(f, &mut gi, binary(BinaryOp::Umax, n, entry[iv])) };
+        ins(f, &mut gi, binary(BinaryOp::Isub, top, entry[iv]))
+    };
+    let addr = |f: &mut Function, gi: &mut Vec<Inst>, a: Value, offset: i32| {
+        let a = lp.at_entry(f, a, &entry, gi);
+        if offset == 0 {
+            return a;
+        }
+        let oc = ins(f, gi, const_data(pty, offset as i64 as u64 as u128).unwrap());
+        ins(f, gi, binary(BinaryOp::Iadd, a, oc))
+    };
+    let src = addr(f, &mut gi, la, lo);
+    let dst = addr(f, &mut gi, sa, so);
+    let len = if size == 1 {
+        trips
+    } else {
+        let sc = ins(f, &mut gi, const_data(pty, u128::from(size.trailing_zeros())).unwrap());
+        ins(f, &mut gi, binary(BinaryOp::Ishl, trips, sc))
+    };
+    gi.push(f.make_inst(InstData::MemOp { kind, args: [dst, src, len] }, &[]));
+    // What a param is after the loop: p0 + step * trips.
+    let finals: Vec<Value> = (0..entry.len())
+        .map(|k| match lp.steps[k] {
+            _ if !live[k] => entry[k],
+            0 => entry[k],
+            1 => ins(f, &mut gi, binary(BinaryOp::Iadd, entry[k], trips)),
+            step => {
+                let sc = ins(f, &mut gi, const_data(pty, step as u64 as u128).unwrap());
+                let total = ins(f, &mut gi, binary(BinaryOp::Imul, trips, sc));
+                ins(f, &mut gi, binary(BinaryOp::Iadd, entry[k], total))
+            }
+        })
+        .collect();
+    let out: Vec<Value> = exit_args.iter().map(|&a| lp.param(f, a).map_or(a, |k| finals[k])).collect();
+    let ec = f.block_call(exit.block, &out);
+    gi.push(f.make_inst(InstData::Jump { dest: ec }, &[]));
+    for i in gi {
+        f.append_inst(g, i);
+    }
+    let at = f.layout.iter().position(|&x| x == h).unwrap();
+    f.layout.insert(at, g);
+    for (t, e) in entries {
+        if merged {
+            edge_mut(f, t, e).block = g;
+        } else {
+            let bc = f.block_call(g, &[]);
+            *edge_mut(f, t, e) = bc;
+        }
+    }
+    // The loop is unreachable now; what follows it reads the final values.
+    let subst: Vec<(Value, Value)> = lp.params.iter().copied().zip(finals.iter().copied()).collect();
+    for blk in f.layout.clone() {
+        if chain.contains(&blk) || blk == g {
+            continue;
+        }
+        for i in f.block_insts(blk).to_vec() {
+            let mut reads = false;
+            f.for_each_arg(i, |v| reads |= lp.param(f, v).is_some());
+            if reads {
+                resolve_args(f, i);
+                f.map_args(i, |v| subst.iter().find(|s| s.0 == v).map_or(v, |s| s.1));
+            }
+        }
+    }
+    true
+}
+
+/// The byte a store fills with: one value for every turn of a loop.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum FillByte {
     Invariant(Value),
     Constant(u8),
 }
 
 impl FillByte {
-    fn from_store(f: &Function, value: Value, invariant: bool) -> Option<Self> {
+    pub(crate) fn from_store(f: &Function, value: Value, invariant: bool) -> Option<Self> {
         let value = f.resolve(value);
         let ty = f.value_type(value);
         if ty == Type::I8 && invariant {
@@ -60,7 +454,7 @@ impl FillByte {
         (1..ty.bytes()).all(|i| (bits >> (8 * i)) as u8 == byte).then_some(Self::Constant(byte))
     }
 
-    fn materialize(self, f: &mut Function, insts: &mut Vec<Inst>) -> Value {
+    pub(crate) fn materialize(self, f: &mut Function, insts: &mut Vec<Inst>) -> Value {
         match self {
             Self::Invariant(v) => v,
             Self::Constant(byte) => {
@@ -628,6 +1022,264 @@ block3:
     }
 }
 
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+    use forge_interp::{Interpreter, Val};
+
+    /// `dst.chunks_exact_mut(4).zip(src)` copying words: four inductions
+    /// and the two tests of the iterators, which never fail. Returns
+    /// what the params are after the loop.
+    const WORDS: &str = "unreachable_traps
+func @copy(ptr, i64, ptr, i64) -> i64 export {
+  noalias_args 0 2
+block0(src: ptr, words: i64, dst: ptr, bytes: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  two = iconst.i64 2
+  four = iconst.i64 4
+  span = ishl words, two
+  end = iadd src, span
+  jump block1(zero, dst, bytes, src)
+block1(i: i64, d: i64, rem: i64, s: i64):
+  more = icmp ugt words, i
+  brif more, block2, block7
+block2:
+  i2 = iadd i, one
+  dn = nonnull.i64 d
+  room = icmp ule four, rem
+  brif room, block3, block4
+block3:
+  d2 = iadd four, dn
+  back = iconst.i64 -4
+  rem2 = iadd rem, back
+  d3 = nonnull.i64 d2
+  sn = nonnull.i64 s
+  done = icmp eq end, sn
+  brif done, block6, block5
+block4: cold
+  trap 1
+block5:
+  s2 = iadd four, sn
+  x = load.i32 notrap s
+  store notrap aligned x, d
+  jump block1(i2, d3, rem2, s2)
+block6: cold
+  trap 1
+block7:
+  read = isub s, src
+  written = isub d, dst
+  a = iadd read, rem
+  b = iadd a, written
+  r = iadd b, i
+  return r
+}";
+
+    /// `dst[i] = src[i]` for `i` in `start..end`, on `size`-byte elements.
+    fn indexed(size: u32, cc: &str, restrict: bool) -> String {
+        let (ty, shift) = (format!("i{}", 8 * size), size.trailing_zeros());
+        let restrict = if restrict { "  noalias_args 0 1\n" } else { "" };
+        format!(
+            "func @copy(ptr, ptr, i64, i64) -> i64 export {{
+{restrict}block0(dst: ptr, src: ptr, start: i64, end: i64):
+  one = iconst.i64 1
+  shift = iconst.i64 {shift}
+  jump block1(start)
+block1(i: i64):
+  more = icmp {cc} i, end
+  brif more, block2, block3
+block2:
+  at = ishl i, shift
+  from = iadd src, at
+  x = load.{ty} from+{size}
+  to = iadd at, dst
+  store x, to
+  next = iadd i, one
+  jump block1(next)
+block3:
+  return i
+}}"
+        )
+    }
+
+    fn pass(src: &str) -> (bool, Module) {
+        let mut m = forge_ir::parse::parse_module(src).unwrap();
+        let f = m.bodies[0].as_mut().unwrap();
+        let changed = run(f, &PassCtx { decls: &m.decls, level: crate::OptLevel::O3, attrs: None });
+        forge_ir::verify::verify_module(&m).unwrap();
+        (changed, m)
+    }
+
+    fn count(m: &Module, op: &str) -> usize {
+        let f = m.bodies[0].as_ref().unwrap();
+        f.layout_insts().filter(|&(_, i)| f.inst(i).opcode_name() == op).count()
+    }
+
+    /// Folds `src` into `op` and nothing else: no load, store or branch is left.
+    fn folded(src: &str, op: &str) -> Module {
+        let (changed, m) = pass(src);
+        assert!(changed, "{}", m.bodies[0].as_ref().unwrap());
+        let left = ["memcpy", "memmove", "load", "store", "brif"].map(|o| (o, count(&m, o)));
+        assert_eq!(left.iter().filter(|c| c.1 != 0).collect::<Vec<_>>(), [&(op, 1)], "{}", m.bodies[0].as_ref().unwrap());
+        m
+    }
+
+    fn kept(src: &str) {
+        let (changed, m) = pass(src);
+        assert!(!changed && count(&m, "memcpy") + count(&m, "memmove") == 0, "{}", m.bodies[0].as_ref().unwrap());
+    }
+
+    /// The result of `copy` and the memory it leaves, from `mem` at an
+    /// address that `args` gets.
+    fn outcome(m: &Module, mem: &[u8], args: &dyn Fn(u64) -> Vec<Val>) -> (u64, Vec<u8>) {
+        let mut vm = Interpreter::new(m);
+        let len = mem.len() as u64;
+        let base = vm.mem.malloc(len).unwrap();
+        vm.mem.slice_mut(base, len).unwrap().copy_from_slice(mem);
+        let r = vm.call("copy", &args(base)).unwrap()[0].as_u64();
+        (r, vm.mem.slice(base, len).unwrap().to_vec())
+    }
+
+    /// The loop and what it became agree, and `expected` is what both leave.
+    fn agree(src: &str, new: &Module, mem: &[u8], args: &dyn Fn(u64) -> Vec<Val>) -> (u64, Vec<u8>) {
+        let old = forge_ir::parse::parse_module(src).unwrap();
+        let (a, b) = (outcome(&old, mem, args), outcome(new, mem, args));
+        assert_eq!(a, b);
+        a
+    }
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i * 37 + 11) as u8).collect()
+    }
+
+    #[test]
+    fn a_chunked_word_copy_becomes_one_memcpy_and_keeps_the_final_values() {
+        let m = folded(WORDS, "memcpy");
+        // Source words at 0, destination bytes at an odd address after them.
+        let mem = pattern(160);
+        for (words, slack) in [(0u64, 0u64), (0, 3), (1, 0), (1, 2), (5, 1), (16, 0), (16, 3)] {
+            let bytes = 4 * words + slack;
+            let (r, after) = agree(WORDS, &m, &mem, &|base| vec![Val::ptr(base), Val::u64(words), Val::ptr(base + 81), Val::u64(bytes)]);
+            assert_eq!(r, 4 * words + slack + 4 * words + words);
+            let n = 4 * words as usize;
+            assert_eq!(after[81..81 + n], mem[..n]);
+            assert_eq!((&after[..81], &after[81 + n..]), (&mem[..81], &mem[81 + n..]));
+        }
+    }
+
+    #[test]
+    fn the_iterator_tests_are_exits_unless_their_traps_are_never_reached() {
+        kept(&WORDS.replace("unreachable_traps\n", ""));
+        // A test that leaves the loop for real code is an early exit.
+        kept(&WORDS.replace("block6: cold\n  trap 1", "block6: cold\n  return zero"));
+        // Without `noalias` the slices could overlap either way.
+        kept(&WORDS.replace("  noalias_args 0 2\n", ""));
+        kept(&WORDS.replace("  noalias_args 0 2\n", "  noalias_args 0\n").replace("jump block1(zero, dst, bytes, src)", "jump block1(zero, end, bytes, src)"));
+    }
+
+    #[test]
+    fn indexed_copies_of_every_width_respect_the_start_and_the_empty_range() {
+        for size in [1u32, 2, 4, 8] {
+            for cc in ["ult", "ne"] {
+                let src = indexed(size, cc, true);
+                let m = folded(&src, "memcpy");
+                let mem = pattern(200);
+                // (An `ne` loop that starts past its end never ends.)
+                let ranges: &[(u64, u64)] = if cc == "ult" { &[(0, 0), (0, 1), (2, 9), (3, 3), (7, 2)] } else { &[(0, 0), (0, 1), (2, 9), (3, 3)] };
+                for &(start, end) in ranges {
+                    let (r, after) = agree(&src, &m, &mem, &|base| vec![Val::ptr(base + 3), Val::ptr(base + 100), Val::u64(start), Val::u64(end)]);
+                    assert_eq!(r, start.max(end));
+                    let (lo, n) = ((start * u64::from(size)) as usize, (end.saturating_sub(start) * u64::from(size)) as usize);
+                    assert_eq!(after[3 + lo..3 + lo + n], mem[100 + size as usize + lo..][..n]);
+                    assert_eq!((&after[..3 + lo], &after[3 + lo + n..]), (&mem[..3 + lo], &mem[3 + lo + n..]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_copies_move_down_and_stay_loops_up() {
+        // `a[i] = a[i + 1]`: the destination is one element below the source.
+        let down = indexed(4, "ult", false).replace("to = iadd at, dst", "to = iadd at, src");
+        let m = folded(&down, "memmove");
+        let mem = pattern(64);
+        for (start, end) in [(0u64, 0u64), (0, 1), (0, 9), (3, 12), (5, 5)] {
+            let (_, after) = agree(&down, &m, &mem, &|base| vec![Val::ptr(base), Val::ptr(base + 8), Val::u64(start), Val::u64(end)]);
+            let (lo, n) = (8 + 4 * start as usize, 4 * (end - start) as usize);
+            assert_eq!(after[lo..lo + n], mem[lo + 4..lo + 4 + n]);
+        }
+        // `a[i + 2] = a[i]` repeats its first elements: no `memmove` does.
+        kept(&down.replace("store x, to", "store x, to+12"));
+        // The same element: nothing to copy, and no distance below.
+        kept(&down.replace("store x, to", "store x, to+4"));
+        // Unrelated pointers may overlap either way.
+        kept(&indexed(4, "ult", false));
+        // One `noalias` param holds both ends: the distance is not known.
+        kept(&indexed(1, "ult", false).replace("block0(dst:", "  noalias_args 1\nblock0(dst:").replace("to = iadd at, dst", "far = iadd src, end\n  to = iadd at, far"));
+    }
+
+    #[test]
+    fn only_a_plain_forward_copy_of_whole_elements_folds() {
+        let src = indexed(4, "ult", true);
+        for (from, to) in [
+            // A second store, a changed value, a volatile access.
+            ("store x, to", "store x, to\n  store x, to+64"),
+            ("store x, to", "y = iadd x, x\n  store y, to"),
+            ("store x, to", "store volatile x, to"),
+            ("x = load.i32 from+4", "x = load.i32 volatile from+4"),
+            // Elements 8 bytes apart, a step of two, a signed bound.
+            ("shift = iconst.i64 2", "shift = iconst.i64 3"),
+            ("one = iconst.i64 1", "one = iconst.i64 2"),
+            ("icmp ult i, end", "icmp slt i, end"),
+            // The count is read after the loop through something else than the param.
+            ("  return i", "  wide = uext.i64 more\n  return wide"),
+        ] {
+            assert!(src.contains(from));
+            kept(&src.replace(from, to));
+        }
+        // A copy that goes down is not one that goes up.
+        kept(&src.replace("next = iadd i, one", "next = isub i, one").replace("icmp ult i, end", "icmp ne i, end"));
+    }
+
+    #[test]
+    fn merged_entries_pass_their_values_to_the_copy() {
+        let src = indexed(2, "ult", true).replace("jump block1(start)", "brif start, block1(start), block1(end)");
+        let (changed, m) = pass(&src);
+        assert!(changed && count(&m, "memcpy") == 1 && count(&m, "load") == 0, "{}", m.bodies[0].as_ref().unwrap());
+        let mem = pattern(96);
+        for (start, end) in [(0u64, 6u64), (2, 6), (6, 6), (9, 4)] {
+            let (r, _) = agree(&src, &m, &mem, &|base| vec![Val::ptr(base), Val::ptr(base + 48), Val::u64(start), Val::u64(end)]);
+            assert_eq!(r, if start == 0 { end } else { start.max(end) });
+        }
+    }
+
+    #[test]
+    fn o3_folds_the_chunked_copy_and_agrees_with_the_loop() {
+        let mut m = forge_ir::parse::parse_module(WORDS).unwrap();
+        crate::optimize_module(&mut m, crate::OptLevel::O3);
+        forge_ir::verify::verify_module(&m).unwrap();
+        assert_eq!((count(&m, "memcpy"), count(&m, "load"), count(&m, "store")), (1, 0, 0), "{}", m.bodies[0].as_ref().unwrap());
+        let mem = pattern(128);
+        for words in [0u64, 1, 7, 15] {
+            agree(WORDS, &m, &mem, &|base| vec![Val::ptr(base + 64), Val::u64(words), Val::ptr(base + 1), Val::u64(4 * words + 2)]);
+        }
+    }
+
+    #[test]
+    fn ptr32_copies_need_accesses_that_cannot_trap() {
+        let src = indexed(4, "ult", true).replace("func @copy", "ptr32\nfunc @copy").replace("i64", "i32").replace("ptr,", "i32,").replace(": ptr", ": i32");
+        kept(&src);
+        let (changed, m) = pass(&src.replace("load.i32 from", "load.i32 notrap from").replace("store x", "store notrap x"));
+        assert!(changed);
+        let f = m.bodies[0].as_ref().unwrap();
+        let args = f.layout_insts().find_map(|(_, i)| match *f.inst(i) {
+            InstData::MemOp { kind: MemOpKind::Copy, args } => Some(args),
+            _ => None,
+        });
+        assert_eq!(args.unwrap_or_else(|| panic!("{f}")).map(|v| f.value_type(v)), [Type::I32; 3]);
+    }
+}
+
 /// The destination only is `trap 1`: the front end says it is never
 /// reached (`ModuleDecls::unreachable_traps`).
 fn never_reached(f: &Function, bc: &BlockCall) -> bool {
@@ -663,7 +1315,15 @@ fn unreachable_default(f: &mut Function, t: Inst, table: SwitchRef) -> bool {
         }
     }
     let dest = best.1;
-    let cases: Vec<(u64, BlockCall)> = data.cases.iter().copied().filter(|c| !same(f, &c.1, &dest)).collect();
+    // Of equal case values the first one wins (SwitchData): dropping the
+    // first copy of a key must not revive a later one with another target.
+    let mut seen = rustc_hash::FxHashSet::default();
+    let mut cases: Vec<(u64, BlockCall)> = Vec::with_capacity(data.cases.len());
+    for &(k, bc) in data.cases.iter() {
+        if seen.insert(k) && !same(f, &bc, &dest) {
+            cases.push((k, bc));
+        }
+    }
     if cases.is_empty() {
         f.insts[t.index()] = InstData::Jump { dest };
         return true;
@@ -1068,6 +1728,48 @@ block1(result: i8):
                 let got = vm.call("class", &[Val::new(ty, x.into())]).unwrap();
                 assert_eq!(got[0].as_u64(), u64::from(keys.contains(&x)), "selector {x}");
             }
+        }
+    }
+
+    #[test]
+    fn a_shadowed_duplicate_case_keeps_its_first_destination() {
+        // `5` appears twice: the first case wins, so `5` must return 10.
+        // Making the busiest destination the default must not revive the
+        // dead second `5: block2` when the first one is dropped.
+        let src = r#"unreachable_traps
+func @class(i32) -> i32 export {
+block0(x: i32):
+  switch x, block_def [5: block1, 5: block2, 6: block1, 7: block1]
+block1:
+  a = iconst.i32 10
+  return a
+block2:
+  b = iconst.i32 20
+  return b
+block_def:
+  trap 1
+}"#;
+        let orig = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&orig).unwrap();
+        let mut m = orig.clone();
+        let f = m.bodies[0].as_mut().unwrap();
+        assert!(switch_to_branches(
+            f,
+            &PassCtx {
+                decls: &m.decls,
+                level: crate::OptLevel::O3,
+                attrs: None
+            }
+        ));
+        forge_ir::verify::verify_module(&m).unwrap();
+        let mut orig_vm = Interpreter::new(&orig);
+        let mut opt_vm = Interpreter::new(&m);
+        for x in [5i32, 6, 7] {
+            assert_eq!(
+                orig_vm.call("class", &[Val::i32(x)]).unwrap(),
+                opt_vm.call("class", &[Val::i32(x)]).unwrap(),
+                "selector {x}"
+            );
         }
     }
 

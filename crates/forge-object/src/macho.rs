@@ -75,6 +75,7 @@ fn parse_section(spec: &str, data: &str) -> Result<SectionSpec, ObjectError> {
         "zerofill" => macho::S_ZEROFILL,
         "cstring_literals" => macho::S_CSTRING_LITERALS,
         "mod_init_funcs" => macho::S_MOD_INIT_FUNC_POINTERS,
+        "interposing" => macho::S_INTERPOSING,
         t if t.starts_with("thread_local") => {
             return Err(err(format!("section type `{t}` is not supported for statics (use #[thread_local])")));
         }
@@ -176,7 +177,7 @@ pub(crate) fn write(
                 RelocTarget::LibCall(call) => {
                     runtime_names.insert(call.symbol_name(), None);
                 }
-                RelocTarget::WasmStackPointer | RelocTarget::WasmIndirectTable | RelocTarget::WasmType(_) | RelocTarget::WasmUmulhi64 => {}
+                RelocTarget::WasmStackPointer | RelocTarget::WasmIndirectTable | RelocTarget::WasmType(_) | RelocTarget::WasmUmulhi64 | RelocTarget::WasmTlsBase | RelocTarget::WasmCppException => {}
             }
         }
     }
@@ -338,7 +339,15 @@ pub(crate) fn write(
             scope,
             weak,
             section: SymbolSection::Undefined,
-            flags: SymbolFlags::None,
+            // `#[used]`: ld64 keeps an atom that nothing references under
+            // `-dead_strip` only when its symbol says so (LLVM sets the same
+            // bit). The symbol is a definition, so a weak one is a weak
+            // definition.
+            flags: if d.used {
+                SymbolFlags::MachO { n_desc: macho::N_NO_DEAD_STRIP | if weak { macho::N_WEAK_DEF } else { 0 } }
+            } else {
+                SymbolFlags::None
+            },
         });
         if let Some(k) = keys[i] {
             by_key.insert(k, i);
@@ -622,7 +631,7 @@ pub(crate) fn write(
                     })
                 })
             }
-            RelocTarget::WasmStackPointer | RelocTarget::WasmIndirectTable | RelocTarget::WasmType(_) | RelocTarget::WasmUmulhi64 => {
+            RelocTarget::WasmStackPointer | RelocTarget::WasmIndirectTable | RelocTarget::WasmType(_) | RelocTarget::WasmUmulhi64 | RelocTarget::WasmTlsBase | RelocTarget::WasmCppException => {
                 unreachable!("Wasm relocation target in Mach-O writer")
             }
         }
@@ -1216,6 +1225,19 @@ block0(v0: i64):
         assert_eq!(obj.symbol_by_index(target).unwrap().name(), Ok("_f"));
     }
 
+    /// The DYLD interposing tuples (`__DATA,__interpose,interposing`):
+    /// pairs of function pointers dyld swaps when the image is loaded.
+    #[test]
+    fn link_section_interposing_sections_get_their_type() {
+        let bytes = sectioned("__DATA,__interpose,interposing", true).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let sec = obj.section_by_name("__interpose").unwrap();
+        assert_eq!(sec.segment_name().unwrap(), Some("__DATA"));
+        let object::SectionFlags::MachO { flags } = sec.flags() else { panic!("{:?}", sec.flags()) };
+        assert_eq!(flags, macho::S_INTERPOSING);
+        assert_eq!(sec.relocations().count(), 1);
+    }
+
     #[test]
     fn link_section_errors_name_the_attribute() {
         for bad in [
@@ -1481,6 +1503,33 @@ block0(v0: i64):
         let bytes = write(&triple, &m.decls, &[], &ObjectOptions::default()).unwrap();
         let obj = object::File::parse(&*bytes).unwrap();
         assert!(obj.symbols().any(|s| s.name() == Ok("l___forge_alloc.7")));
+    }
+
+    #[test]
+    fn used_statics_are_not_dead_stripped() {
+        let m = forge_ir::parse::parse_module(
+            r#"
+data @kept local rodata align 1 = "x" used
+data @weak_kept weak rodata align 1 = "w" used
+data @plain local rodata align 1 = "y"
+"#,
+        )
+        .unwrap();
+        let triple = Triple::parse("aarch64-apple-darwin").unwrap();
+        let bytes = write(&triple, &m.decls, &[], &ObjectOptions::default()).unwrap();
+        let obj = object::File::parse(&*bytes).unwrap();
+        let n_desc = |name: &str| match obj.symbols().find(|s| s.name() == Ok(name)).unwrap().flags() {
+            object::SymbolFlags::MachO { n_desc } => n_desc,
+            f => panic!("{f:?}"),
+        };
+        // `ld -dead_strip` keeps an atom only when its symbol says so, and a
+        // weak `#[used]` static keeps its weak definition bits too.
+        assert_ne!(n_desc("_kept") & macho::N_NO_DEAD_STRIP, 0);
+        assert_eq!(
+            n_desc("_weak_kept") & (macho::N_NO_DEAD_STRIP | macho::N_WEAK_DEF),
+            macho::N_NO_DEAD_STRIP | macho::N_WEAK_DEF
+        );
+        assert_eq!(n_desc("_plain") & macho::N_NO_DEAD_STRIP, 0);
     }
 
     // The names of the constants of a module with a path string, a

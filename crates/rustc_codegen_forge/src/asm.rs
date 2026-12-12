@@ -59,10 +59,119 @@ mod wrapper_tests {
     }
 }
 
+/// An emitted `asm!` block. With `label` operands, `selector` says how its
+/// code ended: 0 when it fell through, `k` when it jumped to the `k`-th
+/// `label` operand (counted from 1); see [`exit_stubs`].
+pub(crate) struct Emitted {
+    pub selector: Option<Value>,
+}
+
+/// What a `sym` operand, or a `const` operand that is an address, names.
+#[derive(Clone, Copy)]
+pub(crate) enum SymTarget<'tcx> {
+    Fn(rustc_middle::ty::Instance<'tcx>),
+    Static(rustc_span::def_id::DefId),
+}
+
+impl<'tcx> SymTarget<'tcx> {
+    /// The canonical (Forge IR) name of the symbol.
+    pub(crate) fn symbol_name(self, tcx: rustc_middle::ty::TyCtxt<'tcx>) -> &'tcx str {
+        let instance = match self {
+            SymTarget::Fn(f) => f,
+            SymTarget::Static(def_id) => rustc_middle::ty::Instance::mono(tcx, def_id),
+        };
+        crate::instance_symbol_name(tcx, instance)
+    }
+}
+
+/// The function a `sym` operand names. Like rustc, what a pointer to the
+/// function calls: a `#[track_caller]` function through its shim, the item
+/// the collector asked for.
+pub(crate) fn sym_fn<'tcx>(fx: &FunctionCx<'_, '_, 'tcx>, value: &rustc_middle::mir::ConstOperand<'tcx>) -> Option<rustc_middle::ty::Instance<'tcx>> {
+    let ty = fx.monomorphize(value.const_.ty());
+    let &rustc_middle::ty::FnDef(def_id, args) = ty.kind() else { return None };
+    rustc_middle::ty::Instance::resolve_for_fn_ptr(fx.tcx, rustc_middle::ty::TypingEnv::fully_monomorphized(), def_id, args.no_bound_vars()?)
+}
+
+/// A symbol as assembly text names it. A name with characters outside
+/// `[0-9A-Za-z_$.]` (`exit@GLIBC_2.2.5`, a `#[link_name]` of any text) is
+/// quoted, as LLVM prints it (rustc's `escape_symbol_name`): bare, the
+/// assembler would read it as something else than one symbol.
+fn escape_symbol(symbol: &str) -> String {
+    if !symbol.is_empty() && symbol.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | b'.')) {
+        return symbol.to_string();
+    }
+    let mut escaped = String::with_capacity(symbol.len() + 2);
+    escaped.push('"');
+    for c in symbol.chars() {
+        match c {
+            '\n' => escaped.push_str("\\\n"),
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            c => escaped.push(c),
+        }
+    }
+    escaped.push('"');
+    escaped
+}
+
+/// Assembly text for the symbol of canonical name `name`, `offset` bytes in.
+pub(crate) fn symbol_text(name: &str, offset: i64, darwin: bool) -> String {
+    let mut text = escape_symbol(&crate::asm_symbol_name(name, darwin));
+    if offset != 0 {
+        use std::fmt::Write;
+        let _ = write!(text, "{offset:+}");
+    }
+    text
+}
+
+/// A `const` operand.
+pub(crate) enum ConstText<'tcx> {
+    /// A number, as LLVM's backend writes it.
+    Int(String),
+    /// An address (`asm_const_ptr`), written `symbol+offset`.
+    Addr { target: SymTarget<'tcx>, offset: i64 },
+}
+
+/// The symbol and offset of a `const` operand that is an address; `Err` is
+/// the number LLVM's backend writes for an address with nothing behind it
+/// (rustc's `asm_const_ptr_clean`).
+pub(crate) fn const_ptr<'tcx>(
+    tcx: rustc_middle::ty::TyCtxt<'tcx>,
+    ptr: rustc_middle::mir::interpret::Pointer,
+    span: rustc_span::Span,
+) -> Result<(SymTarget<'tcx>, i64), u64> {
+    use rustc_middle::mir::interpret::GlobalAlloc;
+    let (prov, offset) = ptr.prov_and_relative_offset();
+    let pointer_size = tcx.data_layout.pointer_size();
+    let signed = pointer_size.sign_extend(u128::from(offset.bytes())) as i64;
+    match tcx.global_alloc(prov.alloc_id()) {
+        GlobalAlloc::Static(def_id) => Ok((SymTarget::Static(def_id), signed)),
+        GlobalAlloc::Function { instance, .. } => Ok((SymTarget::Fn(instance), signed)),
+        GlobalAlloc::TypeId { .. } => Err(offset.bytes()),
+        GlobalAlloc::Memory(alloc) if alloc.inner().len() == 0 => {
+            Err(pointer_size.truncate(u128::from(alloc.inner().align.bytes().wrapping_add(offset.bytes()))) as u64)
+        }
+        // Their data has a name of its own in each codegen unit only.
+        GlobalAlloc::Memory(_) | GlobalAlloc::VTable(..) => tcx.dcx().span_fatal(
+            span,
+            "rustc_codegen_forge does not support an assembly `const` operand that points into an unnamed constant; point it to a `static` or a function",
+        ),
+    }
+}
+
 /// The text of an `asm!` `const` operand, as LLVM's backend writes it
 /// (`asm_const_to_str`): a negative `i8`..`i32` is negative, not the
 /// unsigned bits the constant is stored with.
-pub(crate) fn const_operand_text<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, value: &rustc_middle::mir::ConstOperand<'tcx>) -> Option<String> {
+pub(crate) fn const_operand_text<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, value: &rustc_middle::mir::ConstOperand<'tcx>) -> Option<ConstText<'tcx>> {
+    use rustc_middle::mir::ConstValue;
+    use rustc_middle::mir::interpret::Scalar;
+    if let (ConstValue::Scalar(Scalar::Ptr(ptr, _)), _) = crate::constant::eval_constant(fx, value) {
+        return Some(match const_ptr(fx.tcx, ptr, value.span) {
+            Ok((target, offset)) => ConstText::Addr { target, offset },
+            Err(bits) => ConstText::Int(bits.to_string()),
+        });
+    }
     let v = crate::constant::codegen_constant_operand(fx, value);
     let layout = v.layout();
     if !layout.backend_repr.is_scalar() {
@@ -74,7 +183,41 @@ pub(crate) fn const_operand_text<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, value:
     // low 64 bits sign-extended.
     let bits = (imm as i128 as u128) & layout.size.unsigned_int_max();
     let int = rustc_middle::ty::ScalarInt::try_from_uint(bits, layout.size)?;
-    Some(rustc_codegen_ssa::common::asm_const_to_str(fx.tcx, value.span, int, layout))
+    Some(ConstText::Int(rustc_codegen_ssa::common::asm_const_to_str(fx.tcx, value.span, int, layout)))
+}
+
+/// The stem of the labels a block with `label` operands jumps to. An
+/// out-of-line wrapper adds its own hash: the labels of every wrapper of a
+/// crate live in one assembly file.
+pub(crate) const EXIT_LABEL: &str = "forge_asm_exit_";
+
+/// The prefix of a label the assembler keeps out of the symbol table.
+pub(crate) fn local_label_prefix(darwin: bool) -> &'static str {
+    if darwin { "L" } else { ".L" }
+}
+
+/// The label the template names for its `k`-th `label` operand (from 1).
+pub(crate) fn exit_label(local: &str, k: usize) -> String {
+    format!("{local}{EXIT_LABEL}{k}")
+}
+
+/// What follows the template of a block with `labels` `label` operands.
+/// Code that falls through records 0; each label is a stub that records its
+/// number; all meet at one end, where the caller reads the record and
+/// branches on it. `record(k)` is the instruction that records `k` (it must
+/// leave every operand register alone), `jump` the unconditional branch.
+pub(crate) fn exit_stubs(local: &str, labels: usize, jump: &str, record: impl Fn(usize) -> String) -> String {
+    use std::fmt::Write;
+    let end = format!("{local}{EXIT_LABEL}end");
+    let mut s = format!("{}\t{jump} {end}\n", record(0));
+    for k in 1..=labels {
+        let _ = write!(s, "{}:\n{}", exit_label(local, k), record(k));
+        if k < labels {
+            let _ = writeln!(s, "\t{jump} {end}");
+        }
+    }
+    let _ = writeln!(s, "{end}:");
+    s
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -175,7 +318,7 @@ pub(crate) fn try_codegen_aarch64<'tcx>(
                 (Some((c, false)), None)
             }
             InlineAsmOperand::Const { value } => {
-                let Some(text) = const_operand_text(fx, value) else { return false };
+                let Some(ConstText::Int(text)) = const_operand_text(fx, value) else { return false };
                 let Some(c) = parse_int(&text) else { return false };
                 (Some((Class::Gpr, true)), Some(c))
             }
@@ -1007,6 +1150,139 @@ fn zero(fx: &mut FunctionCx<'_, '_, '_>, ty: Type) -> Value {
     }
 }
 
+// ================================================== aarch64 target features
+//
+// LLVM assembles an `asm!` block with the target features of its function
+// (`#[target_feature(enable = "i8mm")]`, `-Ctarget-feature`), and module
+// assembly with those of the crate. The system assembler starts from its
+// default (Apple's clang: an M1; GNU `as` and LLVM elsewhere: armv8-a) and
+// knows only what the text enables. Text that may use more gets an
+// `.arch_extension` per feature first (#1198).
+//
+// Directives only add features: a later block of the same file may be
+// assembled with more than its function enables, never with less. Turning
+// them off again (`.arch_extension no...`) would take away what the
+// assembler's default has and rustc's baseline does not name (`dotprod` on
+// macOS), and LLVM's assembler turns off with a feature every feature that
+// implies it.
+
+/// The `.arch_extension` names of rustc's aarch64 target features, for the
+/// features whose name both LLVM's assembler (Apple's clang too) and GNU
+/// `as` 2.42 (Ubuntu 24.04's, as on CI's arm64 runner) take: an extension
+/// the assembler does not know fails the whole file, even when no
+/// instruction needs it. `feature_tests` assembles every name, and an
+/// instruction of each stable feature, with clang and with GNU `as`, where
+/// they are installed. Not here, so their functions get no directive:
+/// - `fcma`, `flagm2`, `frintts`, `jsconv`, `rcpc2`, `wfxt`: GNU `as` names
+///   only.
+/// - `dpb`, `dpb2`, `sme-fa64`: LLVM names only.
+/// - `faminmax`, `fp8`, `fp8dot2`, `fp8dot4`, `fp8fma`, `lut`, `sme-b16b16`,
+///   `sme-f16f16`, `sme-f8f16`, `sme-f8f32`, `sme-lutv2`, `sme2p1`,
+///   `ssve-fp8dot2`, `ssve-fp8dot4`, `ssve-fp8fma`, `sve-b16b16`, `sve2p1`:
+///   newer than GNU `as` 2.42, which rejects them.
+/// - `bti`, `dit`, `lse2`, `pauth-lr`, `v8.2a`, ...: no extension of their
+///   own.
+///
+/// Before binutils 2.41, GNU `as` also wants an architecture version for
+/// some of them (armv8.2-a for `dotprod`, `i8mm`, `sha3`; armv8.5-a for
+/// `memtag`), and fails these instructions after `.arch_extension` alone,
+/// as it does after GCC's own `.arch armv8-a+i8mm`.
+const AARCH64_ARCH_EXTENSIONS: &[(&str, &str)] = &[
+    ("aes", "aes"),
+    ("bf16", "bf16"),
+    ("crc", "crc"),
+    ("cssc", "cssc"),
+    ("dotprod", "dotprod"),
+    ("f32mm", "f32mm"),
+    ("f64mm", "f64mm"),
+    ("fhm", "fp16fml"),
+    ("flagm", "flagm"),
+    ("fp16", "fp16"),
+    ("hbc", "hbc"),
+    ("i8mm", "i8mm"),
+    ("lor", "lor"),
+    ("lse", "lse"),
+    ("lse128", "lse128"),
+    ("mops", "mops"),
+    ("mte", "memtag"),
+    ("neon", "simd"),
+    ("paca", "pauth"),
+    ("pacg", "pauth"),
+    ("pan", "pan"),
+    ("rand", "rng"),
+    ("ras", "ras"),
+    ("rcpc", "rcpc"),
+    ("rcpc3", "rcpc3"),
+    ("rdm", "rdm"),
+    ("sb", "sb"),
+    ("sha2", "sha2"),
+    ("sha3", "sha3"),
+    ("sm4", "sm4"),
+    ("sme", "sme"),
+    ("sme-f64f64", "sme-f64f64"),
+    ("sme-i16i64", "sme-i16i64"),
+    ("sme2", "sme2"),
+    ("spe", "profile"),
+    ("ssbs", "ssbs"),
+    ("sve", "sve"),
+    ("sve2", "sve2"),
+    ("sve2-aes", "sve2-aes"),
+    ("sve2-bitperm", "sve2-bitperm"),
+    ("sve2-sha3", "sve2-sha3"),
+    ("sve2-sm4", "sve2-sm4"),
+];
+
+/// `.arch_extension` lines for the rustc features in `features` that are not
+/// in `baseline` and have an extension: each extension once, in order.
+fn arch_extension_lines<'a>(features: impl IntoIterator<Item = &'a str>, baseline: &[&str]) -> String {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut lines = String::new();
+    for feature in features {
+        if baseline.contains(&feature) {
+            continue;
+        }
+        let Some(&(_, ext)) = AARCH64_ARCH_EXTENSIONS.iter().find(|(f, _)| *f == feature) else { continue };
+        if !seen.contains(&ext) {
+            seen.push(ext);
+            lines.push_str("\t.arch_extension ");
+            lines.push_str(ext);
+            lines.push('\n');
+        }
+    }
+    lines
+}
+
+/// The features `-Ctarget-feature` turns on, in order: a later `-x` turns
+/// an earlier `+x` off.
+fn cli_enabled_features(flags: &str) -> Vec<&str> {
+    let mut on: Vec<&str> = Vec::new();
+    for flag in flags.split(',').map(str::trim) {
+        if let Some(name) = flag.strip_prefix('+') {
+            if !on.contains(&name) {
+                on.push(name);
+            }
+        } else if let Some(name) = flag.strip_prefix('-') {
+            on.retain(|f| *f != name);
+        }
+    }
+    on
+}
+
+/// The `.arch_extension` lines that text assembled for `def_id` (or, with
+/// `None`, for the crate) needs on aarch64: its `#[target_feature]`s and
+/// `-Ctarget-feature`, less the session's own features, which the
+/// assembler's default has. Empty on other targets.
+pub(crate) fn aarch64_feature_directives(tcx: rustc_middle::ty::TyCtxt<'_>, def_id: Option<rustc_hir::def_id::DefId>) -> String {
+    if tcx.sess.target.arch != rustc_target::spec::Arch::AArch64 {
+        return String::new();
+    }
+    let baseline: Vec<&str> =
+        tcx.asm_target_features(rustc_hir::def_id::CRATE_DEF_ID.to_def_id()).iter().map(|f| f.as_str()).collect();
+    let function = def_id.map(|d| tcx.asm_target_features(d));
+    let features = function.into_iter().flatten().map(|f| f.as_str()).chain(cli_enabled_features(&tcx.sess.opts.cg.target_feature));
+    arch_extension_lines(features, &baseline)
+}
+
 // ===================================================== out-of-line assembly
 //
 // Templates the instruction-by-instruction path cannot take (labels and
@@ -1025,10 +1301,17 @@ fn zero(fx: &mut FunctionCx<'_, '_, '_>, ty: Type) -> Value {
 //     <store the outputs to the buffer, through x0, with x30 as scratch>
 //     <restore>; mov sp, x29; ldp x29, x30, [sp], #F; ret
 //
+// The wrapper starts with the `.arch_extension`s of its function's target
+// features (see `aarch64_feature_directives`).
+//
 // Explicit registers are honored as written; `reg`/`vreg` operands get
 // registers no explicit operand names (each its own). Wrappers are named by
 // a hash of their text and are weak and hidden: copies of one block in
 // several objects merge.
+//
+// A `label` operand is a label of the wrapper, after the template (see
+// `exit_stubs`): the wrapper returns in x0 which one the code jumped to, or
+// 0, and the caller branches on that once the outputs are back.
 
 enum OolOp {
     Reg { class: Class, n: u32 },
@@ -1036,25 +1319,28 @@ enum OolOp {
     Ignored,
 }
 
-/// Emits the block as a call to an assembled wrapper. Returns false (having
+/// Emits the block as a call to an assembled wrapper. Returns `None` (having
 /// emitted nothing that matters) for what it does not support: targets
-/// other than aarch64 Mach-O, ELF and COFF, `label` operands, thread-local
-/// `sym` operands, predicate registers.
+/// other than aarch64 Mach-O, ELF and COFF, thread-local `sym` operands
+/// outside ELF, predicate registers.
 pub(crate) fn codegen_out_of_line<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     template: &[InlineAsmTemplatePiece],
     operands: &[InlineAsmOperand<'tcx>],
     options: rustc_ast::InlineAsmOptions,
-) -> bool {
+) -> Option<Emitted> {
     use std::fmt::Write;
     if fx.tcx.sess.target.arch != rustc_target::spec::Arch::AArch64 {
-        return false;
+        return None;
     }
     let darwin = fx.tcx.sess.target.is_like_darwin;
     let coff = fx.tcx.sess.target.binary_format == rustc_target::spec::BinaryFormat::Coff;
-    if !darwin && !coff && fx.tcx.sess.target.binary_format != rustc_target::spec::BinaryFormat::Elf {
-        return false;
+    let elf = fx.tcx.sess.target.binary_format == rustc_target::spec::BinaryFormat::Elf;
+    if !darwin && !coff && !elf {
+        return None;
     }
+    let local = local_label_prefix(darwin);
+    let mut labels = 0;
     // Registers: explicit ones first, then one per class operand.
     let mut used = [0u32; 2];
     let mut ops: Vec<OolOp> = Vec::new();
@@ -1069,7 +1355,7 @@ pub(crate) fn codegen_out_of_line<'tcx>(
                             AArch64InlineAsmRegClass::reg => (Class::Gpr, false),
                             AArch64InlineAsmRegClass::vreg => (Class::Vreg, false),
                             AArch64InlineAsmRegClass::vreg_low16 => (Class::Vreg, true),
-                            _ => return false,
+                            _ => return None,
                         };
                         pending.push((i, class, low16));
                         OolOp::Reg { class, n: 0 }
@@ -1089,34 +1375,40 @@ pub(crate) fn codegen_out_of_line<'tcx>(
                             // Predicate registers and the like: nothing to
                             // preserve around a call.
                             _ if clobber => OolOp::Ignored,
-                            _ => return false,
+                            _ => return None,
                         }
                     }
-                    _ => return false,
+                    _ => return None,
                 }
             }
-            InlineAsmOperand::Const { value } => {
-                let Some(text) = const_operand_text(fx, value) else { return false };
-                OolOp::Text(text)
-            }
+            InlineAsmOperand::Const { value } => match const_operand_text(fx, value)? {
+                ConstText::Int(text) => OolOp::Text(text),
+                ConstText::Addr { target, offset } => {
+                    let name = target.symbol_name(fx.tcx);
+                    fx.mcx.asm_syms.push(name.to_string());
+                    OolOp::Text(symbol_text(name, offset, darwin))
+                }
+            },
             InlineAsmOperand::SymFn { value } => {
-                let ty = fx.monomorphize(value.const_.ty());
-                let &rustc_middle::ty::FnDef(def_id, args) = ty.kind() else { return false };
-                let Some(args) = args.no_bound_vars() else { return false };
-                let f = rustc_middle::ty::Instance::expect_resolve(fx.tcx, rustc_middle::ty::TypingEnv::fully_monomorphized(), def_id, args, value.span);
-                let name = crate::instance_symbol_name(fx.tcx, f);
+                let name = SymTarget::Fn(sym_fn(fx, value)?).symbol_name(fx.tcx);
                 fx.mcx.asm_syms.push(name.to_string());
-                OolOp::Text(crate::asm_symbol_name(name, darwin))
+                OolOp::Text(symbol_text(name, 0, darwin))
             }
             InlineAsmOperand::SymStatic { def_id } => {
-                if fx.tcx.is_thread_local_static(*def_id) {
-                    return false;
+                // The template applies the relocations of the target's
+                // thread-local model to the symbol; only ELF has it under
+                // the static's own name.
+                if fx.tcx.is_thread_local_static(*def_id) && !elf {
+                    return None;
                 }
-                let name = crate::instance_symbol_name(fx.tcx, rustc_middle::ty::Instance::mono(fx.tcx, *def_id));
+                let name = SymTarget::Static(*def_id).symbol_name(fx.tcx);
                 fx.mcx.asm_syms.push(name.to_string());
-                OolOp::Text(crate::asm_symbol_name(name, darwin))
+                OolOp::Text(symbol_text(name, 0, darwin))
             }
-            InlineAsmOperand::Label { .. } => return false,
+            InlineAsmOperand::Label { .. } => {
+                labels += 1;
+                OolOp::Text(exit_label(local, labels))
+            }
         };
         ops.push(o);
     }
@@ -1129,7 +1421,7 @@ pub(crate) fn codegen_out_of_line<'tcx>(
             Class::Gpr => (&GPRS, &mut used[0]),
             Class::Vreg => (&VREGS, &mut used[1]),
         };
-        let Some(&n) = pool.iter().find(|&&n| *mask & (1 << n) == 0 && !(low16 && n >= 16)) else { return false };
+        let &n = pool.iter().find(|&&n| *mask & (1 << n) == 0 && !(low16 && n >= 16))?;
         *mask |= 1 << n;
         ops[i] = OolOp::Reg { class, n };
     }
@@ -1146,7 +1438,7 @@ pub(crate) fn codegen_out_of_line<'tcx>(
                     let _ = write!(body, "{}{n}", modifier.filter(|m| "bhsdq".contains(*m)).unwrap_or('v'));
                 }
                 OolOp::Text(t) => body.push_str(t),
-                OolOp::Ignored => return false,
+                OolOp::Ignored => return None,
             },
         }
     }
@@ -1161,8 +1453,12 @@ pub(crate) fn codegen_out_of_line<'tcx>(
     };
     let saved_g: Vec<u32> = (19..=28).filter(|n| used[0] & (1 << n) != 0).collect();
     let saved_v: Vec<u32> = (8..=15).filter(|n| used[1] & (1 << n) != 0).collect();
-    let frame = (32 + 8 * (saved_g.len() + saved_v.len()) + 15) & !15;
-    let mut w = String::new();
+    // Past the saved registers: which label the code jumped to.
+    let selector = 32 + 8 * (saved_g.len() + saved_v.len());
+    let frame = (selector + if labels > 0 { 8 } else { 0 } + 15) & !15;
+    // The function's target features first: they are part of the text the
+    // name hashes, so a block assembled with other features is another wrapper.
+    let mut w = aarch64_feature_directives(fx.tcx, Some(fx.instance.def_id()));
     let saves: Vec<String> = saved_g.iter().map(|n| format!("x{n}")).chain(saved_v.iter().map(|n| format!("d{n}"))).collect();
     let seh_save = |r: &str| if r.starts_with('d') { ".seh_save_freg" } else { ".seh_save_reg" };
     if coff {
@@ -1203,8 +1499,15 @@ pub(crate) fn codegen_out_of_line<'tcx>(
     w.push_str(&body);
     w.push('\n');
     let any_out = (0..ops.len()).any(|i| is_out(i) && matches!(ops[i], OolOp::Reg { .. }));
+    if labels > 0 {
+        // x0 may be an output: it is saved first, and holds the number until the end.
+        w.push_str(&aarch64_exit_stubs(local, labels, selector));
+    }
     if any_out {
-        let _ = writeln!(w, "\tstr x0, [x29, #24]\n\tldr x0, [x29, #16]");
+        if labels == 0 {
+            w.push_str("\tstr x0, [x29, #24]\n");
+        }
+        w.push_str("\tldr x0, [x29, #16]\n");
         let mut x0_out = None;
         for (i, op) in ops.iter().enumerate() {
             let OolOp::Reg { class, n } = *op else { continue };
@@ -1220,6 +1523,9 @@ pub(crate) fn codegen_out_of_line<'tcx>(
         if let Some(i) = x0_out {
             let _ = writeln!(w, "\tldr x30, [x29, #24]\n\tstr x30, [x0, #{}]", 16 * i);
         }
+    }
+    if labels > 0 {
+        let _ = writeln!(w, "\tldr x0, [x29, #{selector}]");
     }
     if coff {
         w.push_str("\t.seh_startepilogue\n\tmov sp, x29\n\t.seh_set_fp\n");
@@ -1240,6 +1546,7 @@ pub(crate) fn codegen_out_of_line<'tcx>(
         &w,
         fx.tcx.stable_crate_id(rustc_hir::def_id::LOCAL_CRATE).as_u64(),
     );
+    let w = unique_exit_labels(&w, &name);
     let sym = if darwin { format!("_{name}") } else { name.clone() };
     let text = if darwin {
         format!(
@@ -1265,7 +1572,7 @@ pub(crate) fn codegen_out_of_line<'tcx>(
         };
         if let Some(value) = input {
             let v = codegen_operand(fx, value);
-            let Some((carrier, mut v)) = to_carrier(fx, v, class) else { return false };
+            let (carrier, mut v) = to_carrier(fx, v, class)?;
             // The wrapper loads the whole x register: no stale stack bytes
             // in its upper half.
             if class == Class::Gpr && carrier != Type::I64 {
@@ -1275,7 +1582,7 @@ pub(crate) fn codegen_out_of_line<'tcx>(
         }
         if let Some(place) = output {
             let place = codegen_place(fx, place);
-            let Some(carrier) = carrier_of(fx, place.layout(), class) else { return false };
+            let carrier = carrier_of(fx, place.layout(), class)?;
             outs.push((i, carrier, place));
         }
     }
@@ -1283,18 +1590,45 @@ pub(crate) fn codegen_out_of_line<'tcx>(
         fx.mcx.asm.push((name.clone(), text));
     }
     let addr = buf.get_addr(fx);
-    let id = fx.mcx.lib_func(&name, &[Type::I64], &[]);
-    if may_unwind {
-        fx.mcx.module.decls.funcs[id.index()].nounwind = false;
-    }
-    fx.bcx.call(id, &[addr], &[]);
-    crate::base::invoke_after_call(fx, may_unwind);
+    let selector = call_wrapper(fx, &name, addr, labels > 0, may_unwind);
     for (i, carrier, place) in outs {
         let v = buf.offset_i64(fx, 16 * i as i64).load(fx, carrier, forge_ir::MemFlags::default());
         let v = from_carrier(fx, v, place.layout());
         place.write_cvalue(fx, CValue::by_val(v, place.layout()));
     }
-    true
+    Some(Emitted { selector })
+}
+
+/// [`exit_stubs`] of an aarch64 wrapper: x0, saved at its usual place in the
+/// frame first since it may be an output, carries the number to the frame
+/// slot at `selector`.
+fn aarch64_exit_stubs(local: &str, labels: usize, selector: usize) -> String {
+    use std::fmt::Write;
+    let mut s = exit_stubs(local, labels, "b", |k| format!("\tstr x0, [x29, #24]\n\tmov x0, #{k}\n"));
+    let _ = writeln!(s, "\tstr x0, [x29, #{selector}]");
+    s
+}
+
+/// The labels of [`exit_stubs`] in the text of the wrapper `name`, made its
+/// own: the hash in the name tells the wrappers of an assembly file apart.
+fn unique_exit_labels(wrapper: &str, name: &str) -> String {
+    let hash = name.rsplit('_').next().unwrap_or(name);
+    wrapper.replace(EXIT_LABEL, &format!("{EXIT_LABEL}{hash}_"))
+}
+
+/// Calls the out-of-line wrapper `name` with the address of its operand
+/// buffer. With `label` operands the wrapper returns the selector (see
+/// [`Emitted`]).
+fn call_wrapper(fx: &mut FunctionCx<'_, '_, '_>, name: &str, buffer: Value, labels: bool, may_unwind: bool) -> Option<Value> {
+    let rets: &[Type] = if labels { &[Type::I64] } else { &[] };
+    let id = fx.mcx.lib_func(name, &[Type::I64], rets);
+    if may_unwind {
+        fx.mcx.module.decls.funcs[id.index()].nounwind = false;
+    }
+    let call = fx.bcx.call(id, &[buffer], rets);
+    let selector = fx.bcx.func.inst_results(call).next();
+    crate::base::invoke_after_call(fx, may_unwind);
+    selector
 }
 
 /// `global_asm!`: the text, for the system assembler.
@@ -1305,7 +1639,8 @@ pub(crate) fn codegen_global_asm<'tcx>(mcx: &mut crate::base::ModuleCx<'tcx>, it
     let rustc_hir::ItemKind::GlobalAsm { asm, .. } = item.kind else { unreachable!() };
     let darwin = tcx.sess.target.is_like_darwin;
     let x86_64 = tcx.sess.target.arch == rustc_target::spec::Arch::X86_64;
-    let mut text = String::new();
+    // `-Ctarget-feature` (#1198).
+    let mut text = aarch64_feature_directives(tcx, None);
     if x86_64 {
         text.push_str("\t.text\n");
         if !asm.options.contains(rustc_ast::InlineAsmOptions::ATT_SYNTAX) {
@@ -1322,6 +1657,9 @@ pub(crate) fn codegen_global_asm<'tcx>(mcx: &mut crate::base::ModuleCx<'tcx>, it
                         let layout = tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(ty)).unwrap();
                         text.push_str(&rustc_codegen_ssa::common::asm_const_to_str(tcx, *span, int, layout));
                     }
+                    Ok(rustc_middle::mir::ConstValue::Scalar(rustc_middle::mir::interpret::Scalar::Ptr(ptr, _))) => {
+                        push_const_ptr(mcx, &mut text, ptr, *span, darwin)
+                    }
                     Ok(_) => tcx.dcx().span_fatal(*span, "unsupported global_asm! const operand"),
                     Err(_) => {}
                 },
@@ -1330,13 +1668,13 @@ pub(crate) fn codegen_global_asm<'tcx>(mcx: &mut crate::base::ModuleCx<'tcx>, it
                     let &ty::FnDef(def_id, args) = ty.kind() else { tcx.dcx().span_fatal(*span, "asm sym is not a function") };
                     let instance = Instance::expect_resolve(tcx, ty::TypingEnv::fully_monomorphized(), def_id, args.no_bound_vars().unwrap(), expr.span);
                     let name = crate::instance_symbol_name(tcx, instance);
-                    text.push_str(&crate::asm_symbol_name(name, darwin));
+                    text.push_str(&symbol_text(name, 0, darwin));
                     mcx.asm_syms.push(name.to_string());
                 }
                 rustc_hir::InlineAsmOperand::SymStatic { def_id, .. } => {
                     let instance = Instance::mono(tcx, *def_id);
                     let name = crate::instance_symbol_name(tcx, instance);
-                    text.push_str(&crate::asm_symbol_name(name, darwin));
+                    text.push_str(&symbol_text(name, 0, darwin));
                     mcx.asm_syms.push(name.to_string());
                 }
                 _ => tcx.dcx().span_fatal(*span, "unsupported global_asm! operand"),
@@ -1346,6 +1684,24 @@ pub(crate) fn codegen_global_asm<'tcx>(mcx: &mut crate::base::ModuleCx<'tcx>, it
     text.push('\n');
     if x86_64 { text.push_str("\t.att_syntax prefix\n"); }
     mcx.asm.push((String::new(), text));
+}
+
+/// Writes a `const` operand that is an address into module-level assembly.
+fn push_const_ptr(
+    mcx: &mut crate::base::ModuleCx<'_>,
+    text: &mut String,
+    ptr: rustc_middle::mir::interpret::Pointer,
+    span: rustc_span::Span,
+    darwin: bool,
+) {
+    match const_ptr(mcx.tcx, ptr, span) {
+        Ok((target, offset)) => {
+            let name = target.symbol_name(mcx.tcx);
+            text.push_str(&symbol_text(name, offset, darwin));
+            mcx.asm_syms.push(name.to_string());
+        }
+        Err(bits) => text.push_str(&bits.to_string()),
+    }
 }
 
 /// A naked function: its body is the template of its `naked_asm!` block,
@@ -1398,7 +1754,8 @@ pub(crate) fn codegen_naked_fn<'tcx>(
         weak,
         win64,
     );
-    let mut text = String::new();
+    // The function's target features, as LLVM gives them to its naked body (#1198).
+    let mut text = aarch64_feature_directives(tcx, Some(instance.def_id()));
     if darwin {
         let _ = writeln!(text, "{section_dir}\n\t.globl {sym}");
         if hidden {
@@ -1432,8 +1789,13 @@ pub(crate) fn codegen_naked_fn<'tcx>(
                         .eval(tcx, env, value.span)
                         .expect("erroneous constant missed by mono item collection");
                     let ty = instance.instantiate_mir_and_normalize_erasing_regions(tcx, env, ty::EarlyBinder::bind(tcx, value.ty()));
-                    let ConstValue::Scalar(Scalar::Int(int)) = c else {
-                        tcx.dcx().span_fatal(*span, "unsupported naked_asm! const operand")
+                    let int = match c {
+                        ConstValue::Scalar(Scalar::Int(int)) => int,
+                        ConstValue::Scalar(Scalar::Ptr(ptr, _)) => {
+                            push_const_ptr(mcx, &mut text, ptr, *span, darwin);
+                            continue;
+                        }
+                        _ => tcx.dcx().span_fatal(*span, "unsupported naked_asm! const operand"),
                     };
                     let layout = tcx.layout_of(env.as_query_input(ty)).unwrap();
                     text.push_str(&rustc_codegen_ssa::common::asm_const_to_str(tcx, *span, int, layout));
@@ -1443,12 +1805,12 @@ pub(crate) fn codegen_naked_fn<'tcx>(
                     let &ty::FnDef(def_id, args) = ty.kind() else { tcx.dcx().span_fatal(*span, "asm sym is not a function") };
                     let f = Instance::expect_resolve(tcx, env, def_id, args.no_bound_vars().unwrap(), value.span);
                     let name = crate::instance_symbol_name(tcx, f);
-                    text.push_str(&crate::asm_symbol_name(name, darwin));
+                    text.push_str(&symbol_text(name, 0, darwin));
                     mcx.asm_syms.push(name.to_string());
                 }
                 InlineAsmOperand::SymStatic { def_id } => {
                     let name = crate::instance_symbol_name(tcx, Instance::mono(tcx, *def_id));
-                    text.push_str(&crate::asm_symbol_name(name, darwin));
+                    text.push_str(&symbol_text(name, 0, darwin));
                     mcx.asm_syms.push(name.to_string());
                 }
                 _ => tcx.dcx().span_fatal(*span, "invalid operand for naked_asm!"),
@@ -1508,6 +1870,242 @@ fn naked_section_directive(
 
 fn x86_64_intel_naked(arch: &rustc_target::spec::Arch, options: rustc_ast::InlineAsmOptions) -> bool {
     *arch == rustc_target::spec::Arch::X86_64 && !options.contains(rustc_ast::InlineAsmOptions::ATT_SYNTAX)
+}
+
+#[cfg(test)]
+pub(crate) mod label_tests {
+    use super::*;
+
+    /// `text` assembled by clang for `triple`; `None` on a host whose clang
+    /// is missing or lacks the target.
+    pub(crate) fn clang(triple: &str, text: &str) -> Option<Vec<u8>> {
+        clang_result(triple, text).map(|r| r.unwrap_or_else(|stderr| panic!("clang rejects this for {triple}:\n{text}\n{stderr}")))
+    }
+
+    /// Like [`clang`], with clang's errors when it rejects `text`.
+    pub(crate) fn clang_result(triple: &str, text: &str) -> Option<Result<Vec<u8>, String>> {
+        use std::process::Command;
+        if !Command::new("clang").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            return None;
+        }
+        let dir = x86::inline::TempDir::new().expect("create private temp dir");
+        let (src, obj) = (dir.path().join("in.s"), dir.path().join("out.o"));
+        std::fs::write(&src, text).unwrap();
+        let out = Command::new("clang").args(["-target", triple, "-c"]).arg(&src).arg("-o").arg(&obj).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() && (stderr.contains("unable to create target") || stderr.contains("No available targets")) {
+            return None;
+        }
+        Some(if out.status.success() { Ok(std::fs::read(&obj).unwrap()) } else { Err(stderr.into_owned()) })
+    }
+
+    /// The assembler resolved every branch to an exit label and kept the
+    /// labels out of the object.
+    pub(crate) fn assert_exits_are_local(triple: &str, object: &[u8]) {
+        use object::{Object, ObjectSection, ObjectSymbol, SectionKind};
+        let file = object::File::parse(object).unwrap_or_else(|e| panic!("invalid object for {triple}: {e}"));
+        assert!(file.symbols().all(|s| !s.name().unwrap_or("").contains(EXIT_LABEL)), "{triple}: an exit label is a symbol");
+        assert!(
+            file.sections().filter(|s| s.kind() == SectionKind::Text).all(|s| s.relocations().next().is_none()),
+            "{triple}: a branch to an exit label is a relocation"
+        );
+    }
+
+    #[test]
+    fn exit_stubs_record_which_label_the_code_took() {
+        let stubs = exit_stubs(".L", 2, "jmp", |k| format!("\tmov eax, {k}\n"));
+        assert_eq!(
+            stubs,
+            "\tmov eax, 0\n\tjmp .Lforge_asm_exit_end\n\
+             .Lforge_asm_exit_1:\n\tmov eax, 1\n\tjmp .Lforge_asm_exit_end\n\
+             .Lforge_asm_exit_2:\n\tmov eax, 2\n\
+             .Lforge_asm_exit_end:\n"
+        );
+        assert_eq!(exit_label(local_label_prefix(false), 1), ".Lforge_asm_exit_1");
+        assert_eq!(exit_label(local_label_prefix(true), 3), "Lforge_asm_exit_3");
+    }
+
+    #[test]
+    fn aarch64_wrappers_of_one_file_branch_to_their_own_exits() {
+        for (triple, darwin) in [("aarch64-unknown-linux-gnu", false), ("aarch64-apple-darwin", true), ("aarch64-pc-windows-msvc", false)] {
+            let local = local_label_prefix(darwin);
+            let body = format!("\tcbz x1, {}\n\ttbnz x1, #63, {}\n", exit_label(local, 1), exit_label(local, 2));
+            let stubs = aarch64_exit_stubs(local, 2, 40);
+            // x0 is saved before it carries the number, on every way out.
+            assert_eq!(stubs.matches("\tstr x0, [x29, #24]\n\tmov x0, #").count(), 3, "{stubs}");
+            assert!(stubs.ends_with(&format!("{local}forge_asm_exit_end:\n\tstr x0, [x29, #40]\n")), "{stubs}");
+            let wrapper = |name: &str| unique_exit_labels(&format!("{name}:\n{body}{stubs}\tret\n"), name);
+            let (a, b) = (wrapper("__forge_asm_00000000000000aa"), wrapper("__forge_asm_00000000000000bb"));
+            for k in ["1", "2", "end"] {
+                assert!(a.contains(&format!("{local}forge_asm_exit_00000000000000aa_{k}:\n")), "{a}");
+            }
+            assert!(a.contains(&format!("\tcbz x1, {local}forge_asm_exit_00000000000000aa_1\n")), "{a}");
+            assert!(!b.contains("00000000000000aa"), "{b}");
+            // The same block twice in one file would otherwise define its labels twice.
+            let Some(object) = clang(triple, &format!("\t.text\n{a}{b}")) else { return };
+            assert_exits_are_local(triple, &object);
+        }
+    }
+
+    #[test]
+    fn symbols_are_quoted_when_the_assembler_would_split_them() {
+        assert_eq!(symbol_text("_ZN4core3fmt5write17h0123456789abcdefE", 0, false), "_ZN4core3fmt5write17h0123456789abcdefE");
+        assert_eq!(symbol_text("WORDS", 16, true), "_WORDS+16");
+        assert_eq!(symbol_text("WORDS", -8, false), "WORDS-8");
+        assert_eq!(symbol_text("exit@GLIBC_2.2.5", 0, false), "\"exit@GLIBC_2.2.5\"");
+        assert_eq!(symbol_text("a b", 8, true), "\"_a b\"+8");
+        assert_eq!(symbol_text("say \"hi\"\\", 0, false), "\"say \\\"hi\\\"\\\\\"");
+        assert_eq!(symbol_text("\x01raw", 0, true), "raw");
+        assert_eq!(symbol_text("", 0, false), "\"\"");
+
+        use object::{Object, ObjectSymbol};
+        for (triple, darwin) in [("x86_64-unknown-linux-gnu", false), ("x86_64-apple-darwin", true), ("aarch64-unknown-linux-gnu", false)] {
+            let names = ["forge-asm goto: quoted fn", "exit@GLIBC_2.2.5"];
+            let text = format!("\t.data\n\t.quad {}\n\t.quad {}\n", symbol_text(names[0], 0, darwin), symbol_text(names[1], 8, darwin));
+            let Some(bytes) = clang(triple, &text) else { return };
+            let file = object::File::parse(&*bytes).unwrap();
+            let mut undefined: Vec<_> = file.symbols().filter(|s| s.is_undefined()).filter_map(|s| s.name().ok()).filter(|n| !n.is_empty()).collect();
+            undefined.sort_unstable();
+            let mut expected = names.map(|n| crate::asm_symbol_name(n, darwin));
+            expected.sort_unstable();
+            assert_eq!(undefined, expected, "{triple}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod feature_tests {
+    use super::label_tests::clang_result;
+    use super::{AARCH64_ARCH_EXTENSIONS, arch_extension_lines, cli_enabled_features};
+
+    #[test]
+    fn features_beyond_the_baseline_get_an_arch_extension() {
+        // rten-gemm's int8 kernels (#1198).
+        assert_eq!(arch_extension_lines(["i8mm"], &[]), "\t.arch_extension i8mm\n");
+        // The assemblers' names, each once, none for the session's features.
+        assert_eq!(
+            arch_extension_lines(["neon", "fp16", "fhm", "paca", "pacg", "rand", "mte", "spe", "dotprod"], &["neon", "fp-armv8", "fp16"]),
+            "\t.arch_extension fp16fml\n\t.arch_extension pauth\n\t.arch_extension rng\n\t.arch_extension memtag\n\t.arch_extension profile\n\t.arch_extension dotprod\n"
+        );
+        // No name both assemblers take, or no extension at all.
+        assert_eq!(arch_extension_lines(["fcma", "jsconv", "frintts", "rcpc2", "dpb", "bti", "v8.2a", "outline-atomics"], &[]), "");
+        // Newer than GNU `as` 2.42.
+        assert_eq!(arch_extension_lines(["sve2p1", "sme2p1", "fp8", "faminmax", "lut"], &[]), "");
+        for (feature, ext) in AARCH64_ARCH_EXTENSIONS {
+            assert!(!ext.is_empty() && !ext.starts_with("no"), "{feature}: {ext}");
+        }
+    }
+
+    #[test]
+    fn the_last_target_feature_flag_wins() {
+        assert_eq!(cli_enabled_features("+i8mm, +sve2,-i8mm,+bf16,+bf16"), ["sve2", "bf16"]);
+        assert_eq!(cli_enabled_features("-neon,+lse"), ["lse"]);
+        assert!(cli_enabled_features("").is_empty());
+    }
+
+    /// An instruction of each stable feature in the table.
+    const PROBES: &[(&str, &str)] = &[
+        ("aes", "aese v0.16b, v1.16b"),
+        ("bf16", "bfdot v0.4s, v1.8h, v2.8h"),
+        ("crc", "crc32cx w0, w1, x2"),
+        ("dotprod", "udot v0.4s, v1.16b, v2.16b"),
+        ("f32mm", "fmmla z0.s, z1.s, z2.s"),
+        ("f64mm", "fmmla z0.d, z1.d, z2.d"),
+        ("fhm", "fmlal v0.4s, v1.4h, v2.4h"),
+        ("flagm", "cfinv"),
+        ("fp16", "fadd v0.8h, v1.8h, v2.8h"),
+        ("i8mm", "ummla v16.4s, v17.16b, v18.16b"),
+        ("lor", "ldlarb w0, [x1]"),
+        ("lse", "ldadd x0, x1, [x2]"),
+        ("mte", "irg x0, x1"),
+        ("paca", "pacia x0, x1"),
+        ("pacg", "pacga x0, x1, x2"),
+        ("pan", "msr PAN, #1"),
+        ("rand", "mrs x0, RNDR"),
+        ("ras", "esb"),
+        ("rcpc", "ldapr x0, [x1]"),
+        ("rdm", "sqrdmlah v0.4s, v1.4s, v2.4s"),
+        ("sb", "sb"),
+        ("sha2", "sha256h q0, q1, v2.4s"),
+        ("sha3", "eor3 v0.16b, v1.16b, v2.16b, v3.16b"),
+        ("sm4", "sm4e v0.4s, v1.4s"),
+        ("spe", "psb csync"),
+        ("ssbs", "msr SSBS, #1"),
+        ("sve", "add z0.s, z1.s, z2.s"),
+        ("sve2", "sqdmlalb z0.s, z1.h, z2.h"),
+        ("sve2-aes", "aese z0.b, z0.b, z1.b"),
+        ("sve2-bitperm", "bdep z0.s, z1.s, z2.s"),
+        ("sve2-sha3", "rax1 z0.d, z1.d, z2.d"),
+        ("sve2-sm4", "sm4e z0.s, z0.s, z1.s"),
+    ];
+
+    /// Every extension of the table, in a file of its own: the assembler
+    /// reports each name it does not know.
+    fn every_extension() -> String {
+        let all = arch_extension_lines(AARCH64_ARCH_EXTENSIONS.iter().map(|(feature, _)| *feature), &[]);
+        format!("{all}\t.text\n\tnop\n")
+    }
+
+    #[test]
+    fn arch_extensions_enable_their_instructions() {
+        for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
+            // Not even Apple's default (an M1) has i8mm.
+            let ummla = "\t.text\n\tummla v16.4s, v17.16b, v18.16b\n";
+            let Some(without) = clang_result(triple, ummla) else { continue };
+            assert!(without.is_err_and(|e| e.contains("i8mm")), "{triple}: ummla assembled without i8mm");
+            let all = every_extension();
+            if let Some(Err(e)) = clang_result(triple, &all) {
+                panic!("{triple}: clang rejects an extension of the table:\n{all}{e}");
+            }
+            for (feature, instruction) in PROBES {
+                let text = format!("\t.text\n{}\t{instruction}\n", arch_extension_lines([*feature], &[]));
+                if let Some(Err(e)) = clang_result(triple, &text) {
+                    panic!("{triple}: {feature}:\n{text}{e}");
+                }
+            }
+        }
+    }
+
+    /// `text` assembled by GNU `as` for aarch64 (`aarch64-linux-gnu-as`, or
+    /// `as` on an aarch64 Linux host), with its errors when it rejects it.
+    /// `None` without one, or with one older than 2.42, the oldest the table
+    /// is written for.
+    fn gnu_as_result(text: &str) -> Option<Result<(), String>> {
+        use std::process::Command;
+        let native = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+        let (program, banner) = ["aarch64-linux-gnu-as"].into_iter().chain(native.then_some("as")).find_map(|program| {
+            let out = Command::new(program).arg("--version").output().ok().filter(|o| o.status.success())?;
+            let banner = String::from_utf8_lossy(&out.stdout).lines().next()?.to_owned();
+            banner.starts_with("GNU assembler").then_some((program, banner))
+        })?;
+        // "GNU assembler (GNU Binutils for Ubuntu) 2.42", "... version 2.41-37.fc40".
+        let mut version = banner.split_whitespace().last()?.split(|c: char| !c.is_ascii_digit()).map(str::parse::<u32>);
+        if let (Some(Ok(major)), Some(Ok(minor))) = (version.next(), version.next())
+            && (major, minor) < (2, 42)
+        {
+            return None;
+        }
+        let dir = super::x86::inline::TempDir::new().expect("create private temp dir");
+        let (src, obj) = (dir.path().join("in.s"), dir.path().join("out.o"));
+        std::fs::write(&src, text).unwrap();
+        let out = Command::new(program).arg(&src).arg("-o").arg(&obj).output().unwrap();
+        Some(if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).into_owned()) })
+    }
+
+    #[test]
+    fn gnu_as_takes_every_extension_and_its_instructions() {
+        let all = every_extension();
+        let Some(result) = gnu_as_result(&all) else { return };
+        if let Err(e) = result {
+            panic!("GNU `as` rejects an extension of the table:\n{all}{e}");
+        }
+        for (feature, instruction) in PROBES {
+            let text = format!("\t.text\n{}\t{instruction}\n", arch_extension_lines([*feature], &[]));
+            if let Some(Err(e)) = gnu_as_result(&text) {
+                panic!("GNU `as`: {feature}:\n{text}{e}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1589,4 +2187,6 @@ mod naked_tests {
 
 #[path = "asm_x86.rs"]
 mod x86;
-pub(crate) use x86::{codegen as codegen_x86, f16_convert as x86_f16_convert, win64_compare_exchange_128};
+pub(crate) use x86::{
+    codegen as codegen_x86, f16_convert as x86_f16_convert, sysv_compare_exchange_128, win64_compare_exchange_128,
+};

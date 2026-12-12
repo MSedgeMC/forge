@@ -10,6 +10,11 @@ pub(crate) use forge::{CompileOptions, InlinePolicy, OptLevel, PgoMode, SystemAl
 #[cfg(feature = "backend")]
 pub(crate) use forge_wasm::features as wasm_features;
 
+/// The object of wasm32 assembly that only defines tags, or `None` for the
+/// system assembler.
+#[cfg(feature = "backend")]
+pub(crate) use forge_wasm::tag_asm::assemble as assemble_wasm_tags;
+
 /// Whether Forge has a backend for the LLVM-style `triple`.
 #[cfg(feature = "backend")]
 pub(crate) fn check_target(triple: &str) -> Result<(), String> {
@@ -58,6 +63,7 @@ mod stub {
         pub tls: TlsOptions,
         pub static_reloc: bool,
         pub no_unique_section_names: bool,
+        pub fold_identical: bool,
         pub pgo: PgoMode,
     }
 
@@ -94,6 +100,11 @@ mod stub {
 
     pub(crate) fn check_target(_triple: &str) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Without the wasm32 backend, all assembly is the system assembler's.
+    pub(crate) fn assemble_wasm_tags(_text: &str) -> Option<Vec<u8>> {
+        None
     }
 
     /// Without the wasm32 backend, no feature of its own can be missing.

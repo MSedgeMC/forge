@@ -250,9 +250,11 @@ fn remove_one(f: &mut Function) -> bool {
                     let v = strip(f, v);
                     v == p || step_of(f, v, p) == Some(step)
                 };
-                let (stay_cc, bound) = if is_iv(x) && !def.contains(f.resolve(y).index()) {
+                // A constant is the same on every turn wherever it is made.
+                let fixed = |v: Value| !def.contains(f.resolve(v).index()) || iconst_of(f, f.resolve(v)).is_some();
+                let (stay_cc, bound) = if is_iv(x) && fixed(y) {
                     (stay_cc, f.resolve(y))
-                } else if is_iv(y) && !def.contains(f.resolve(x).index()) {
+                } else if is_iv(y) && fixed(x) {
                     (stay_cc.swap(), f.resolve(x))
                 } else {
                     return false;
@@ -363,6 +365,40 @@ block2:
         let f = ule.bodies[id.index()].as_mut().unwrap();
         assert!(!run(f, &cx));
         assert!(may_have_loops(f));
+    }
+
+    #[test]
+    fn a_constant_bound_is_invariant_inside_the_loop_too() {
+        // What is left of `for i in 0..64 { a[i] = 0 }` once the stores are a
+        // `memset`: the bound is an `iconst` of the loop block.
+        let src = r#"
+func @f(i64) -> i64 export {
+block0(n: i64):
+  z = iconst.i64 0
+  jump block1(z)
+block1(i: i64):
+  one = iconst.i64 1
+  last = iconst.i64 63
+  done = icmp eq i, last
+  i1 = iadd i, one
+  brif done, block2, block1(i1)
+block2:
+  return n
+}
+"#;
+        let pass = |src: &str| {
+            let mut m = parse_module(src).unwrap();
+            let cx = PassCtx { decls: &m.decls, level: OptLevel::O2, attrs: None };
+            let changed = run(m.bodies[0].as_mut().unwrap(), &cx);
+            verify_module(&m).unwrap();
+            (changed, may_have_loops(m.bodies[0].as_ref().unwrap()))
+        };
+        assert_eq!(pass(src), (true, false));
+        assert_eq!(pass(&src.replace("icmp eq i, last", "icmp eq last, i")), (true, false));
+        // A bound of the loop that moves with the counter is never met.
+        assert_eq!(pass(&src.replace("last = iconst.i64 63", "last = bxor i, one")), (false, true));
+        // A constant bound an even step jumps over.
+        assert_eq!(pass(&src.replace("one = iconst.i64 1", "one = iconst.i64 2")), (false, true));
     }
 
     #[test]

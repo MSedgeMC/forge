@@ -245,6 +245,7 @@ int64_t pgo_fn_512(int64_t);
 int64_t pgo_fn_599(int64_t);
 
 static volatile int64_t sink = 0;
+static volatile int worker_started = 0;
 
 static void *worker(void *arg) {
     (void)arg;
@@ -256,6 +257,7 @@ static void *worker(void *arg) {
         x = pgo_fn_512(x);
         x = pgo_fn_599(x);
         sink = x;
+        worker_started = 1;
     }
     return 0;
 }
@@ -264,7 +266,11 @@ int main(void) {
     pthread_t th;
     if (pthread_create(&th, 0, worker, 0) != 0) return 2;
     pthread_detach(th);
-    usleep(3000);
+    // Wait (bounded) for the worker to complete at least one iteration instead of
+    // assuming a fixed sleep is enough: on a loaded machine the thread may not be
+    // scheduled within 3ms, and the first flushed profile would then legitimately
+    // contain only zero counters.
+    for (int i = 0; i < 5000 && !worker_started; i++) usleep(1000);
     return 0;
 }
 "#;

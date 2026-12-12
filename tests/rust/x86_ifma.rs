@@ -2,8 +2,10 @@
 // the AVX-IFMA `_mm*_madd52{lo,hi}_avx_epu64`): the known answer from the
 // intrinsics' own tests, and a u128 scalar model on random inputs, including
 // operands with bits above 52 set. Forge emulates the instructions, so
-// `--emulated` runs them whatever the CPU; otherwise each group only runs
-// when the CPU has its features.
+// `--emulated` runs them whatever the CPU has (its default build still needs
+// AVX-512F for the `zmm` registers of the 512-bit forms, its `FORGE_NO_V512=1`
+// build nothing); otherwise each group only runs when the CPU has its
+// features.
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::{arch::x86_64::*, hint::black_box, mem::transmute};

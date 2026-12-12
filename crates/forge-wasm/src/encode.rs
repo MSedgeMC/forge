@@ -9,6 +9,8 @@ pub enum ValType {
     F32 = 0x7D,
     F64 = 0x7C,
     V128 = 0x7B,
+    /// `exnref` (`exception-handling`): a caught exception, or null.
+    ExnRef = 0x69,
 }
 
 /// WebAssembly section IDs (standard binary format).
@@ -300,6 +302,18 @@ pub mod op {
     pub const FD_V128_OR: u32 = 80;
     pub const FD_V128_XOR: u32 = 81;
     pub const FD_V128_BITSELECT: u32 = 82;
+    pub const FD_V128_ANY_TRUE: u32 = 83;
+    pub const FD_I8X16_ALL_TRUE: u32 = 99;
+    pub const FD_I8X16_AVGR_U: u32 = 123;
+    pub const FD_I16X8_EXTADD_PAIRWISE_I8X16_S: u32 = 124;
+    pub const FD_I16X8_EXTADD_PAIRWISE_I8X16_U: u32 = 125;
+    pub const FD_I32X4_EXTADD_PAIRWISE_I16X8_S: u32 = 126;
+    pub const FD_I32X4_EXTADD_PAIRWISE_I16X8_U: u32 = 127;
+    pub const FD_I16X8_ALL_TRUE: u32 = 131;
+    pub const FD_I16X8_AVGR_U: u32 = 155;
+    pub const FD_I32X4_ALL_TRUE: u32 = 163;
+    pub const FD_I32X4_DOT_I16X8_S: u32 = 186;
+    pub const FD_I64X2_ALL_TRUE: u32 = 195;
     pub const FD_I64X2_EXTEND_LOW_I32X4_U: u32 = 201;
     pub const FD_I64X2_EXTEND_HIGH_I32X4_U: u32 = 202;
     pub const FD_I64X2_EXTMUL_LOW_I32X4_U: u32 = 222;

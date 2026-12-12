@@ -347,6 +347,27 @@ fn needs_vector_select(f: &Function, a: &[Value], b: &[Value]) -> bool {
 }
 
 pub fn ifconv(f: &mut Function) -> bool {
+    ifconv_where(f, None)
+}
+
+/// [`ifconv`] of the branches that end one of `blocks` (by index), as many
+/// rounds as [`run`] makes. Operands are left with no alias.
+pub(crate) fn run_in(f: &mut Function, blocks: &BitSet) -> bool {
+    let mut changed = false;
+    for _ in 0..3 {
+        if !ifconv_where(f, Some(blocks)) {
+            break;
+        }
+        changed = true;
+    }
+    if changed {
+        resolve_aliases(f);
+        pipe_fast_mark_cfg_dirty();
+    }
+    changed
+}
+
+fn ifconv_where(f: &mut Function, only: Option<&BitSet>) -> bool {
     let Some(entry) = f.entry_block() else { return false };
     let mut npreds = vec![0u32; f.blocks.len()];
     for &b in &f.layout {
@@ -358,6 +379,9 @@ pub fn ifconv(f: &mut Function) -> bool {
     let mut an: Option<Analyses> = None;
     for bi in 0..f.layout.len() {
         let h = f.layout[bi];
+        if only.is_some_and(|s| !s.contains(h.index())) {
+            continue;
+        }
         let Some(t) = f.terminator(h) else { continue };
         let InstData::Brif { cond, then_dest, else_dest } = *f.inst(t) else { continue };
         let (tb, eb) = (then_dest.block, else_dest.block);

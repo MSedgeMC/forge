@@ -289,3 +289,155 @@ int main(void) {
 "#;
     assert_eq!(common::run("i128conv", &common::win64::c_fixture(ir), c), "0\n");
 }
+
+#[test]
+fn widening_products_against_clang() {
+    require_cc!();
+    let ir = r#"
+func @wmul_u(i64, i64) -> i128 export {
+block0(a: i64, b: i64):
+  x = uext.i128 a
+  y = uext.i128 b
+  r = imul x, y
+  return r
+}
+func @wmul_s(i64, i64) -> i128 export {
+block0(a: i64, b: i64):
+  x = sext.i128 a
+  y = sext.i128 b
+  r = imul y, x
+  return r
+}
+func @wmul_s32(i32, i32) -> i128 export {
+block0(a: i32, b: i32):
+  x = sext.i128 a
+  y = sext.i128 b
+  r = imul x, y
+  return r
+}
+func @wmul_sk(i64) -> i128 export {
+block0(a: i64):
+  x = sext.i128 a
+  k = iconst.i128 -1000003
+  r = imul x, k
+  return r
+}
+func @wmul_mixed(i64, i64) -> i128 export {
+block0(a: i64, b: i64):
+  x = sext.i128 a
+  y = uext.i128 b
+  r = imul x, y
+  return r
+}
+func @fold_u(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  lo = imul a, b
+  hi = umulhi b, a
+  r = bxor lo, hi
+  return r
+}
+func @fold_s(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  hi = smulhi a, b
+  lo = imul b, a
+  r = isub lo, hi
+  return r
+}
+func @fold_u32(i32, i32) -> i32 export {
+block0(a: i32, b: i32):
+  hi = umulhi a, b
+  lo = imul a, b
+  r = bxor lo, hi
+  return r
+}
+func @two(i64, i64, i64, i64) -> i64 export {
+block0(a: i64, b: i64, c: i64, d: i64):
+  l1 = imul a, b
+  h1 = umulhi a, b
+  l2 = imul c, d
+  h2 = smulhi c, d
+  x = bxor l1, h2
+  y = isub h1, l2
+  z = iadd x, y
+  w = iadd z, c
+  r = bxor w, d
+  return r
+}
+func @hi_then_lo(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  hi = umulhi a, b
+  t = iadd hi, a
+  lo = imul a, t
+  hi2 = umulhi a, b
+  r = bxor lo, hi2
+  return r
+}
+func @chain(i64, i64, i64) -> i64 export {
+block0(s: i64, k: i64, n: i64):
+  z = iconst.i64 0
+  jump block1(z, s)
+block1(i: i64, acc: i64):
+  c = icmp ult i, n
+  brif c, block2, block3
+block2:
+  t = bxor acc, i
+  lo = imul t, k
+  hi = umulhi t, k
+  acc2 = bxor lo, hi
+  one = iconst.i64 1
+  i2 = iadd i, one
+  jump block1(i2, acc2)
+block3:
+  return acc
+}
+"#;
+    let c = r#"
+#include <stdio.h>
+#include <stdint.h>
+typedef __int128 I; typedef unsigned __int128 U;
+U wmul_u(uint64_t, uint64_t); I wmul_s(int64_t, int64_t); I wmul_s32(int32_t, int32_t); I wmul_sk(int64_t);
+I wmul_mixed(int64_t, uint64_t);
+uint64_t fold_u(uint64_t, uint64_t); uint64_t fold_s(int64_t, int64_t); uint32_t fold_u32(uint32_t, uint32_t);
+uint64_t two(uint64_t, uint64_t, int64_t, int64_t); uint64_t hi_then_lo(uint64_t, uint64_t);
+uint64_t chain(uint64_t, uint64_t, uint64_t);
+static int fails;
+static void chk(const char *w, int i, int j, U got, U want) { if (got != want) { fails++; if (fails < 50) printf("FAIL %s %d %d got %016llx%016llx want %016llx%016llx\n", w, i, j, (unsigned long long)(got >> 64), (unsigned long long)got, (unsigned long long)(want >> 64), (unsigned long long)want); } }
+int main(void) {
+  uint64_t v[] = { 0, 1, 2, 3, (uint64_t)-1, (uint64_t)-2, (uint64_t)-3, 0x7fffffffffffffffULL, 0x8000000000000000ULL, 0x8000000000000001ULL,
+                   0xffffffffULL, 0x100000000ULL, 0x80000000ULL, 0xffffffff80000000ULL, 0x0123456789abcdefULL, 0xfedcba9876543210ULL, 0x9e3779b97f4a7c15ULL };
+  int n = sizeof v / sizeof v[0];
+  for (int i = 0; i < n; i++) {
+    uint64_t a = v[i];
+    chk("wmul_sk", i, 0, (U)wmul_sk((int64_t)a), (U)((I)(int64_t)a * -1000003));
+    for (int j = 0; j < n; j++) {
+      uint64_t b = v[j];
+      U up = (U)a * b; I sp = (I)(int64_t)a * (int64_t)b;
+      chk("wmul_u", i, j, wmul_u(a, b), up);
+      chk("wmul_s", i, j, (U)wmul_s((int64_t)a, (int64_t)b), (U)sp);
+      chk("wmul_s32", i, j, (U)wmul_s32((int32_t)a, (int32_t)b), (U)((I)(int32_t)a * (int32_t)b));
+      chk("wmul_mixed", i, j, (U)wmul_mixed((int64_t)a, b), (U)((I)(int64_t)a * (I)(U)b));
+      chk("fold_u", i, j, fold_u(a, b), (uint64_t)up ^ (uint64_t)(up >> 64));
+      chk("fold_s", i, j, fold_s((int64_t)a, (int64_t)b), (uint64_t)sp - (uint64_t)((U)sp >> 64));
+      uint64_t p32 = (uint64_t)(uint32_t)a * (uint32_t)b;
+      chk("fold_u32", i, j, fold_u32((uint32_t)a, (uint32_t)b), (uint32_t)p32 ^ (uint32_t)(p32 >> 32));
+      uint64_t t = (uint64_t)(up >> 64) + a;
+      chk("hi_then_lo", i, j, hi_then_lo(a, b), (a * t) ^ (uint64_t)(up >> 64));
+      for (int k = 0; k < n; k += 3) {
+        uint64_t c = v[k], d = v[(k + j) % n];
+        I cd = (I)(int64_t)c * (int64_t)d;
+        uint64_t x = (uint64_t)up ^ (uint64_t)((U)cd >> 64), y = (uint64_t)(up >> 64) - (uint64_t)cd;
+        chk("two", i, j, two(a, b, (int64_t)c, (int64_t)d), (x + y + c) ^ d);
+      }
+      uint64_t acc = a;
+      for (uint64_t k = 0; k < 5; k++) { U m = (U)(acc ^ k) * b; acc = (uint64_t)m ^ (uint64_t)(m >> 64); }
+      chk("chain", i, j, chain(a, b, 5), acc);
+    }
+  }
+  printf("%d\n", fails);
+  return 0;
+}
+"#;
+    for opt in [forge::OptLevel::O0, forge::OptLevel::O3] {
+        assert_eq!(common::run_opt("i128wmul", &common::win64::c_fixture(ir), c, opt), "0\n", "{opt:?}");
+    }
+}

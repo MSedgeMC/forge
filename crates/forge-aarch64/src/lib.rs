@@ -45,6 +45,10 @@ pub struct Aarch64Isa {
     /// other targets default to ARMv8.0. `FORGE_AARCH64_LSE=0/1` overrides.
     lse: bool,
     crc: bool,
+    /// Dot product instructions (Armv8.2 DotProd, in every Apple Silicon
+    /// core): on by default on Apple Silicon (Macs, simulators, visionOS).
+    /// `FORGE_AARCH64_DOTPROD=0/1` overrides.
+    dotprod: bool,
     fp16: bool,
     fp16_override: Option<bool>,
     /// x18 is free for the program: Linux, but not Android (shadow call
@@ -73,9 +77,13 @@ impl Aarch64Isa {
             // Apple Silicon Macs (including simulators) and Vision Pro have LSE.
             Err(_) => apple_silicon,
         };
+        let dotprod = match std::env::var("FORGE_AARCH64_DOTPROD") {
+            Ok(v) => v != "0",
+            Err(_) => apple_silicon,
+        };
         let x18 = triple.os == forge_codegen::OperatingSystem::Linux && !triple.text.contains("android");
         let fp16_override = std::env::var("FORGE_AARCH64_FP16").ok().map(|v| v != "0");
-        Aarch64Isa { triple, env: regs::reg_env(x18), platform, apple_silicon, lse, crc: apple_silicon, fp16: fp16_override.unwrap_or(apple_silicon), fp16_override, x18 }
+        Aarch64Isa { triple, env: regs::reg_env(x18), platform, apple_silicon, lse, crc: apple_silicon, dotprod, fp16: fp16_override.unwrap_or(apple_silicon), fp16_override, x18 }
     }
 }
 
@@ -87,7 +95,7 @@ impl TargetIsa for Aarch64Isa {
         &self.triple
     }
     fn cache_features(&self) -> Option<u64> {
-        Some(u64::from(self.lse) | u64::from(self.crc) << 1 | u64::from(self.x18) << 2 | u64::from(self.fp16) << 3)
+        Some(u64::from(self.lse) | u64::from(self.crc) << 1 | u64::from(self.x18) << 2 | u64::from(self.fp16) << 3 | u64::from(self.dotprod) << 4)
     }
     fn compile_function(
         &self,
@@ -98,6 +106,12 @@ impl TargetIsa for Aarch64Isa {
         if func.uses_v256() {
             return Err(CodegenError::Unsupported(format!(
                 "{}: 256-bit vectors (v256) are not supported on aarch64",
+                func.name
+            )));
+        }
+        if func.uses_v512() {
+            return Err(CodegenError::Unsupported(format!(
+                "{}: 512-bit vectors (v512) are not supported on aarch64",
                 func.name
             )));
         }
@@ -126,7 +140,7 @@ impl TargetIsa for Aarch64Isa {
             s.lower.ms_frame = self.platform == abi::Platform::Windows;
             s.lower.darwin = self.apple_silicon;
             s.lower.canary_slot = canary_slot;
-            let mut l = lower::Lower { f: func, decls, c: &mut s.lower, platform: self.platform, lse: self.lse, crc: self.crc, fp16: self.fp16_override.unwrap_or_else(|| func.aarch64_fp16.unwrap_or(self.fp16)), x18: self.x18, cur_block: 0 };
+            let mut l = lower::Lower { f: func, decls, c: &mut s.lower, platform: self.platform, lse: self.lse, crc: self.crc, dotprod: self.dotprod, fp16: self.fp16_override.unwrap_or_else(|| func.aarch64_fp16.unwrap_or(self.fp16)), x18: self.x18, cur_block: 0 };
             l.run()?;
             emit::finish(&mut s.lower, &mut s.emit, &self.env, func, decls)
         })();
@@ -152,7 +166,7 @@ pub(crate) fn no_tail_calls() -> bool {
 }
 
 #[cfg(test)]
-mod v256_tests {
+mod wide_vector_tests {
     use super::*;
 
     #[test]
@@ -170,6 +184,28 @@ mod v256_tests {
             let (_, f) = m.defined_funcs().next().unwrap();
             let err = isa.compile_function(&m.decls, f, &mut ctx).unwrap_err();
             assert!(matches!(err, CodegenError::Unsupported(_)), "expected Unsupported, got {err:?}");
+        }
+    }
+
+    #[test]
+    fn v512_functions_return_unsupported() {
+        let srcs = [
+            "func @v512_param(v512) -> v512 export {\nblock0(v0: v512):\n  return v0\n}\n",
+            "func @v512_concat(v256) -> v256 export {\nblock0(v0: v256):\n  v1 = vconcat v0, v0\n  v2 = vhalf.hi v1\n  return v2\n}\n",
+            "func @v512_wide_op(i32) -> i32 export {\nblock0(v0: i32):\n  v1 = splat.i32x16 v0\n  v2 = viadd.i32x16 v1, v1\n  v3 = extractlane.i32x16 v2, 15\n  return v3\n}\n",
+            "func @v512_mask(i8) -> i64 export {\nblock0(v0: i8):\n  v1 = splat.i8x64 v0\n  v2 = vbitmask.i8x64 v1\n  return v2\n}\n",
+            "func @v512_mem(i64) export {\nblock0(p: i64):\n  v0 = load.v512 p\n  store v0, p\n  return\n}\n",
+        ];
+        let isa = Aarch64Isa::new(Triple::parse("aarch64-apple-darwin").unwrap());
+        let mut ctx = CodegenContext::default();
+        for src in srcs {
+            let m = forge_ir::parse::parse_module(src).unwrap();
+            forge_ir::verify::verify_module(&m).unwrap_or_else(|e| panic!("{e}\n{src}"));
+            let (_, f) = m.defined_funcs().next().unwrap();
+            match isa.compile_function(&m.decls, f, &mut ctx) {
+                Err(CodegenError::Unsupported(why)) => assert!(why.contains("v512"), "{why}"),
+                other => panic!("expected Unsupported, got {other:?}\n{src}"),
+            }
         }
     }
 }

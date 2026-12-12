@@ -6,6 +6,9 @@
 
 use super::*;
 
+/// A `pmull64` call and its two operands.
+pub(super) type Pmull = (Inst, [Value; 2]);
+
 impl<'a> Lower<'a> {
     pub(super) fn lower_inst(&mut self, inst: Inst) -> R<()> {
         let f = self.f;
@@ -253,7 +256,7 @@ impl<'a> Lower<'a> {
                 AtomicOrdering::Acquire => self.emit(MInst::Fence { ld: true }),
                 _ => self.emit(MInst::Fence { ld: false }),
             },
-            // Stack-slot lifetime markers have no machine-level effect.
+            // Used by the frame layout (stack slot coloring) only.
             InstData::Lifetime { .. } => {}
             InstData::Vconst { .. }
             | InstData::Splat { .. }
@@ -385,6 +388,21 @@ impl<'a> Lower<'a> {
         self.consume(args[1]);
         let r = if sh == ShiftOp::Lsl { self.left_shift_input(args[0], d, bits, k as u32) } else { self.reg(args[0]) };
         Some((r, sh, k as u8))
+    }
+
+    /// A single-use `trunc.i32 (ushr.i64 w, k)` (see [`Lower::word_bits`])
+    /// fused into `user`: the register of `w` and `k`, the `lsr #k`
+    /// operand of an `x`-form instruction whose low 32 bits are the result.
+    pub(super) fn word_bits_operand(&mut self, v: Value, user: Inst) -> Option<(Reg, u8)> {
+        let (w, k) = self.word_bits(v, user)?;
+        let t = self.fusable(v, user)?;
+        let InstData::Unary { arg, .. } = *self.f.inst(t) else { unreachable!() };
+        let d = self.fusable(arg, t)?;
+        let InstData::Binary { args: [_, amount], .. } = *self.f.inst(d) else { unreachable!() };
+        self.fuse(t);
+        self.fuse(d);
+        self.consume(amount);
+        Some((self.reg(w), k))
     }
 
     /// The factors of the multiplication `mul`, with the negation of one
@@ -903,6 +921,9 @@ impl<'a> Lower<'a> {
                 if sz == Size::X && self.lower_mul_wide32(inst, rd, a, b) {
                     return Ok(());
                 }
+                if self.lower_mul_plus_one(inst, rd, a, b, sz) {
+                    return Ok(());
+                }
                 let rn = self.reg(a);
                 let rm = self.reg(b);
                 self.emit(MInst::AluRRRR { op: Alu3Op::Madd, sz, rd, rn, rm, ra: zr() });
@@ -1282,6 +1303,24 @@ impl<'a> Lower<'a> {
         false
     }
 
+    /// `x + uext(c)` (either way round) or `x - uext(c)` at `inst`, where
+    /// `c` is the carry of a 32- or 64-bit unsigned add (the borrow of an
+    /// unsigned subtract, for `x - uext(c)`) that can move to `inst`
+    /// (`overflow_flag_at`): its C flag is then the carry (`adc`) or the
+    /// inverted borrow (`sbc`). Returns the extension, `x` and the
+    /// overflow operation.
+    fn carry_operand(&self, inst: Inst, is_add: bool, a: Value, b: Value) -> Option<(Inst, Value, Inst)> {
+        let want = if is_add { OverflowOp::Uadd } else { OverflowOp::Usub };
+        let ways: &[(Value, Value)] = if is_add { &[(a, b), (b, a)] } else { &[(a, b)] };
+        ways.iter().find_map(|&(x, y)| {
+            let d = self.fusable(y, inst)?;
+            let InstData::Unary { op: UnaryOp::Uext, arg, .. } = *self.f.inst(d) else { return None };
+            let o = self.overflow_flag_at(arg, inst)?;
+            let InstData::Overflow { op, args } = *self.f.inst(o) else { return None };
+            (op == want && matches!(self.ty(args[0]).bits(), 32 | 64)).then_some((d, x, o))
+        })
+    }
+
     fn lower_addsub(&mut self, inst: Inst, is_add: bool, rd: Reg, a: Value, b: Value, ty: Type) {
         let bits = ty.bits();
         let sz = size_of(ty);
@@ -1336,6 +1375,53 @@ impl<'a> Lower<'a> {
                 self.consume(b);
                 let rn = self.reg(a);
                 self.emit(MInst::AluRRImmLogic { op: AluOp::Eor, sz, rd, rn, bits: m });
+                return;
+            }
+        }
+        // Add / subtract with carry: `(p + q) + carry` is `adc p, q` and
+        // `(p - q) - borrow` is `sbc p, q`, with the `adds` / `subs` that
+        // makes the carry moved right before it (the high half of an `i128`
+        // sum or difference: `adds; adc`, not `add; adds; cinc`). Without a
+        // difference to fold, `x - borrow` is `sbc x, xzr`. A sum that adds
+        // a 0/1 value itself (`c1 += c0 >> 51` on an `i128` that just took
+        // a carry) stays whole: it is a `cinc` / `adc` of its own, where the
+        // 0/1 value would take a `cset` and a register.
+        if let Some((d, x, o)) = self.carry_operand(inst, is_add, a, b) {
+            let fold = if is_add { BinaryOp::Iadd } else { BinaryOp::Isub };
+            let f = self.f;
+            // A 0/1 value: the extension of a carry, a borrow or a compare.
+            let bit = |v: Value| {
+                f.value_inst(f.resolve(v)).is_some_and(|e| match *f.inst(e) {
+                    InstData::Unary { op: UnaryOp::Uext, arg, .. } => match f.value_def(f.resolve(arg)) {
+                        ValueDef::Result(c, 1) => matches!(f.inst(c), InstData::Overflow { .. }),
+                        ValueDef::Result(c, 0) => matches!(f.inst(c), InstData::Icmp { .. } | InstData::Fcmp { .. }),
+                        _ => false,
+                    },
+                    _ => false,
+                })
+            };
+            let plain = |v: Value| self.iconst(v).is_none() && !bit(v);
+            let pair = self.fusable(x, inst).and_then(|t| match *self.f.inst(t) {
+                InstData::Binary { op, args: [p, q] } if op == fold && plain(p) && plain(q) => Some((t, p, q)),
+                _ => None,
+            });
+            if pair.is_some() || !is_add {
+                self.fuse(d);
+                let (rn, rm) = match pair {
+                    Some((t, p, q)) => {
+                        self.fuse(t);
+                        (self.reg(p), self.reg(q))
+                    }
+                    None if self.iconst(x) == Some(0) => {
+                        self.consume(x);
+                        (zr(), zr())
+                    }
+                    None => (self.reg(x), zr()),
+                };
+                let cond = self.overflow_flags(o);
+                debug_assert_eq!(cond, if is_add { Cond::Hs } else { Cond::Lo });
+                let op = if is_add { AluOp::Adc } else { AluOp::Sbc };
+                self.emit(MInst::AluRRR { op, sz, rd, rn, rm });
                 return;
             }
         }
@@ -1478,6 +1564,16 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::AluRRRShift { op, sz, rd, rn, rm, shift, amt });
                 return;
             }
+            // Bits of a 64-bit word (`(w >> 32) as u32`): the `x` form,
+            // whose low 32 bits are the 32-bit result (the bits above an
+            // `i32` are undefined; see `known_zext_base`).
+            if bits == 32
+                && let Some((rm, amt)) = self.word_bits_operand(y, inst)
+            {
+                let rn = self.reg(x);
+                self.emit(MInst::AluRRRShift { op, sz: Size::X, rd, rn, rm, shift: ShiftOp::Lsr, amt });
+                return;
+            }
         }
         // Extended second operand.
         if bits >= 32 {
@@ -1563,6 +1659,29 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         }
+    }
+
+    /// `x * (y + 1)` is `x * y + x`: one `madd`, not `add; mul` (the
+    /// triangular numbers `s * (s + 1) / 2`).
+    fn lower_mul_plus_one(&mut self, inst: Inst, rd: Reg, a: Value, b: Value, sz: Size) -> bool {
+        for (x, t) in [(a, b), (b, a)] {
+            let Some(d) = self.fusable(t, inst) else { continue };
+            let InstData::Binary { op: BinaryOp::Iadd, args: [p, q] } = *self.f.inst(d) else { continue };
+            let (y, one) = if self.iconst(q) == Some(1) {
+                (p, q)
+            } else if self.iconst(p) == Some(1) {
+                (q, p)
+            } else {
+                continue;
+            };
+            self.fuse(d);
+            self.consume(one);
+            let rn = self.reg(x);
+            let rm = self.reg(y);
+            self.emit(MInst::AluRRRR { op: Alu3Op::Madd, sz, rd, rn, rm, ra: rn });
+            return true;
+        }
+        false
     }
 
     fn lower_logic(&mut self, inst: Inst, op: BinaryOp, rd: Reg, a: Value, b: Value, ty: Type) {
@@ -1927,14 +2046,15 @@ impl<'a> Lower<'a> {
 
     /// The register of an operand of a logic op. A narrow `and` clears the
     /// bits above the type (`known_zext_base`), so a constant operand must
-    /// be clean: a truncated wider constant shares the register of the
-    /// wider one (`alias`), whose upper bits would survive. Materialize the
-    /// masked value for every form of the `and` (plain, `bic`, shifted).
+    /// be clean: a truncated wider constant or a sign-extended narrower
+    /// constant can leave upper bits set in its register, which would
+    /// survive the `and`. Materialize the masked value for every form of
+    /// the `and` (plain, `bic`, shifted).
     fn logic_operand(&mut self, op: BinaryOp, v: Value, ty: Type) -> Reg {
         if op == BinaryOp::Band
             && ty.bits() < 32
             && let Some(c) = self.iconst(v)
-            && self.c.alias[self.f.resolve(v).index()] != NONE
+            && !matches!(self.f.value_inst_data(self.f.resolve(v)), Some(InstData::Iconst { .. }))
         {
             self.consume(v);
             return self.load_const(size_of(ty), c);
@@ -2471,6 +2591,13 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let Some(op) = CryptoOp::from_name(name) else { return unsupported(format!("aarch64 intrinsic {name}")) };
+        if op == CryptoOp::Pmull64 {
+            if tys[..] != [Type::I64, Type::I64] {
+                return unsupported(format!("aarch64 intrinsic {name} with operands {tys:?}"));
+            }
+            self.lower_pmull64(inst, args[0], args[1]);
+            return Ok(());
+        }
         const V: Type = Type::V128;
         use CryptoOp::*;
         let shape: &[Type] = match op {
@@ -2479,7 +2606,8 @@ impl<'a> Lower<'a> {
             Aesmc | Aesimc => &[V],
             Sha1c | Sha1p | Sha1m => &[V, Type::I32, V],
             Sha1h => &[Type::I32],
-            Pmull64 => &[Type::I64, Type::I64],
+            // `pmull64` is lowered above, and makes every `pmull2`.
+            Pmull64 | Pmull2 => unreachable!(),
         };
         if tys[..] != *shape {
             return unsupported(format!("aarch64 intrinsic {name} with operands {tys:?}"));
@@ -2510,21 +2638,143 @@ impl<'a> Lower<'a> {
                 self.emit(MInst::VecCrypto { op, rd: t, acc: e, rn: e, rm: e });
                 self.emit(MInst::MovFromFpu { sz: FSize::S, rd, rn: t });
             }
-            Pmull64 => {
-                let a = to_fpu(self, FSize::D, rs[0]);
-                let b = to_fpu(self, FSize::D, rs[1]);
-                self.emit(MInst::VecCrypto { op, rd, acc: a, rn: a, rm: b });
-            }
+            Pmull64 | Pmull2 => unreachable!(),
         }
         Ok(())
+    }
+
+    /// `v` as a 64-bit lane of a vector that can be read in place: the
+    /// vector and the lane, when `v` is an `extractlane.i64x2` whose vector
+    /// is in a register here. The extract may have other users: it is not
+    /// lowered when all of them read the lane in place.
+    fn lane64_in_place(&self, v: Value, user: Inst) -> Option<(Value, u8)> {
+        let f = self.f;
+        let d = f.value_inst(f.resolve(v))?;
+        let InstData::ExtractLane { shape: VecShape::I64x2, lane, arg: w } = *f.inst(d) else { return None };
+        if self.c.fused[d.index()] {
+            return None;
+        }
+        let w = f.resolve(w);
+        // In another block the extract may be lowered already, with a load
+        // of the vector folded into it: that vector is in no register.
+        if self.c.inst_block[d.index()] != self.c.inst_block[user.index()] && f.value_inst(w).is_some_and(|dw| self.c.fused[dw.index()]) {
+            return None;
+        }
+        Some((w, lane))
+    }
+
+    /// `pmull64(a, b)`: the 128-bit carry-less product of two 64-bit
+    /// values. An operand that is a lane of a vector is multiplied where it
+    /// is (`pmull` reads the low lanes of its operands, `pmull2` the high
+    /// ones) instead of going through a general register and back:
+    /// `vmull_p64(vgetq_lane_u64(a, 0), vgetq_lane_u64(k, 0))` is one
+    /// `pmull`, `vmull_high_p64(a, k)` one `pmull2`.
+    /// The `pmull64` call that computes `v` for `user` alone, in its block:
+    /// the call and its two operands.
+    pub(super) fn pmull_for(&self, v: Value, user: Inst) -> Option<Pmull> {
+        let f = self.f;
+        let v = f.resolve(v);
+        let d = f.value_inst(v)?;
+        if self.c.inst_block[d.index()] != self.c.inst_block[user.index()] || self.c.uses[v.index()] != 1 || self.c.fused[d.index()] {
+            return None;
+        }
+        let InstData::Call { callee, args } = *f.inst(d) else { return None };
+        if forge_codegen::legalize::func_id_libcall(callee).is_some() || self.decls.func(callee).name.strip_prefix(crate::A64_INTRINSIC_PREFIX) != Some("pmull64") {
+            return None;
+        }
+        let &[a, b] = f.list(args) else { return None };
+        (f.value_type(a) == Type::I64 && f.value_type(b) == Type::I64).then_some((d, [a, b]))
+    }
+
+    pub(super) fn lower_pmull64(&mut self, inst: Inst, a: Value, b: Value) {
+        let rd = self.vreg(self.f.first_result(inst));
+        let lanes = [self.lane64_in_place(a, inst), self.lane64_in_place(b, inst)];
+        // The operand in a vector register: the vector of a lane read in
+        // place, else the scalar moved to the low lane (`fmov d, x`).
+        let low = |this: &mut Self, v: Value, lane: Option<(Value, u8)>| match lane {
+            Some((w, lane)) => {
+                this.consume(v);
+                this.c.uses[w.index()] += 1;
+                let rn = this.reg(w);
+                if lane == 0 {
+                    rn
+                } else {
+                    // The high lane next to a low one: `mov d, v.d[1]`.
+                    let t = this.new_vreg(RegClass::Float);
+                    this.emit(MInst::VecDupElem { size: 3, rd: t, rn, lane, scalar: true });
+                    t
+                }
+            }
+            None => {
+                let rn = this.reg(v);
+                let t = this.new_vreg(RegClass::Float);
+                this.emit(MInst::MovToFpu { sz: FSize::D, rd: t, rn });
+                t
+            }
+        };
+        // A high lane in place: the vector's register.
+        let high = |this: &mut Self, v: Value, w: Value| {
+            this.consume(v);
+            this.c.uses[w.index()] += 1;
+            this.reg(w)
+        };
+        // A scalar in both lanes (`dup v.2d, x`), for `pmull2`.
+        let both = |this: &mut Self, v: Value| {
+            let rn = this.reg(v);
+            let t = this.new_vreg(RegClass::Float);
+            this.emit(MInst::VecDupGpr { size: 3, rd: t, rn });
+            t
+        };
+        let (op, rn, rm) = match lanes {
+            [Some((wa, 1)), Some((wb, 1))] => {
+                let rn = high(self, a, wa);
+                (CryptoOp::Pmull2, rn, high(self, b, wb))
+            }
+            // A high lane and a scalar: one move either way, so the
+            // scalar goes where `pmull2` reads it.
+            [Some((wa, 1)), None] => {
+                let rn = high(self, a, wa);
+                (CryptoOp::Pmull2, rn, both(self, b))
+            }
+            [None, Some((wb, 1))] => {
+                let rn = both(self, a);
+                (CryptoOp::Pmull2, rn, high(self, b, wb))
+            }
+            [la, lb] => {
+                let rn = low(self, a, la);
+                let rm = low(self, b, lb);
+                (CryptoOp::Pmull64, rn, rm)
+            }
+        };
+        self.emit(MInst::VecCrypto { op, rd, acc: rn, rn, rm });
     }
 
     /// Lowers a call. `args` are flattened: an `i128` parameter of `sig`
     /// takes two consecutive (lo, hi) values; same for `i128` results.
     fn lower_call(&mut self, inst: Inst, sig: &Signature, target: Result<RelocTarget, Value>, args: &[Value]) -> R<()> {
-        let nflat: usize = sig.params.iter().map(|p| if p.ty == Type::I128 { 2 } else { 1 }).sum();
-        let extra: SmallVec<[Type; 4]> = args[nflat.min(args.len())..].iter().map(|&a| self.ty(a)).collect();
-        let abi = classify(sig, &extra, self.platform)?;
+        // A variadic call may omit the parameters a signature lists after
+        // `...`: only the fixed ones are required (the verifier allows any
+        // prefix of the optional ones). Classify just the parameters the
+        // flattened arguments cover, and the leftover arguments as
+        // anonymous ones of the types the call passes, so a short call
+        // neither panics nor reserves slots for arguments it does not pass.
+        let fixed = sig.variadic_from.map_or(sig.params.len(), usize::from);
+        let (mut nparams, mut nargs) = (0, 0);
+        for p in &sig.params {
+            let n = if p.ty == Type::I128 { 2 } else { 1 };
+            if nargs + n > args.len() {
+                break;
+            }
+            nargs += n;
+            nparams += 1;
+        }
+        if nparams < fixed {
+            return Err(CodegenError::Invalid("call arguments do not match the signature".into()));
+        }
+        let mut passed = sig.clone();
+        passed.params.truncate(nparams);
+        let extra: SmallVec<[Type; 4]> = args[nargs..].iter().map(|&a| self.ty(a)).collect();
+        let abi = classify(&passed, &extra, self.platform)?;
         let tail = self.c.tail_call == Some(inst);
         // A tail call leaves through the epilogue with LR intact.
         self.c.has_calls |= !tail;

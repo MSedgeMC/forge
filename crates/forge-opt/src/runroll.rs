@@ -23,6 +23,18 @@
 //! guard constant would wrap. So are the scalar loops that finish a
 //! vectorized one ([`crate::vectorize::is_vector_tail`]): they run fewer
 //! iterations than one vector step.
+//!
+//! An integer sum the loop carries (`s' = s + x`) would make the copies
+//! wait for each other, one addition after another. Each copy adds to its
+//! own partial sum instead, and the partials are added up on the way out,
+//! as long as they and the loop's other integers fit the registers
+//! ([`partials_fit`]). Otherwise each copy's addend starts from zero, the
+//! trip's four addends are added up among themselves, in pairs as soon as
+//! the copies produce them, and their sum joins the one accumulator last
+//! (where [`crate::reassoc`] keeps it): as short a wait from trip to trip,
+//! as many additions, one register per sum. The two sums of `sieve`'s
+//! count loop (count and total of the primes) took eight partials, and on
+//! x86-64 four of them lived on the stack.
 
 use forge_ir::*;
 use rustc_hash::FxHashMap;
@@ -34,6 +46,42 @@ use crate::util::*;
 
 const FACTOR: usize = 4;
 const MAX_BODY: usize = 24;
+
+/// Integer registers the allocator hands out: x86-64 has 16 but for the
+/// stack and frame pointers and the emitter's scratch (r11); AArch64 has
+/// x0-x15 and x19-x28. A Wasm engine's are unknown: partials are kept.
+fn int_regs(cx: &PassCtx) -> usize {
+    if cx.decls.x86_64 {
+        13
+    } else if cx.decls.ptr_32 {
+        usize::MAX
+    } else {
+        26
+    }
+}
+
+/// Whether `FACTOR` partial sums per reduction fit the registers with the
+/// loop's other integers: the values it carries, those it uses from before
+/// the loop (constants aside: they fold into immediates or are rebuilt),
+/// and one value in flight per copy.
+fn partials_fit(f: &Function, p: &Plan, body: &[Inst], nred: usize, regs: usize) -> bool {
+    let in_loop = |v: Value| match f.value_def(f.resolve(v)) {
+        ValueDef::Param(blk, _) => blk == p.h || blk == p.b,
+        ValueDef::Result(i, _) => body.contains(&i),
+        ValueDef::Alias(_) => unreachable!(),
+    };
+    let carried = f.block_params(p.h).iter().filter(|&&v| f.value_type(v).is_int()).count() - nred;
+    let mut outside: SmallVec<[Value; 8]> = SmallVec::new();
+    for &i in body {
+        f.for_each_arg(i, |a| {
+            let a = f.resolve(a);
+            if f.value_type(a).is_int() && !in_loop(a) && f.iconst_value(a).is_none() && !outside.contains(&a) {
+                outside.push(a);
+            }
+        });
+    }
+    carried + outside.len() + FACTOR * (nred + 1) <= regs
+}
 
 /// Direction and guard distance of a step: (counts down, `FACTOR * |step|`),
 /// or `None` if that distance does not fit `ty` or its IR immediate.
@@ -95,12 +143,12 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             crate::run_pass("dce", f, cx);
             let Some(plan) = find(f, &done) else { break };
             done.push(plan.h);
-            apply(f, &plan);
+            apply(f, &plan, int_regs(cx));
             changed = true;
             continue;
         }
         done.push(plan.h);
-        apply(f, &plan);
+        apply(f, &plan, int_regs(cx));
         changed = true;
     }
     if changed {
@@ -130,7 +178,7 @@ fn find(f: &Function, done: &[Block]) -> Option<Plan> {
         }
         let h = l.header;
         if l.blocks.len() == 1 {
-            if let Some(p) = find_self_loop(f, h) {
+            if let Some(p) = find_self_loop(f, cfg, h) {
                 return Some(p);
             }
             continue;
@@ -227,7 +275,7 @@ fn find(f: &Function, done: &[Block]) -> Option<Plan> {
 
 /// `H(..): ...; brif c, H(back..), E(..)` with `c` = `p' != end` (or the
 /// `==` form exiting), `p'` = `p + k` the back-edge value of param `p`.
-fn find_self_loop(f: &Function, h: Block) -> Option<Plan> {
+fn find_self_loop(f: &Function, cfg: &forge_ir::analysis::Cfg, h: Block) -> Option<Plan> {
     if f.blocks[h.index()].cold || f.block_insts(h).len() > MAX_BODY {
         return None;
     }
@@ -274,7 +322,7 @@ fn find_self_loop(f: &Function, h: Block) -> Option<Plan> {
     let &InstData::Binary { op: BinaryOp::Iadd, args: [a, c] } = f.value_inst_data(args[iv])? else { return None };
     let step = if strip(a) == pv { iconst_of(f, c) } else if strip(c) == pv { iconst_of(f, a) } else { None };
     let (ty, step) = step?;
-    if step == 0 || ty != f.value_type(pv) || guard_distance(ty, step).is_none() {
+    if step == 0 || ty != f.value_type(pv) || guard_distance(ty, step).is_none() || crate::vectorize::is_vector_tail(f, cfg, h, iv) {
         return None;
     }
     // H's values reach the outside only through the exit edge's arguments.
@@ -357,7 +405,7 @@ fn aligned_limit(f: &mut Function, p: &Plan, ty: Type, span: u128) -> Option<Val
     Some(av)
 }
 
-fn apply(f: &mut Function, p: &Plan) {
+fn apply(f: &mut Function, p: &Plan, regs: usize) {
     let (h, b) = (p.h, p.b);
     let ty = f.value_type(f.block_params(h)[p.iv]);
     let (down, dist) = guard_distance(ty, p.step).expect("checked by find");
@@ -380,13 +428,19 @@ fn apply(f: &mut Function, p: &Plan) {
     };
     let red = reductions(f, p, &body, &back, &exit_args);
     let nr = red.len();
-    // D: the new loop entry; params = H's params + (FACTOR-1) partials per reduction.
+    // Partial sums, or each trip's sum joining one accumulator (see the
+    // module documentation).
+    let split = nr > 0 && partials_fit(f, p, &body, nr, regs);
+    // D: the new loop entry; params = H's params + (FACTOR-1) partials per
+    // reduction when they are split.
     let d = f.create_block();
     let dparams: SmallVec<[Value; 8]> = hparams.iter().map(|&v| f.append_block_param(d, f.value_type(v))).collect();
     let mut extra: Vec<SmallVec<[Value; 4]>> = Vec::new(); // per reduction: partials 1..FACTOR
-    for &(r, _) in &red {
-        let t = f.value_type(hparams[r]);
-        extra.push((1..FACTOR).map(|_| f.append_block_param(d, t)).collect());
+    if split {
+        for &(r, _) in &red {
+            let t = f.value_type(hparams[r]);
+            extra.push((1..FACTOR).map(|_| f.append_block_param(d, t)).collect());
+        }
     }
     let u = f.create_block();
     let div = dparams[p.iv];
@@ -420,7 +474,7 @@ fn apply(f: &mut Function, p: &Plan) {
     };
     // D -> H (the rest): combine the partials first.
     let mut d2_block: Option<Block> = None;
-    let to_h = if nr == 0 {
+    let to_h = if !split {
         f.block_call(h, &dparams)
     } else {
         let d2 = f.create_block();
@@ -445,11 +499,24 @@ fn apply(f: &mut Function, p: &Plan) {
     let to_u = f.block_call(u, &[]);
     let br = f.make_inst(InstData::Brif { cond: cv, then_dest: to_u, else_dest: to_h }, &[]);
     f.append_inst(d, br);
-    // U: FACTOR copies; reduction k of copy j uses partial j.
+    // U: FACTOR copies; reduction k of copy j adds to partial j, or to zero
+    // when the trip's sum joins the accumulator after the copies.
     let mut cur: SmallVec<[Value; 8]> = dparams.clone();
-    let mut partial: Vec<SmallVec<[Value; 4]>> =
-        red.iter().zip(&extra).map(|(&(r, _), ex)| std::iter::once(dparams[r]).chain(ex.iter().copied()).collect()).collect();
+    let mut partial: Vec<SmallVec<[Value; 4]>> = if split {
+        red.iter().zip(&extra).map(|(&(r, _), ex)| std::iter::once(dparams[r]).chain(ex.iter().copied()).collect()).collect()
+    } else {
+        red.iter()
+            .map(|&(r, _)| {
+                let (zi, zv) = make_const(f, f.value_type(hparams[r]), 0).unwrap();
+                f.append_inst(u, zi);
+                SmallVec::from_elem(zv, FACTOR)
+            })
+            .collect()
+    };
     let mut last_map: FxHashMap<Value, Value> = FxHashMap::default();
+    // Unsplit: per reduction, the sums of the addends so far (a binary
+    // counter: value and how many levels of pairs it adds up).
+    let mut pending: Vec<SmallVec<[(Value, u32); 4]>> = vec![SmallVec::new(); nr];
     for j in 0..FACTOR {
         let mut vmap: FxHashMap<Value, Value> = FxHashMap::default();
         for (&hp, &c) in hparams.iter().zip(&cur) {
@@ -474,16 +541,48 @@ fn apply(f: &mut Function, p: &Plan) {
         cur = back.iter().map(|&v| crate::unroll::map_v(f, &vmap, v)).collect();
         for (k, &(_, nv)) in red.iter().enumerate() {
             partial[k][j] = crate::unroll::map_v(f, &vmap, nv);
+            if !split {
+                // Each pair of addends (and pair of pairs) is added as soon
+                // as both exist: no copy's addend waits for the end of the
+                // trip in a register.
+                pending[k].push((partial[k][j], 0));
+                while let [.., (x, lx), (y, ly)] = pending[k][..]
+                    && lx == ly
+                {
+                    let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [x, y] }, f.value_type(x));
+                    f.append_inst(u, ai);
+                    let ps = &mut pending[k];
+                    ps.truncate(ps.len() - 2);
+                    ps.push((av, lx + 1));
+                }
+            }
         }
         last_map = vmap;
     }
-    // Back-edge args to D: H's params (reductions: partial 0) + partials.
+    // Back-edge args to D: H's params (reductions: partial 0) + partials,
+    // or each accumulator plus the sum of its trip's addends.
     let mut dargs: SmallVec<[Value; 8]> = cur.clone();
+    let mut totals: Vec<Value> = Vec::new();
     for (k, &(r, _)) in red.iter().enumerate() {
-        dargs[r] = partial[k][0];
+        if split {
+            dargs[r] = partial[k][0];
+            continue;
+        }
+        let mut sum = pending[k].pop().unwrap().0;
+        while let Some((x, _)) = pending[k].pop() {
+            let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [x, sum] }, f.value_type(x));
+            f.append_inst(u, ai);
+            sum = av;
+        }
+        let (ai, av) = make1(f, InstData::Binary { op: BinaryOp::Iadd, args: [dparams[r], sum] }, f.value_type(sum));
+        f.append_inst(u, ai);
+        dargs[r] = av;
+        totals.push(av);
     }
-    for ps in &partial {
-        dargs.extend(ps[1..].iter().copied());
+    if split {
+        for ps in &partial {
+            dargs.extend(ps[1..].iter().copied());
+        }
     }
     if single {
         // The last copy keeps the exit test; its back edge goes to D, its
@@ -493,7 +592,14 @@ fn apply(f: &mut Function, p: &Plan) {
         let back_call = f.block_call(d, &dargs);
         let (exit_bc, back_then) = if then_dest.block == h { (else_dest, true) } else { (then_dest, false) };
         let mut eargs: SmallVec<[Value; 8]> = f.list(exit_bc.args).iter().map(|&v| crate::unroll::map_v(f, &last_map, v)).collect();
-        let exit_call = if nr == 0 {
+        let exit_call = if !split {
+            for a in eargs.iter_mut() {
+                for (k, &(_, nv)) in red.iter().enumerate() {
+                    if *a == crate::unroll::map_v(f, &last_map, nv) {
+                        *a = totals[k];
+                    }
+                }
+            }
             f.block_call(exit_bc.block, &eargs)
         } else {
             let x = f.create_block();
@@ -520,7 +626,7 @@ fn apply(f: &mut Function, p: &Plan) {
         f.append_inst(u, j);
     }
     // Entry edges of H (from outside the loop) now enter D (partials 0).
-    let zeros: Vec<Value> = if nr == 0 {
+    let zeros: Vec<Value> = if !split {
         Vec::new()
     } else {
         let entry = f.entry_block().unwrap();
@@ -607,6 +713,40 @@ block1(i: i8, acc: i64):
             }
             let cold = src.replace("block1(i: i8, acc: i64):", "block1(i: i8, acc: i64): cold");
             assert!(!unroll(&forge_ir::parse::parse_module(&cold).unwrap()).1);
+        }
+    }
+
+    #[test]
+    fn sums_beyond_the_registers_join_one_accumulator_each() {
+        let prefix = r#"
+func @sum(i64) -> i64 export {
+block0(end: i64):
+  zero = iconst.i64 0
+  one = iconst.i64 1
+  jump block1(zero, zero, zero)
+block1(i: i64, c: i64, t: i64):
+"#;
+        let body = "  odd = band i, one\n  c2 = iadd c, odd\n  bit = icmp ne odd, zero\n  sel = select bit, i, zero\n  t2 = iadd t, sel\n  next = iadd i, one\n";
+        let exit = "block3(a: i64, b: i64):\n  k = iconst.i64 32\n  hi = ishl a, k\n  out = bxor hi, b\n  return out\n}";
+        let top = format!("{prefix}  more = icmp ne i, end\n  brif more, block2, block3(c, t)\nblock2:\n{body}  jump block1(next, c2, t2)\n{exit}");
+        let bottom = format!("{prefix}{body}  more = icmp ne next, end\n  brif more, block1(next, c2, t2), block3(c2, t2)\n{exit}");
+        for (src, first) in [(top, 0), (bottom, 1)] {
+            let orig = forge_ir::parse::parse_module(&src).unwrap();
+            // Two sums take eight partials: with the loop's other values
+            // that is more than x86-64's 13 integer registers, not AArch64's.
+            for x86_64 in [true, false] {
+                let mut m = orig.clone();
+                m.decls.x86_64 = x86_64;
+                let (m, changed) = unroll(&m);
+                assert!(changed);
+                let f = m.body(m.decls.func_by_name("sum").unwrap()).unwrap();
+                let most = f.layout.iter().map(|&b| f.block_params(b).len()).max().unwrap();
+                assert_eq!(most, if x86_64 { 3 } else { 3 + 2 * (FACTOR - 1) }, "{f}");
+                for trips in first..=20 {
+                    let eval = |m: &Module| Interpreter::new(m).call("sum", &[Val::i64(trips)]).unwrap();
+                    assert_eq!(eval(&orig), eval(&m), "x86_64={x86_64} trips={trips}");
+                }
+            }
         }
     }
 

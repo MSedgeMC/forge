@@ -191,10 +191,10 @@ fn cpu_list_len(list: &str) -> Option<usize> {
     if list.is_empty() {
         return None;
     }
-    list.split(',').try_fold(0, |n, range| {
+    list.split(',').try_fold(0usize, |n, range| {
         let (first, last) = range.split_once('-').unwrap_or((range, range));
         let (first, last): (usize, usize) = (first.trim().parse().ok()?, last.trim().parse().ok()?);
-        Some(n + last.checked_sub(first)? + 1)
+        n.checked_add(last.checked_sub(first)?)?.checked_add(1)
     }).filter(|&n| n > 0)
 }
 
@@ -562,6 +562,9 @@ mod tests {
         for bad in ["", "\n", "x", "3-1", "0-", "1,,2"] {
             assert_eq!(cpu_list_len(bad), None, "{bad:?}");
         }
+        // A list whose length does not fit in a usize is not a list.
+        assert_eq!(cpu_list_len(&format!("0-{}", usize::MAX)), None);
+        assert_eq!(cpu_list_len(&format!("0-{},0-{}", usize::MAX / 2, usize::MAX / 2)), None);
     }
 
     #[test]

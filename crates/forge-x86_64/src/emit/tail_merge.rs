@@ -85,7 +85,7 @@ fn same_inst(a: &MInst, b: &MInst, infos: &[CallInfo]) -> bool {
         // (Position-dependent, or the interface of a call without its
         // unwinding: left alone.)
         (MInst::Invoke { .. } | MInst::CondBr { .. } | MInst::CmpBr3 { .. } | MInst::JumpTable { .. } | MInst::LoadTable { .. } | MInst::Jump { .. }, _) => false,
-        (MInst::RawCall { .. } | MInst::Asm { .. } | MInst::TlsAddr { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::Trap { .. }, _) => false,
+        (MInst::RawCall { .. } | MInst::Asm { .. } | MInst::TlsAddr { .. } | MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. } | MInst::Trap { .. }, _) => false,
         _ => a == b,
     }
 }
@@ -99,6 +99,7 @@ fn remat_key(insts: &[MInst], remat_def: &[u32], v: u32) -> Option<MInst> {
         MInst::FConst { sz, bits, .. } => Some(MInst::FConst { sz, rd: zero, bits }),
         MInst::VConst { bits, .. } => Some(MInst::VConst { rd: zero, bits }),
         MInst::VConst256 { bits, .. } => Some(MInst::VConst256 { rd: zero, bits }),
+        MInst::VConst512 { idx, .. } => Some(MInst::VConst512 { rd: zero, idx }),
         MInst::StackAddr { slot, off, .. } => Some(MInst::StackAddr { rd: zero, slot, off }),
         MInst::Lea { sz, mem: AMode::Base { disp, .. }, .. } => Some(MInst::Lea { sz, rd: zero, mem: AMode::Base { base: zero, disp } }),
         MInst::AluImm { op: op @ (AluOp::Add | AluOp::Sub), sz, flags: false, imm, .. } => {
@@ -288,7 +289,12 @@ pub(super) fn merge(lc: &mut LowerCtx, forward: &mut Vec<u32>, edits: &mut Vec<E
             }
             if matches!(
                 lc.insts[(be - l) as usize],
-                MInst::MovImm { .. } | MInst::FConst { .. } | MInst::VConst { .. } | MInst::VConst256 { .. } | MInst::StackAddr { .. } | MInst::SymbolAddr { got: false, .. }
+                MInst::MovImm { .. }
+                    | MInst::FConst { .. }
+                    | MInst::VConst { .. }
+                    | MInst::VConst256 { .. }
+                    | MInst::VConst512 { .. }
+                    | MInst::StackAddr { .. } | MInst::SymbolAddr { got: false, .. }
             ) {
                 moved_defs.push((be - l, lc.mblocks[s].start));
             }

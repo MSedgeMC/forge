@@ -378,3 +378,17 @@ fn cross_runs_cargo_for_the_target() {
     let err = text(&out.stderr);
     assert!(err.contains("forge cross: unknown target `check`") && err.contains("usage: forge cross <TARGET>"), "{err}");
 }
+
+#[test]
+fn a_comma_in_an_include_stays_in_its_path() {
+    let sandbox = Sandbox::new("include-comma");
+    let project = sandbox.project();
+    fs::write(project.join("NOTES,extra.md"), "notes\n").unwrap();
+    let manifest = project.join("Cargo.toml");
+    let manifest_text = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, format!("{manifest_text}include = \"NOTES,extra.md\"\n")).unwrap();
+    let out = sandbox.dist(&["--dry-run", "--targets", "host"]);
+    let plan = text(&out.stdout);
+    assert!(out.status.success(), "{plan}\n{}", text(&out.stderr));
+    assert!(plan.contains("docs:      README.md, LICENSE, NOTES,extra.md"), "{plan}");
+}

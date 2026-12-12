@@ -55,6 +55,14 @@ forge docker cook [--recipe-path PATH] [--release] [--profile P] [--target TRIPL
 \x20                 [--offline] [--frozen] [--target-dir DIR] [--llvm] [--no-build]";
 
 pub fn cmd(args: &[String]) -> i32 {
+    // `forge docker cook --help`; what follows `--` is docker's or cargo's.
+    if let [sub, rest @ ..] = args
+        && matches!(sub.as_str(), "init" | "build" | "prepare" | "cook")
+        && rest.iter().take_while(|a| *a != "--").any(|a| a == "-h" || a == "--help")
+    {
+        println!("{USAGE}");
+        return 0;
+    }
     let result = match args.first().map(String::as_str) {
         Some("prepare") => prepare_cmd(&args[1..]),
         Some("cook") => cook_cmd(&args[1..]),
@@ -344,34 +352,6 @@ fn is_glob(s: &str) -> bool {
     s.contains(['*', '?', '['])
 }
 
-/// A `/`-separated path against a `/`-separated glob, component by
-/// component; a `**` component matches any number of directories. Same
-/// last-star retry as [`wildcard`], one level up.
-fn glob_match(pattern: &[&str], path: &[&str]) -> bool {
-    let (mut p, mut n) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    loop {
-        let matched = match pattern.get(p) {
-            None if n == path.len() => return true,
-            None => false,
-            Some(&"**") => {
-                p += 1;
-                star = Some((p, n));
-                continue;
-            }
-            Some(part) => path.get(n).is_some_and(|c| wildcard(part.as_bytes(), c.as_bytes())),
-        };
-        match star {
-            _ if matched => (p, n) = (p + 1, n + 1),
-            Some((sp, sn)) if sn < path.len() => {
-                star = Some((sp, sn + 1));
-                (p, n) = (sp, sn + 1);
-            }
-            _ => return false,
-        }
-    }
-}
-
 fn components(path: &str) -> Vec<&str> {
     path.split('/').filter(|p| !p.is_empty() && *p != ".").collect()
 }
@@ -428,19 +408,13 @@ fn expand_members(root: &Path, pattern: &str) -> Vec<String> {
     found
 }
 
-/// Whether `[workspace] exclude` leaves `dir` out: a path excludes itself
-/// and what is below it; a glob, the directories it matches and what is
-/// below them.
-fn excluded(exclude: &[String], dir: &str) -> bool {
-    let parts = components(dir);
-    exclude.iter().any(|x| {
-        if is_glob(x) {
-            let pattern = components(x);
-            (1..=parts.len()).any(|n| glob_match(&pattern, &parts[..n]))
-        } else {
-            dir == x || dir.starts_with(&format!("{x}/"))
-        }
-    })
+/// Whether `[workspace] exclude` leaves `dir` out, as Cargo decides it: the
+/// path is below an `exclude` entry, and not below a `members` entry either
+/// (a member named by hand stays, whatever `exclude` says). Cargo reads both
+/// lists as literal paths, so a glob in either is not expanded.
+fn excluded(members: &[String], exclude: &[String], dir: &str) -> bool {
+    let under = |list: &[String]| list.iter().any(|x| x.is_empty() || dir == x || dir.starts_with(&format!("{x}/")));
+    under(exclude) && !under(members)
 }
 
 /// The `[workspace.dependencies]` path entries that apply to the package in
@@ -515,9 +489,29 @@ fn discover(root: &Path, dir: &str) -> Vec<(String, String)> {
 }
 
 /// The targets of the package in `dir` (relative to `root`).
-fn package_targets(root: &Path, dir: &str, doc: &Toml, name: &str) -> Vec<Target> {
+///
+/// `ws_edition` is `[workspace.package] edition`, for a package whose own
+/// edition is inherited.
+fn package_targets(root: &Path, dir: &str, doc: &Toml, name: &str, ws_edition: Option<&str>) -> Vec<Target> {
     let pkg = doc.get("package").and_then(|p| p.as_table_like());
-    let auto = |key: &str| pkg.and_then(|p| p.get(key)).and_then(|v| v.as_bool()) != Some(false);
+    // Cargo's auto-discovery default: on, except that a 2015-edition package
+    // that manually defines a target of a kind does not discover that kind,
+    // unless an `autobins` (and so on) says otherwise. Any `bin` key counts,
+    // `[[bin]]` tables or an inline `bin = [...]`, even an empty one.
+    let edition = match pkg.and_then(|p| p.get("edition")) {
+        None => Some("2015"),
+        Some(v) => match v.as_str() {
+            Some(s) => Some(s),
+            None if v.get("workspace").and_then(|w| w.as_bool()) == Some(true) => ws_edition,
+            None => None,
+        },
+    };
+    let auto = |key: &str, section: &str| {
+        if let Some(v) = pkg.and_then(|p| p.get(key)).and_then(|v| v.as_bool()) {
+            return v;
+        }
+        !(edition == Some("2015") && doc.get(section).is_some())
+    };
     let exists = |rel: &str| root.join(dir).join(rel).is_file();
     let mut targets: Vec<Target> = Vec::new();
     let push = |targets: &mut Vec<Target>, kind, name: String, rel: &str| {
@@ -541,7 +535,7 @@ fn package_targets(root: &Path, dir: &str, doc: &Toml, name: &str) -> Vec<Target
         let kind = if proc_macro { TargetKind::ProcMacro } else { TargetKind::Lib };
         let lib_name = str_key(lib, "name").unwrap_or(&crate_name).to_string();
         push(&mut targets, kind, lib_name, str_key(lib, "path").unwrap_or("src/lib.rs"));
-    } else if auto("autolib") && exists("src/lib.rs") {
+    } else if auto("autolib", "lib") && exists("src/lib.rs") {
         push(&mut targets, TargetKind::Lib, crate_name, "src/lib.rs");
     }
 
@@ -576,7 +570,7 @@ fn package_targets(root: &Path, dir: &str, doc: &Toml, name: &str) -> Vec<Target
             declared.push((tname.to_string(), rel));
         }
         let mut found = Vec::new();
-        if auto(auto_key) {
+        if auto(auto_key, key) {
             if kind == TargetKind::Bin && exists("src/main.rs") {
                 found.push((name.to_string(), "src/main.rs".to_string()));
             }
@@ -683,6 +677,8 @@ fn package_sources(root: &Path, dir: &str, files: &mut BTreeMap<String, String>)
 pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
     let root = manifest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let (root_text, root_doc) = read_toml(manifest)?;
+    // What `edition.workspace = true` inherits.
+    let ws_edition = root_doc.get("workspace").and_then(|w| w.get("package")).and_then(|p| p.get("edition")).and_then(|e| e.as_str());
     let mut recipe = Recipe::default();
     recipe.files.insert("Cargo.toml".into(), root_text);
     for file in ROOT_FILES {
@@ -700,19 +696,20 @@ pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
     }
     let mut root_paths = Vec::new();
     if let Some(ws) = root_doc.get("workspace").and_then(|w| w.as_table_like()) {
-        let exclude: Vec<String> = ws
-            .get("exclude")
-            .and_then(|e| e.as_array())
-            .map(|a| a.iter().filter_map(|v| v.as_str()).filter_map(|s| normalize(Path::new(s))).collect())
-            .unwrap_or_default();
-        let members = ws.get("members").and_then(|m| m.as_array());
-        for pattern in members.into_iter().flatten().filter_map(|v| v.as_str()) {
+        let paths = |key: &str| -> Vec<String> {
+            ws.get(key)
+                .and_then(|e| e.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str()).filter_map(|s| normalize(Path::new(s))).collect())
+                .unwrap_or_default()
+        };
+        let (member_paths, exclude) = (paths("members"), paths("exclude"));
+        for pattern in ws.get("members").and_then(|m| m.as_array()).into_iter().flatten().filter_map(|v| v.as_str()) {
             for dir in expand_members(root, pattern) {
                 let Some(dir) = normalize(Path::new(&dir)) else {
                     eprintln!("forge docker: warning: member {pattern} is outside the workspace; the recipe leaves it out");
                     continue;
                 };
-                if !excluded(&exclude, &dir) && root.join(&dir).join("Cargo.toml").is_file() {
+                if !excluded(&member_paths, &exclude, &dir) && root.join(&dir).join("Cargo.toml").is_file() {
                     queue.push(dir);
                 }
             }
@@ -791,7 +788,7 @@ pub fn prepare(manifest: &Path) -> Result<Recipe, String> {
             package_sources(root, &dir, &mut recipe.files)?;
             continue;
         }
-        let targets = package_targets(root, &dir, &doc, name);
+        let targets = package_targets(root, &dir, &doc, name, ws_edition);
         packages.insert(manifest_rel.clone(), Package { name: name.to_string(), manifest: manifest_rel, targets });
     }
     recipe.packages = packages.into_values().collect();
@@ -1692,7 +1689,7 @@ fn image_name(name: &str) -> String {
 
 /// `docker build` arguments for `forge docker build <args>`.
 fn docker_build_args(args: &[String], default_tag: impl FnOnce(&Path) -> String) -> Result<Vec<String>, String> {
-    let (mut tag, mut file, mut platform, mut context, mut forge_src) = (None, None, None, None, None);
+    let (mut tags, mut file, mut platform, mut context, mut forge_src) = (Vec::new(), None, None, None, None);
     let mut passthrough = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -1702,9 +1699,9 @@ fn docker_build_args(args: &[String], default_tag: impl FnOnce(&Path) -> String)
             break;
         }
         if let Some(v) = take_value(args, &mut i, "--tag")? {
-            tag = Some(v);
+            tags.push(v);
         } else if let Some(v) = take_value(args, &mut i, "-t")? {
-            tag = Some(v);
+            tags.push(v);
         } else if let Some(v) = take_value(args, &mut i, "--file")? {
             file = Some(v);
         } else if let Some(v) = take_value(args, &mut i, "-f")? {
@@ -1725,8 +1722,13 @@ fn docker_build_args(args: &[String], default_tag: impl FnOnce(&Path) -> String)
     if !Path::new(&file).is_file() {
         return Err(format!("{file} not found: run `forge docker init` first"));
     }
-    let tag = tag.unwrap_or_else(|| default_tag(Path::new(&context)));
-    let mut out = vec!["build".to_string(), "--file".into(), file, "--tag".into(), tag];
+    if tags.is_empty() {
+        tags.push(default_tag(Path::new(&context)));
+    }
+    let mut out = vec!["build".to_string(), "--file".into(), file];
+    for tag in tags {
+        out.extend(["--tag".into(), tag]);
+    }
     if let Some(p) = platform {
         out.extend(["--platform".into(), p]);
     }
@@ -1805,6 +1807,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn subcommand_help_prints_the_usage() {
+        let a = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        for sub in ["init", "build", "prepare", "cook"] {
+            for help in ["--help", "-h"] {
+                assert_eq!(cmd(&a(&format!("{sub} {help}"))), 0, "forge docker {sub} {help}");
+            }
+        }
+        assert_eq!(cmd(&a("cook --release --help")), 0);
+        assert_eq!(cmd(&a("cook --bogus")), 1);
+        assert_eq!(cmd(&a("nope --help")), 2);
     }
 
     const WORKSPACE: &[(&str, &str)] = &[
@@ -1916,6 +1931,94 @@ mod tests {
         use TargetKind::*;
         let t = |k, n: &str, p: &str| (k, n.to_string(), p.to_string());
         assert_eq!(targets(&r, "solo"), [t(Lib, "solo_lib", "lib/mod.rs"), t(Bin, "a", "src/bin/a/main.rs"), t(Bin, "b", "tools/b.rs")]);
+    }
+
+    #[test]
+    fn auto_discovery_defaults_follow_the_edition() {
+        let d = Dir::new("auto-targets");
+        d.write(&[
+            ("src/main.rs", "fn main() {}\n"),
+            ("src/bin/extra.rs", "fn main() {}\n"),
+            ("src/declared.rs", "fn main() {}\n"),
+            ("tests/extra.rs", "fn main() {}\n"),
+            ("tests/declared.rs", "fn main() {}\n"),
+        ]);
+        use TargetKind::*;
+        let t = |k, n: &str, p: &str| (k, n.to_string(), p.to_string());
+        // 2015: a manually defined target of a kind turns that kind's
+        // auto-discovery off by default.
+        d.write(&[("Cargo.toml", "[package]\nname = \"old\"\nversion = \"0.1.0\"\n[[bin]]\nname = \"declared-bin\"\npath = \"src/declared.rs\"\n[[test]]\nname = \"declared-test\"\npath = \"tests/declared.rs\"\n")]);
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        assert_eq!(targets(&r, "old"), [t(Bin, "declared-bin", "src/declared.rs"), t(Test, "declared-test", "tests/declared.rs")]);
+        // 2018 and later always discover.
+        d.write(&[("Cargo.toml", "[package]\nname = \"new\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[[bin]]\nname = \"declared-bin\"\npath = \"src/declared.rs\"\n[[test]]\nname = \"declared-test\"\npath = \"tests/declared.rs\"\n")]);
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        assert_eq!(
+            targets(&r, "new"),
+            [
+                t(Bin, "declared-bin", "src/declared.rs"),
+                t(Bin, "extra", "src/bin/extra.rs"),
+                t(Bin, "new", "src/main.rs"),
+                t(Test, "declared-test", "tests/declared.rs"),
+                t(Test, "extra", "tests/extra.rs"),
+            ]
+        );
+        // An explicit `autobins` still wins.
+        d.write(&[("Cargo.toml", "[package]\nname = \"forced\"\nversion = \"0.1.0\"\nautobins = true\n[[bin]]\nname = \"declared-bin\"\npath = \"src/declared.rs\"\n")]);
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        assert_eq!(
+            targets(&r, "forced"),
+            [
+                t(Bin, "declared-bin", "src/declared.rs"),
+                t(Bin, "extra", "src/bin/extra.rs"),
+                t(Bin, "forced", "src/main.rs"),
+                t(Test, "declared", "tests/declared.rs"),
+                t(Test, "extra", "tests/extra.rs"),
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_target_arrays_turn_2015_auto_discovery_off_too() {
+        let d = Dir::new("inline-targets");
+        d.write(&[("src/lib.rs", ""), ("src/main.rs", "fn main() {}\n"), ("src/declared.rs", "fn main() {}\n"), ("src/bin/extra.rs", "fn main() {}\n")]);
+        use TargetKind::*;
+        let t = |k, n: &str, p: &str| (k, n.to_string(), p.to_string());
+        // As `cargo metadata` reports: `bin = [{ ... }]` declares a binary
+        // just as `[[bin]]` does.
+        d.write(&[("Cargo.toml", "bin = [{ name = \"declared\", path = \"src/declared.rs\" }]\n[package]\nname = \"inline\"\nversion = \"0.1.0\"\n")]);
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        assert_eq!(targets(&r, "inline"), [t(Lib, "inline", "src/lib.rs"), t(Bin, "declared", "src/declared.rs")]);
+        // `bin = []` declares none, and still turns discovery off.
+        d.write(&[("Cargo.toml", "bin = []\n[package]\nname = \"empty\"\nversion = \"0.1.0\"\n")]);
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        assert_eq!(targets(&r, "empty"), [t(Lib, "empty", "src/lib.rs")]);
+        // From 2018 on, neither does.
+        d.write(&[("Cargo.toml", "bin = []\n[package]\nname = \"later\"\nversion = \"0.1.0\"\nedition = \"2018\"\n")]);
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        assert_eq!(targets(&r, "later"), [t(Lib, "later", "src/lib.rs"), t(Bin, "extra", "src/bin/extra.rs"), t(Bin, "later", "src/main.rs")]);
+    }
+
+    #[test]
+    fn inherited_edition_selects_the_auto_discovery_default() {
+        let d = Dir::new("inherited-edition");
+        d.write(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"m\"]\n[workspace.package]\nedition = \"2015\"\n"),
+            ("m/Cargo.toml", "[package]\nname = \"m\"\nversion = \"0.1.0\"\nedition.workspace = true\n[[bin]]\nname = \"declared\"\npath = \"src/declared.rs\"\n"),
+            ("m/src/main.rs", "fn main() {}\n"),
+            ("m/src/declared.rs", "fn main() {}\n"),
+            ("m/src/bin/extra.rs", "fn main() {}\n"),
+        ]);
+        use TargetKind::*;
+        let t = |k, n: &str, p: &str| (k, n.to_string(), p.to_string());
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        assert_eq!(targets(&r, "m"), [t(Bin, "declared", "m/src/declared.rs")]);
+        d.write(&[("Cargo.toml", "[workspace]\nmembers = [\"m\"]\n[workspace.package]\nedition = \"2021\"\n")]);
+        let r = prepare(&d.0.join("Cargo.toml")).unwrap();
+        assert_eq!(
+            targets(&r, "m"),
+            [t(Bin, "declared", "m/src/declared.rs"), t(Bin, "extra", "m/src/bin/extra.rs"), t(Bin, "m", "m/src/main.rs")]
+        );
     }
 
     #[test]
@@ -2310,10 +2413,31 @@ mod tests {
         ]);
         let r = prepare(&d.0.join("Cargo.toml")).unwrap();
         let names: BTreeSet<&str> = r.packages.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, BTreeSet::from(["a", "c", "tool1"]));
+        // Cargo reads `exclude` literally: `crates/legacy/*` is no glob, so `crates/legacy/x` stays.
+        assert_eq!(names, BTreeSet::from(["a", "c", "x", "tool1"]));
         assert!(wildcard(b"[!a-c]x?", b"dxy") && !wildcard(b"[!a-c]x?", b"bxy") && wildcard(b"[ab]*", b"b1"));
-        assert!(glob_match(&["**", "c"], &["crates", "nested", "c"]) && glob_match(&["a", "**"], &["a"]));
-        assert!(!glob_match(&["*"], &["a", "b"]));
+    }
+
+    #[test]
+    fn exclude_is_literal_and_a_listed_member_stays() {
+        let pkg = |name: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+        let d = Dir::new("exclude-literal");
+        d.write(&[
+            // `crates/b*` is no glob to Cargo, and the hand-listed `crates/a`
+            // is a member although `exclude` names it.
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\", \"crates/a\"]\nexclude = [\"crates/a\", \"crates/b*\"]\n"),
+            ("crates/a/Cargo.toml", &pkg("a")),
+            ("crates/a/src/lib.rs", ""),
+            ("crates/b/Cargo.toml", &pkg("b")),
+            ("crates/b/src/lib.rs", ""),
+            ("crates/bb/Cargo.toml", &pkg("bb")),
+            ("crates/bb/src/lib.rs", ""),
+        ]);
+        let names = |r: &Recipe| -> Vec<String> { r.packages.iter().map(|p| p.name.clone()).collect() };
+        assert_eq!(names(&prepare(&d.0.join("Cargo.toml")).unwrap()), ["a", "b", "bb"]);
+        // Without the hand-listed member, `crates/a` is excluded.
+        d.write(&[("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/a\", \"crates/b*\"]\n")]);
+        assert_eq!(names(&prepare(&d.0.join("Cargo.toml")).unwrap()), ["b", "bb"]);
     }
 
     #[test]
@@ -2457,6 +2581,10 @@ mod tests {
         assert_eq!(args, s(&expected));
         let args = docker_build_args(&s(&[&ctx]), |_| "x:latest".into()).unwrap();
         assert_eq!(args[4], "x:latest");
+        // `docker build --tag` is a list: every tag is kept, in order.
+        let args = docker_build_args(&s(&["-t", "me/app:1", "--tag=me/app:2", &ctx]), |_| unreachable!()).unwrap();
+        let expected = ["build", "--file", &file, "--tag", "me/app:1", "--tag", "me/app:2", &ctx];
+        assert_eq!(args, s(&expected));
         assert!(docker_build_args(&s(&["/nonexistent-forge-dir"]), |_| String::new()).unwrap_err().contains("forge docker init"));
         assert_eq!(image_name("My_Crate!"), "my_crate");
         assert_eq!(image_name("--"), "app");
@@ -2479,14 +2607,6 @@ mod tests {
         }
     }
 
-    fn glob_reference(pattern: &[&str], path: &[&str]) -> bool {
-        match pattern.split_first() {
-            None => path.is_empty(),
-            Some((&"**", rest)) => (0..=path.len()).any(|skip| glob_reference(rest, &path[skip..])),
-            Some((p, rest)) => path.split_first().is_some_and(|(n, tail)| wildcard_reference(p.as_bytes(), n.as_bytes()) && glob_reference(rest, tail)),
-        }
-    }
-
     #[test]
     fn globs_match_like_the_recursive_matcher() {
         let mut rng = crate::fuzz::Rng::new(0x610b);
@@ -2496,11 +2616,6 @@ mod tests {
             let p = word(&mut rng, 9, alphabet);
             let n = word(&mut rng, 7, b"ab[]-");
             assert_eq!(wildcard(p.as_bytes(), n.as_bytes()), wildcard_reference(p.as_bytes(), n.as_bytes()), "{p:?} {n:?}");
-            let gp = word(&mut rng, 12, b"a*/");
-            let gn = word(&mut rng, 10, b"ab/");
-            let gp = gp.replace("**", "/**/");
-            let (gp, gn) = (components(&gp), components(&gn));
-            assert_eq!(glob_match(&gp, &gn), glob_reference(&gp, &gn), "{gp:?} {gn:?}");
         }
     }
 
@@ -2512,10 +2627,6 @@ mod tests {
         let pattern = "*a".repeat(5_000) + "b";
         assert!(!wildcard(pattern.as_bytes(), name.as_bytes()));
         assert!(wildcard(&b"*".repeat(1 << 20), b"x"));
-        let comps: Vec<&str> = std::iter::repeat_n("a", 10_000).collect();
-        let mut pat: Vec<&str> = std::iter::repeat_n("**", 5_000).collect();
-        pat.push("b");
-        assert!(!glob_match(&pat, &comps));
     }
 
     #[cfg(unix)]

@@ -79,16 +79,19 @@ pub fn forge_on_path() -> Option<Check> {
     let installed = bin.join(format!("forge{}", std::env::consts::EXE_SUFFIX));
     let installed_here = installed.is_file();
     let same = |a: &Path, b: &Path| a.canonicalize().is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b));
+    let running = |found: &Path| std::env::current_exe().is_ok_and(|exe| same(found, &exe));
     Some(match on_path("forge") {
         Some(found) if installed_here && same(&found, &installed) => Check::new(Level::Pass, WHAT, found.display().to_string()),
+        // This forge, a tool manager's say: the copy need not come first.
+        Some(found) if installed_here && running(&found) => {
+            Check::new(Level::Pass, WHAT, format!("{} (this forge; `forge setup` keeps a copy in {})", found.display(), bin.display()))
+        }
         // Foundry has a `forge` too.
         Some(found) if installed_here => {
             Check::new(Level::Warn, WHAT, format!("`forge` is {}, not {}", found.display(), installed.display())).fix(path_hint(&bin))
         }
         None if installed_here => Check::new(Level::Warn, WHAT, format!("{} is not on PATH", bin.display())).fix(path_hint(&bin)),
-        Some(found) if std::env::current_exe().is_ok_and(|exe| same(&found, &exe)) => {
-            Check::new(Level::Pass, WHAT, format!("{} (not installed by `forge setup`)", found.display()))
-        }
+        Some(found) if running(&found) => Check::new(Level::Pass, WHAT, format!("{} (not installed by `forge setup`)", found.display())),
         Some(found) => Check::new(Level::Warn, WHAT, format!("`forge` is {}, another program", found.display())).fix("forge setup"),
         None => Check::new(Level::Warn, WHAT, "no `forge` on PATH").fix("forge setup"),
     })
@@ -241,15 +244,26 @@ fn foreign_remove_cmd(foreign: &Path) -> String {
     }
 }
 
+/// How to get a plugin when none is installed: the `forge setup` of a
+/// release downloads its own; a build from source has none to download.
+fn missing_plugin_fix(channel: &str) -> &'static str {
+    match channel {
+        "stable" | "nightly" => "forge setup   # downloads this release's backend and checks it",
+        _ => BUILD_PLUGIN,
+    }
+}
+
+const BUILD_PLUGIN: &str = "cargo build --release -p rustc_codegen_forge -p forge-tool && target/release/forge setup   # in Forge's checkout";
+
 fn plugin(tc: &Result<Toolchain, String>, plugin: Option<&Path>, marker: Option<&Marker>, others: &[PathBuf]) -> Check {
     const WHAT: &str = "plugin";
-    let build = "cargo build --release -p rustc_codegen_forge -p forge-tool && target/release/forge setup   # in Forge's checkout";
+    let build = BUILD_PLUGIN;
     let Some(plugin) = plugin else {
-        let found = match std::env::var_os("FORGE_BACKEND") {
-            Some(p) => format!("FORGE_BACKEND: {} is not a file", Path::new(&p).display()),
-            None => "not installed: everything is compiled with LLVM".into(),
+        return match std::env::var_os("FORGE_BACKEND") {
+            Some(p) => Check::new(Level::Fail, WHAT, format!("FORGE_BACKEND: {} is not a file", Path::new(&p).display())).fix(build),
+            None => Check::new(Level::Fail, WHAT, "not installed: everything is compiled with LLVM")
+                .fix(missing_plugin_fix(&crate::self_update::BuildInfo::current().channel)),
         };
-        return Check::new(Level::Fail, WHAT, found).fix(build);
     };
     let path = plugin.display();
     if let Some(why) = front::untrusted_plugin(plugin) {
@@ -506,6 +520,17 @@ pub fn run(args: &[String]) -> i32 {
 mod tests {
     use std::fs;
     use super::*;
+
+    #[test]
+    fn a_release_is_told_that_setup_downloads_its_backend() {
+        for channel in ["stable", "nightly"] {
+            let fix = missing_plugin_fix(channel);
+            assert!(fix.starts_with("forge setup ") && fix.contains("downloads"), "{channel}: {fix}");
+        }
+        for channel in ["dev", "nix"] {
+            assert_eq!(missing_plugin_fix(channel), BUILD_PLUGIN, "{channel}");
+        }
+    }
 
     #[test]
     fn checks_print_on_one_line_and_the_fix_below() {

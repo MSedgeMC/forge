@@ -269,6 +269,8 @@ pub fn enc_alu_rrr(op: AluOp, sz: Size, rd: u32, rn: u32, rm: u32) -> u32 {
         AluOp::Crc32ch => 0x1AC0_5400 | (rm << 16) | (rn << 5) | rd,
         AluOp::Crc32cw => 0x1AC0_5800 | (rm << 16) | (rn << 5) | rd,
         AluOp::Crc32cx => 0x9AC0_5C00 | (rm << 16) | (rn << 5) | rd,
+        AluOp::Adc => sf | 0x1A00_0000 | (rm << 16) | (rn << 5) | rd,
+        AluOp::Sbc => sf | 0x5A00_0000 | (rm << 16) | (rn << 5) | rd,
         _ => enc_alu_rrr_shift(op, sz, rd, rn, rm, ShiftOp::Lsl, 0),
     }
 }
@@ -482,6 +484,7 @@ pub fn enc_crypto(op: CryptoOp, rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
         CryptoOp::Aesmc => two(0x4E28_6800),
         CryptoOp::Aesimc => two(0x4E28_7800),
         CryptoOp::Pmull64 => 0x0EE0_E000 | (rm << 16) | (rn << 5) | rd,
+        CryptoOp::Pmull2 => 0x4EE0_E000 | (rm << 16) | (rn << 5) | rd,
         CryptoOp::Sha512h => sha512(0),
         CryptoOp::Sha512h2 => sha512(1),
         CryptoOp::Sha512su1 => sha512(2),
@@ -731,6 +734,11 @@ pub fn enc_vec_rrr(op: VecOp3, size: u8, rd: u32, rn: u32, rm: u32) -> u32 {
         Ushl => same(1, sz, 0b01000),
         Fadd => same(0, fsz, 0b11010),
         Faddp => same(1, fsz, 0b11010),
+        Addp => same(0, sz, 0b10111),
+        Smaxp => same(0, sz, 0b10100),
+        Sminp => same(0, sz, 0b10101),
+        Umaxp => same(1, sz, 0b10100),
+        Uminp => same(1, sz, 0b10101),
         Fsub => same(0, 0b10 | fsz, 0b11010),
         Fmul => same(1, fsz, 0b11011),
         Fdiv => same(1, fsz, 0b11111),
@@ -756,6 +764,27 @@ pub fn enc_mla(sub: bool, size: u8, rd: u32, rn: u32, rm: u32) -> u32 {
     0x4E20_9400 | ((sub as u32) << 29) | ((size as u32) << 22) | (rm << 16) | (rn << 5) | rd
 }
 
+/// umull / smull vd, vn, vm: the lanes of `size` in the low halves of the
+/// operands (`hi`: umull2 / smull2, the high halves), to twice the width.
+pub fn enc_vec_mull(signed: bool, size: u8, hi: bool, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x0E20_C000 | ((hi as u32) << 30) | ((!signed as u32) << 29) | ((size as u32) << 22) | (rm << 16) | (rn << 5) | rd
+}
+
+/// umlal / smlal (`hi`: umlal2 / smlal2) vd, vn, vm, operand lanes of `size`.
+pub fn enc_vec_mlal(signed: bool, size: u8, hi: bool, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x0E20_8000 | ((hi as u32) << 30) | ((!signed as u32) << 29) | ((size as u32) << 22) | (rm << 16) | (rn << 5) | rd
+}
+
+/// uadalp / sadalp vd, vn, operand lanes of `size`.
+pub fn enc_vec_adalp(signed: bool, size: u8, rd: u32, rn: u32) -> u32 {
+    0x4E20_6800 | ((!signed as u32) << 29) | ((size as u32) << 22) | (rn << 5) | rd
+}
+
+/// udot / sdot vd.4s, vn.16b, vm.16b (FEAT_DotProd).
+pub fn enc_vec_dot(signed: bool, rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4E80_9400 | ((!signed as u32) << 29) | (rm << 16) | (rn << 5) | rd
+}
+
 /// tbx vd.16b, {vn.16b}, vm.16b
 pub fn enc_tbx(rd: u32, rn: u32, rm: u32) -> u32 {
     0x4E00_1000 | (rm << 16) | (rn << 5) | rd
@@ -776,6 +805,10 @@ pub fn enc_vec_rr(op: VecOp2, size: u8, rd: u32, rn: u32) -> u32 {
         Rev64 => misc(0, sz, 0b00000),
         Rev16 => misc(0, sz, 0b00001),
         Rev32 => misc(1, sz, 0b00000),
+        Saddlp => misc(0, sz, 0b00010),
+        Uaddlp => misc(1, sz, 0b00010),
+        // Q = 0: the result is a 64-bit vector.
+        Xtn => misc(0, sz, 0b10010) & !(1 << 30),
         Cnt => misc(0, 0, 0b00101),
         Not => misc(1, 0, 0b00101),
         Neg => misc(1, sz, 0b01011),

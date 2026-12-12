@@ -131,6 +131,13 @@ pub fn is_crates_io(source: &str) -> bool {
     matches!(source, "registry+https://github.com/rust-lang/crates.io-index" | "sparse+https://index.crates.io/")
 }
 
+/// Whether a directory of Cargo's registry caches is crates.io's: Cargo
+/// names it after the index, `index.crates.io-...` for the sparse one and
+/// `github.com-...` for the git one (the protocol before it).
+pub fn is_crates_io_registry_dir(name: &str) -> bool {
+    name.starts_with("index.crates.io-") || name.starts_with("github.com-")
+}
+
 fn purl_escape(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -804,7 +811,7 @@ pub fn package_metas(lock: &Lockfile, root: &Path) -> HashMap<PackageKey, Packag
             // Cargo unpacks crates.io sources under `registry/src`; other
             // registries are not told apart there, so they are left out.
             Some(src) if is_crates_io(src) && valid_crate_name(&p.name) && Version::parse(&p.version).is_some() => {
-                registries.iter().filter(|r| r.file_name().is_some_and(|n| n.to_string_lossy().starts_with("index.crates.io-") || n.to_string_lossy().starts_with("github.com-"))).map(|r| r.join(format!("{}-{}", p.name, p.version))).find_map(|dir| package_meta(&dir).map(|(_, _, meta)| meta))
+                registries.iter().filter(|r| r.file_name().is_some_and(|n| is_crates_io_registry_dir(&n.to_string_lossy()))).map(|r| r.join(format!("{}-{}", p.name, p.version))).find_map(|dir| package_meta(&dir).map(|(_, _, meta)| meta))
             }
             Some(_) => None,
         };
@@ -958,7 +965,8 @@ pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMa
                 .iter()
                 .map(|&i| {
                     let p = &lock.packages[i];
-                    let declared = meta(i).and_then(|m| m.license.as_deref()).and_then(spdx_expression).unwrap_or_else(|| "NOASSERTION".into());
+                    // A `DocumentRef-x:` term needs an external document we cannot name.
+                    let declared = meta(i).and_then(|m| m.license.as_deref()).and_then(spdx_expression).filter(|e| !e.contains(':')).unwrap_or_else(|| "NOASSERTION".into());
                     let download = if p.is_crates_io() { format!("https://crates.io/api/v1/crates/{}/{}/download", p.name, p.version) } else { "NOASSERTION".into() };
                     let mut pkg = json!({
                         "SPDXID": ids[i],
@@ -993,8 +1001,13 @@ pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMa
                     relationships.push(json!({ "spdxElementId": ids[i], "relationshipType": "DEPENDS_ON", "relatedSpdxElement": ids[d] }));
                 }
             }
+            // Every `LicenseRef-` used must be defined (SPDX 2.3, clause 10).
+            let mut license_refs: Vec<&str> = packages.iter().filter_map(|p| p["licenseDeclared"].as_str()).flat_map(|e| e.split([' ', '(', ')'])).filter(|t| t.starts_with("LicenseRef-")).collect();
+            license_refs.sort_unstable();
+            license_refs.dedup();
+            let extracted: Vec<Value> = license_refs.iter().map(|id| json!({ "licenseId": id, "extractedText": "NOASSERTION" })).collect();
             let name = root.map(|r| lock.packages[r].name.clone()).unwrap_or_else(|| "cargo-workspace".into());
-            json!({
+            let mut doc = json!({
                 "spdxVersion": "SPDX-2.3",
                 "dataLicense": "CC0-1.0",
                 "SPDXID": "SPDXRef-DOCUMENT",
@@ -1003,7 +1016,11 @@ pub fn sbom(format: SbomFormat, lock: &Lockfile, lock_text: &str, metas: &HashMa
                 "creationInfo": { "created": sbom_time(), "creators": [format!("Tool: forge-{tool_version}")] },
                 "packages": packages,
                 "relationships": relationships,
-            })
+            });
+            if !extracted.is_empty() {
+                doc["hasExtractedLicensingInfos"] = json!(extracted);
+            }
+            doc
         }
     }
 }
@@ -1039,6 +1056,10 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
             _ => (a.as_str(), None),
         };
+        // A flag takes no value: `--json=false` must not turn it on.
+        if inline.is_some() && matches!(flag, "--no-fetch" | "-n" | "--deny-warnings" | "-D" | "--licenses" | "--json" | "-h" | "--help") {
+            return Err(format!("{flag} does not take a value"));
+        }
         let mut value = || inline.clone().or_else(|| it.next().cloned()).ok_or_else(|| format!("{flag} needs a value"));
         match flag {
             "--lockfile" | "-f" => o.lockfile = Some(value()?.into()),
@@ -1094,12 +1115,14 @@ struct LicenseIssue {
 pub fn run(args: &[String]) -> i32 {
     let o = match parse_opts(args) {
         Ok(o) => o,
+        Err(e) if e.is_empty() => {
+            println!("{USAGE}");
+            return 0;
+        }
         Err(e) => {
-            if !e.is_empty() {
-                eprintln!("forge audit: {e}");
-            }
+            eprintln!("forge audit: {e}");
             eprintln!("{USAGE}");
-            return if e.is_empty() { 0 } else { 2 };
+            return 2;
         }
     };
     match audit(&o) {
@@ -1145,6 +1168,11 @@ fn audit(o: &Opts) -> Result<i32, String> {
     let db_dir = o.db.clone().unwrap_or_else(|| crate::store::forge_home().join("advisory-db"));
     // An explicit --db is used as it is, unless it still has to be cloned.
     if !o.no_fetch && !crate::front::offline_mode() && (o.db.is_none() || !db_dir.exists()) {
+        // `$FORGE_HOME`, when this creates it, is private like every
+        // directory Forge creates there.
+        if o.db.is_none() && let Some(home) = db_dir.parent() {
+            let _ = crate::store::create_private_dir_all(home);
+        }
         let url = std::env::var("FORGE_ADVISORY_DB_URL").unwrap_or_else(|_| DB_URL.to_string());
         if let Err(e) = fetch_database(&db_dir, &url) {
             if db_dir.join("crates").is_dir() {
@@ -1703,6 +1731,20 @@ A bug in `insert_many` ...
     }
 
     #[test]
+    fn spdx_sbom_defines_its_license_refs() {
+        let l = parse_lockfile(LOCK_V4).unwrap();
+        let mut m = metas();
+        m.values_mut().for_each(|p| p.license = Some("LicenseRef-Custom AND (MIT OR LicenseRef-DocumentRef-Other)".into()));
+        m.insert(("app".into(), "0.1.0".into(), None), PackageMeta { license: Some("DocumentRef-x:LicenseRef-y".into()), ..Default::default() });
+        let d = sbom(SbomFormat::Spdx, &l, LOCK_V4, &m, Some(0));
+        let ids: Vec<&str> = d["hasExtractedLicensingInfos"].as_array().unwrap().iter().map(|e| e["licenseId"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["LicenseRef-Custom", "LicenseRef-DocumentRef-Other"]);
+        let app = d["packages"].as_array().unwrap().iter().find(|p| p["name"] == "app").unwrap();
+        assert_eq!(app["licenseDeclared"], "NOASSERTION");
+        assert!(sbom(SbomFormat::Spdx, &l, LOCK_V4, &metas(), Some(0)).get("hasExtractedLicensingInfos").is_none());
+    }
+
+    #[test]
     fn lockfiles_advisories_and_licenses_survive_adversarial_input() {
         use crate::fuzz::{adversarial, no_panic};
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
@@ -1804,5 +1846,20 @@ license = \"GPL-3.0-only\"
         assert!(metas.contains_key(&package_key(&lock.packages[1])));
         assert!(!metas.contains_key(&package_key(&lock.packages[2])));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn boolean_options_reject_attached_values() {
+        let a = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        for option in ["--no-fetch=false", "--deny-warnings=false", "--licenses=false", "--json=false", "--json=1", "--help=false"] {
+            assert!(parse_opts(&a(option)).is_err(), "{option}");
+        }
+        // Options that take a value still accept one after `=`.
+        let o = parse_opts(&a("--lockfile=Cargo.lock --db=db --ignore=RUSTSEC-2020-0001 --sbom=spdx --sbom-out=sbom.json")).unwrap();
+        assert_eq!(o.lockfile.as_deref(), Some(Path::new("Cargo.lock")));
+        assert_eq!(o.db.as_deref(), Some(Path::new("db")));
+        assert_eq!(o.ignore, ["RUSTSEC-2020-0001"]);
+        assert!(matches!(o.sbom, Some(SbomFormat::Spdx)));
+        assert_eq!(o.sbom_out.as_deref(), Some(Path::new("sbom.json")));
     }
 }

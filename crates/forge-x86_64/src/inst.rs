@@ -13,7 +13,23 @@
 
 use forge_codegen::{OperandKind, PRegSet, Reg, RelocTarget};
 
+use crate::encode::{KWidth, VecLen};
+use crate::evex::EvexOp;
 use crate::regs::*;
+
+/// What a masked `EVEX` instruction (`MInst::EvexK`,
+/// `MInst::EvexMaskLoad`) leaves in the lanes its mask clears.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum KMode {
+    /// `{k1}`: the lanes of `src`. The emitter copies `src` into `rd`
+    /// first, so `rd` wants `src`'s register.
+    Merge,
+    /// `{k1}{z}`: zero.
+    Zero,
+    /// `{k1}` on an instruction that does not read its destination: a
+    /// blend (`vpblendm*`) picks its first source there.
+    Blend,
+}
 
 /// Operand size of an integer instruction.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -209,6 +225,7 @@ pub enum LoadOp {
     F64,
     V128,
     V256,
+    V512,
     Z32x2,
 }
 
@@ -221,6 +238,7 @@ impl LoadOp {
             LoadOp::Q64 | LoadOp::F64 | LoadOp::Z32x2 => 8,
             LoadOp::V128 => 16,
             LoadOp::V256 => 32,
+            LoadOp::V512 => 64,
         }
     }
 }
@@ -236,6 +254,7 @@ pub enum StoreOp {
     F64,
     V128,
     V256,
+    V512,
 }
 
 /// Addressing modes.
@@ -585,8 +604,8 @@ pub struct CallInfo {
     pub vararg_xmm: Option<u8>,
     /// A direct target whose IR declaration rules out unwinding.
     pub nounwind: bool,
-    /// Call passes a `v256` argument in `ymm` or return produces a `v256` in
-    /// `ymm`, so `vzeroupper` must not precede this instruction.
+    /// Call passes a `v256` or `v512` argument in `ymm`/`zmm`, or the return
+    /// produces one, so `vzeroupper` must not precede this instruction.
     pub keeps_ymm: bool,
 }
 
@@ -748,6 +767,46 @@ pub enum MInst {
     VexMaskLoad { pd: bool, wide: bool, rd: Reg, mask: Reg, mem: AMode },
     /// AVX masked float store (`vmaskmovps`/`pd`): `maskstore([mem], mask, rs)`.
     VexMaskStore { pd: bool, wide: bool, rs: Reg, mask: Reg, mem: AMode },
+    /// 512-bit constant. The eight words would not fit in an `MInst`:
+    /// `idx` indexes `LowerCtx::consts512`. `vpxord` for zero, `vpternlogd
+    /// $0xff` for all ones, a 64-byte literal otherwise.
+    VConst512 { rd: Reg, idx: u32 },
+    /// An `EVEX` instruction on vector registers, without a write mask: `rd`
+    /// is the destination, `rm` the ModRM.rm source (the ModRM.reg source
+    /// of a form that writes ModRM.rm, such as `vextracti64x4`) and `rn`
+    /// the `EVEX.vvvv` source. A form without `vvvv` ignores `rn`, which
+    /// the lowering sets to `rm`.
+    Evex { op: &'static EvexOp, ll: VecLen, rd: Reg, rn: Reg, rm: Reg, imm: u8 },
+    /// An `EVEX` instruction that also reads its destination
+    /// (`vpternlog`): `rd = op(ra, rb, rc, imm)`, `rd` in `ra`'s register
+    /// when the allocator can (the emitter copies `ra` otherwise).
+    EvexTern { op: &'static EvexOp, ll: VecLen, rd: Reg, ra: Reg, rb: Reg, rc: Reg, imm: u8 },
+    /// `vpternlog` with its third input read from memory:
+    /// `rd = op(ra, rb, [mem], imm)`, `rd` in `ra`'s or `rb`'s register
+    /// when the allocator can.
+    EvexTernMem { op: &'static EvexOp, ll: VecLen, rd: Reg, ra: Reg, rb: Reg, mem: AMode, imm: u8 },
+    /// A compare into the opmask scratch `k1` (`cmp k1, rn, rm, imm`), then
+    /// each lane of `rd` all ones where `k1` is set and zero elsewhere:
+    /// `to_vec` is `vpmovm2{b,w,d,q}`, or `vpternlog{d,q}` with `{k1}{z}`
+    /// and `$0xff` when the function has no AVX512BW/DQ. 512-bit.
+    EvexCmpVec { cmp: &'static EvexOp, to_vec: &'static EvexOp, rd: Reg, rn: Reg, rm: Reg, imm: u8 },
+    /// An `EVEX` instruction that writes the opmask scratch `k1` (a compare
+    /// `op k1, rn, rm, imm`, or `vpmov{b,w,d,q}2m k1, rn` which ignores
+    /// `rm`) at vector length `ll`, then `kmov{kw} rd, k1`: the lane mask
+    /// in a general register, zero-extended.
+    EvexToGpr { op: &'static EvexOp, ll: VecLen, kw: KWidth, rd: Reg, rn: Reg, rm: Reg, imm: u8 },
+    /// `kmov{kw} k1, k` (`k` a general register holding the lane mask),
+    /// then `op rd{k1}, rn, rm, imm` at `ll`, the operands by role as in
+    /// `MInst::Evex`; `mode` says what the lanes `k1` clears hold (`src`
+    /// is read only for `KMode::Merge`). `k1` is dead after it.
+    EvexK { op: &'static EvexOp, ll: VecLen, kw: KWidth, mode: KMode, k: Reg, rd: Reg, src: Reg, rn: Reg, rm: Reg, imm: u8 },
+    /// `kmov{kw} k1, k`, then the masked load `op rd{k1}, [mem]`
+    /// (`vmovdqu{8,16,32,64}`): the lanes `k1` clears are neither read nor
+    /// able to fault, and hold `src` (`merge`) or zero (`{z}`).
+    EvexMaskLoad { op: &'static EvexOp, ll: VecLen, kw: KWidth, merge: bool, k: Reg, rd: Reg, src: Reg, mem: AMode },
+    /// `kmov{kw} k1, k`, then the masked store `op [mem]{k1}, rs`: the
+    /// lanes `k1` clears are neither written nor able to fault.
+    EvexMaskStore { op: &'static EvexOp, ll: VecLen, kw: KWidth, k: Reg, rs: Reg, mem: AMode },
     /// FMA3 ternary operation (`+fma`): `rd = op(ra, rb, rc)` (`±(ra * rb) ± rc`).
     Fma { op: FmaOp, kind: FmaKind, rd: Reg, ra: Reg, rb: Reg, rc: Reg },
     /// Destructive SSE op: rd = rn op rm.
@@ -763,6 +822,14 @@ pub enum MInst {
     /// Destructive scalar SSE op with a literal-pool memory operand:
     /// `rd = op(rn, [rip + disp32])` (`size` is 4 for f32 or 8 for f64).
     VAluPool { op: SseOp, rd: Reg, rn: Reg, bits: u64, size: u8 },
+    /// Packed SSE op with a 16-byte literal-pool memory operand:
+    /// `rd = op(rn, [rip + disp32])`. `wide` is the VEX.256 form, whose
+    /// 32-byte literal holds `bits` in both 128-bit halves.
+    VAluPoolV { op: SseOp, rd: Reg, rn: Reg, bits: [u64; 2], wide: bool },
+    /// `VEX.256` op with a 32-byte literal-pool memory operand:
+    /// `rd = op(rn, [rip + disp32])`. `idx` indexes `LowerCtx::consts256`,
+    /// the words of the literal (low first).
+    VexAluPool256 { op: SseOp, rd: Reg, rn: Reg, idx: u32 },
     /// Non-destructive: rd = op(rn).
     VUn { op: SseOp, rd: Reg, rn: Reg },
     /// Non-destructive with immediate: rd = op(rn, imm) (`pshufd`, `roundsd`).
@@ -774,7 +841,8 @@ pub enum MInst {
     /// rd (GPR, zero-extended) = lane `lane` of rn.
     VExtr { size: u8, rd: Reg, rn: Reg, lane: u8 },
     /// rd (scalar f64) = high 64-bit lane of f64x2 vector rn
-    /// (`unpckhpd rd, rd` when `rd == rn`, `movhlps rd, rn` otherwise).
+    /// (`unpckhpd rd, rd` when `rd == rn`, `xorps rd, rd; movhlps rd, rn`
+    /// otherwise, so that it does not depend on the old `rd`).
     VExtrHiF64 { rd: Reg, rn: Reg },
     /// rd (GPR) = sign-bit mask of rn (`pmovmskb`, `movmskps`, `movmskpd`).
     VMovmsk { op: SseOp, rd: Reg, rn: Reg },
@@ -830,8 +898,9 @@ pub enum MInst {
     // ---------------------------------------------------------- control
     Call { target: RelocTarget, info: u32 },
     /// An instruction with the register interface of a call (see
-    /// `X86_INTRINSIC_PREFIX`): 0 = `cpuid`, 1 = `xgetbv`.
-    RawCall { kind: u8, info: u32 },
+    /// `X86_INTRINSIC_PREFIX`): 0 = `cpuid`, 1 = `xgetbv`. `win64_args`:
+    /// the call arguments use the Win64 ABI registers.
+    RawCall { kind: u8, win64_args: bool, info: u32 },
     /// Inline `asm!` code `LowerCtx::asm[idx]` with the register interface of `info`.
     Asm { idx: u32, info: u32 },
     CallInd { rn: Reg, info: u32 },
@@ -840,6 +909,10 @@ pub enum MInst {
     TailCall { target: RelocTarget, info: u32 },
     /// Epilogue, then `jmp *rn`: an indirect call in tail position.
     TailCallInd { rn: Reg, info: u32 },
+    /// Epilogue, then `jmp [mem]`: an indirect call in tail position to
+    /// the target a load reads, the load's one use (`jmp qword ptr [rdi]`
+    /// instead of `mov rax, [rdi]; jmp rax`).
+    TailCallIndMem { mem: AMode, info: u32 },
     Jump { target: u32 },
     /// Ends a block right after its call: the call returns to `normal`
     /// (a block holding the result moves) or unwinds to the landing pad
@@ -898,6 +971,7 @@ impl MInst {
             | MInst::FConst { rd, .. }
             | MInst::VConst { rd, .. }
             | MInst::VConst256 { rd, .. }
+            | MInst::VConst512 { rd, .. }
             | MInst::LoadSymbol { rd, .. }
             | MInst::LoadFs { rd, .. }
             | MInst::TlsLoad { rd, .. }
@@ -908,6 +982,39 @@ impl MInst {
                 v(rd, Def);
                 v(rn, Use);
                 v(rm, Use)
+            }
+            MInst::Evex { rd, rn, rm, .. } | MInst::EvexCmpVec { rd, rn, rm, .. } | MInst::EvexToGpr { rd, rn, rm, .. } => {
+                v(rd, Def);
+                v(rn, Use);
+                v(rm, Use)
+            }
+            MInst::EvexTern { rd, ra, rb, rc, .. } => {
+                v(rd, Def);
+                v(ra, Use);
+                v(rb, Use);
+                v(rc, Use)
+            }
+            MInst::EvexK { mode, k, rd, src, rn, rm, .. } => {
+                v(rd, Def);
+                if *mode == KMode::Merge {
+                    v(src, Use);
+                }
+                v(k, Use);
+                v(rn, Use);
+                v(rm, Use)
+            }
+            MInst::EvexMaskLoad { merge, k, rd, src, mem, .. } => {
+                v(rd, Def);
+                if *merge {
+                    v(src, Use);
+                }
+                v(k, Use);
+                amode(mem, &mut v)
+            }
+            MInst::EvexMaskStore { k, rs, mem, .. } => {
+                v(rs, Use);
+                v(k, Use);
+                amode(mem, &mut v)
             }
             MInst::VexBlendv256 { rd, rn, rm, mask, .. } | MInst::VexBlendv { rd, rn, rm, mask, .. } => {
                 v(rd, Def);
@@ -945,6 +1052,8 @@ impl MInst {
             | MInst::VexShiftImm256 { rd, rn, .. }
             | MInst::VexMovmsk256 { rd, rn, .. }
             | MInst::VAluPool { rd, rn, .. }
+            | MInst::VAluPoolV { rd, rn, .. }
+            | MInst::VexAluPool256 { rd, rn, .. }
             | MInst::VUn { rd, rn, .. }
             | MInst::VUnImm { rd, rn, .. }
             | MInst::VShiftImm { rd, rn, .. }
@@ -965,6 +1074,12 @@ impl MInst {
             MInst::AluMem { rd, rn, mem, .. } | MInst::VAluMem { rd, rn, mem, .. } => {
                 v(rd, Def);
                 v(rn, Use);
+                amode(mem, &mut v)
+            }
+            MInst::EvexTernMem { rd, ra, rb, mem, .. } => {
+                v(rd, Def);
+                v(ra, Use);
+                v(rb, Use);
                 amode(mem, &mut v)
             }
             MInst::Cmp { rn, rm, .. } | MInst::Test { rn, rm, .. } | MInst::Bt { rn, rm, .. } | MInst::FCmp { rn, rm, .. } | MInst::VTest { rn, rm, .. } => {
@@ -1078,6 +1193,16 @@ impl MInst {
                     v(&mut Reg::preg(p), Def)
                 }
             }
+            MInst::TailCallIndMem { mem, info } => {
+                amode(mem, &mut v);
+                let ci = infos[*info as usize];
+                for p in ci.uses.iter() {
+                    v(&mut Reg::preg(p), Use)
+                }
+                for p in ci.defs.iter() {
+                    v(&mut Reg::preg(p), Def)
+                }
+            }
             MInst::JumpTable { idx, .. } => v(idx, Use),
             MInst::LoadTable { rd, idx, .. } => {
                 v(rd, Def);
@@ -1122,10 +1247,15 @@ impl MInst {
                 | MInst::Sha256Rnds2 { .. }
                 | MInst::VAluMem { .. }
                 | MInst::VAluPool { .. }
+                | MInst::VAluPoolV { wide: false, .. }
                 | MInst::VShiftImm { .. }
                 | MInst::VInsr { .. }
                 | MInst::FNegAbs { .. }
                 | MInst::Fma { .. }
+                | MInst::EvexTern { .. }
+                | MInst::EvexTernMem { .. }
+                | MInst::EvexK { mode: KMode::Merge, .. }
+                | MInst::EvexMaskLoad { merge: true, .. }
         )
     }
 
@@ -1137,6 +1267,11 @@ impl MInst {
             MInst::VAlu { comm, .. } => *comm,
             // `cmov` inverts its condition when `rd` holds `rn`.
             MInst::Cmov { cc, .. } => !matches!(cc, Cc::FEq | Cc::FNe),
+            // `vpternlog` permutes its truth table (`tern_permute`) when
+            // `rd` holds another input. (`vpmadd52*` and `vpermt2*` read a
+            // different operand from their destination.)
+            MInst::EvexTern { op, .. } => is_ternlog(op),
+            MInst::EvexTernMem { .. } => true,
             _ => false,
         }
     }
@@ -1195,6 +1330,15 @@ impl MInst {
                 | MInst::FConst { .. }
                 | MInst::VConst { .. }
                 | MInst::VConst256 { .. }
+                | MInst::VConst512 { .. }
+                | MInst::Evex { .. }
+                | MInst::EvexTern { .. }
+                | MInst::EvexTernMem { .. }
+                | MInst::EvexCmpVec { .. }
+                | MInst::EvexToGpr { .. }
+                | MInst::EvexK { .. }
+                | MInst::EvexMaskLoad { .. }
+                | MInst::EvexMaskStore { .. }
                 | MInst::VConcat { .. }
                 | MInst::VHalfHi { .. }
                 | MInst::VexAlu256 { .. }
@@ -1218,5 +1362,59 @@ impl MInst {
                 | MInst::Crc32 { .. }
                 | MInst::Sha256Rnds2 { .. }
         )
+    }
+}
+
+/// `vpternlogd` or `vpternlogq`: a truth table of its three inputs, which
+/// [`tern_permute`] can take in any order.
+pub fn is_ternlog(op: &crate::evex::EvexOp) -> bool {
+    op.name == crate::evex::VPTERNLOGQ.name || op.name == crate::evex::VPTERNLOGD.name
+}
+
+/// The `vpternlog` immediate that computes `imm`'s function of the inputs
+/// `(a, b, c)` when they are given in the order `order` names (`order[k]` is
+/// the original index, 0 for `a`, of the new input `k`). Bit `a << 2 | b << 1
+/// | c` of an immediate is the result for those input bits; `a` is the input
+/// that `vpternlog` reads from its destination.
+pub fn tern_permute(imm: u8, order: [usize; 3]) -> u8 {
+    let mut out = 0u8;
+    for i in 0..8usize {
+        let new = [(i >> 2) & 1, (i >> 1) & 1, i & 1];
+        let mut old = [0usize; 3];
+        for k in 0..3 {
+            old[order[k]] = new[k];
+        }
+        let j = old[0] << 2 | old[1] << 1 | old[2];
+        out |= ((imm >> j) & 1) << i;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tern_tests {
+    use super::tern_permute;
+
+    /// The truth table `imm` of inputs `(a, b, c)` (bit `a << 2 | b << 1 | c`).
+    fn eval(imm: u8, a: usize, b: usize, c: usize) -> u8 {
+        (imm >> (a << 2 | b << 1 | c)) & 1
+    }
+
+    /// For every table and every order of the inputs, the permuted table
+    /// of the reordered inputs computes what the table did.
+    #[test]
+    fn tern_permute_computes_the_same_function_of_reordered_inputs() {
+        let orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+        for imm in 0..=255u8 {
+            for order in orders {
+                let p = tern_permute(imm, order);
+                for bits in 0..8usize {
+                    let old = [(bits >> 2) & 1, (bits >> 1) & 1, bits & 1];
+                    // New operand `k` is old operand `order[k]`.
+                    let new = [old[order[0]], old[order[1]], old[order[2]]];
+                    assert_eq!(eval(p, new[0], new[1], new[2]), eval(imm, old[0], old[1], old[2]), "{imm:#x} {order:?}");
+                }
+            }
+            assert_eq!(tern_permute(imm, [0, 1, 2]), imm);
+        }
     }
 }

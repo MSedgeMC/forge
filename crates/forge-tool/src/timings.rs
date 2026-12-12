@@ -95,7 +95,7 @@ fn note_state(kind: &str, detail: &str) {
                 s.detail = detail.to_string();
             }
         }
-        "llvm" | "fallback" => {
+        "llvm" | "fallback" | crate::wrapper::LLVM_RETRY => {
             s.backend = Some("llvm");
             s.detail = detail.to_string();
         }
@@ -754,6 +754,12 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             }
         };
         let key = if a.starts_with("--") { a.split_once('=').map_or(a.as_str(), |(k, _)| k) } else { a.as_str() };
+        // A flag takes no value: `--json=false` must not turn it on.
+        if let Some((flag, _)) = a.split_once('=')
+            && matches!(flag, "--release" | "-r" | "--json")
+        {
+            return Err(format!("{flag} does not take a value"));
+        }
         match key {
             "--" => {
                 o.cargo.extend(it.by_ref().cloned());
@@ -761,7 +767,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--release" | "-r" => o.release = true,
             "--html" => o.html = Some(value("--html")?),
             "--json" => o.json = true,
-            "--top" | "-n" => o.top = value("--top")?.parse().map_err(|_| "--top needs a number".to_string())?,
+            "--top" | "-n" => o.top = value(key)?.parse().map_err(|_| format!("{key} needs a number"))?,
             "--from-log" => o.from_log = Some(value("--from-log")?),
             "--save-log" => o.save_log = Some(value("--save-log")?),
             _ if o.toolchain.is_none() && o.cargo.is_empty() && a.len() > 1 && a.starts_with('+') => o.toolchain = Some(a.clone()),
@@ -805,7 +811,7 @@ fn timed_build(o: &Opts) -> Result<(String, i32), String> {
 
 pub fn cmd(args: &[String]) -> i32 {
     if args.iter().take_while(|a| *a != "--").any(|a| a == "-h" || a == "--help") {
-        eprintln!(
+        println!(
             "usage: forge timings [--release] [--html PATH] [--json] [--top N] [-- <cargo build args...>]\n\n\
              Builds with `forge build`, timing every rustc invocation: store hits and misses,\n\
              the Forge backend's phases, the C/C++ object cache, and the critical path.\n\
@@ -1007,6 +1013,25 @@ mod tests {
         assert_eq!((o.html.as_deref(), o.top), (Some("t.html"), 5));
         assert_eq!(o.cargo, a("-p foo --features x"));
         assert!(parse_opts(&a("--top")).is_err());
+        assert_eq!(parse_opts(&a("-n 3")).unwrap().top, 3);
+        assert_eq!(parse_opts(&a("--top x")), Err("--top needs a number".into()));
+        assert_eq!(parse_opts(&a("--top=x")), Err("--top needs a number".into()));
+        assert_eq!(parse_opts(&a("-n x")), Err("-n needs a number".into()));
+        assert_eq!(parse_opts(&a("--top")), Err("--top needs a value".into()));
+        assert_eq!(parse_opts(&a("-n")), Err("-n needs a value".into()));
+    }
+
+    /// A flag takes no value: an attached one is a usage error, not ignored.
+    #[test]
+    fn boolean_options_reject_attached_values() {
+        let a = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        for option in ["--release=false", "-r=false", "--json=false", "--json=1"] {
+            assert!(parse_opts(&a(option)).is_err(), "{option}");
+        }
+        assert_eq!(cmd(&a("--json=false")), 2);
+        // Options that take a value still accept one after `=`.
+        let o = parse_opts(&a("--top=5 --html=t.html")).unwrap();
+        assert_eq!((o.top, o.html.as_deref()), (5, Some("t.html")));
     }
 
     #[test]

@@ -163,8 +163,18 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
     if d.commute_float_nans {
         writeln!(out, "commute_float_nans")?;
     }
+    if d.whole_program {
+        writeln!(out, "whole_program")?;
+    }
     if let Some(p) = d.personality {
         writeln!(out, "personality @{}", d.funcs[p.index()].name)?;
+    }
+    if !d.home.is_empty() {
+        write!(out, "home")?;
+        for h in &d.home {
+            write!(out, " {h}")?;
+        }
+        writeln!(out)?;
     }
     if let Some(dbg) = &d.debug {
         let esc = |s: &str| escape_bytes(s.as_bytes());
@@ -200,7 +210,7 @@ fn write_decls(out: &mut String, d: &ModuleDecls, has_body: impl Fn(FuncId) -> b
             out.push_str(" = ");
             write_bytes(out, &dd.bytes);
             for r in &dd.relocs {
-                write!(out, " reloc {} @{}", r.offset, d.symbol_name(r.target))?;
+                write!(out, " reloc {} {}", r.offset, sym_name(Some(d), r.target))?;
                 if r.addend != 0 {
                     write!(out, "{:+}", r.addend)?;
                 }
@@ -365,6 +375,18 @@ pub fn write_function(out: &mut String, f: &Function, decls: Option<&ModuleDecls
 
 fn sym_name(decls: Option<&ModuleDecls>, s: Symbol) -> impl fmt::Display {
     fmt::from_fn(move |out| {
+        if let Some(d) = decls {
+            let name = d.symbol_name(s);
+            // Functions and data have separate name spaces, so one name can
+            // be both: say which is meant (a bare `@name` is the function).
+            let shared = match s {
+                Symbol::Func(_) => d.data_by_name(name).is_some(),
+                Symbol::Data(_) => d.func_by_name(name).is_some(),
+            };
+            if shared {
+                out.write_str(if matches!(s, Symbol::Func(_)) { "func " } else { "data " })?;
+            }
+        }
         out.write_char('@')?;
         match (decls, s) {
             (Some(d), _) => out.write_str(d.symbol_name(s)),
@@ -449,6 +471,7 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
         }
         InstData::VariadicStart => write!(out, "variadic_start"),
         InstData::StackAddr { slot, offset } => write!(out, "stack_addr {}{}", slot, off(offset as i64)),
+        InstData::Lifetime { kind, slot } => write!(out, "{} {}", kind.name(), slot),
         InstData::SymbolAddr { sym, offset } => write!(out, "symbol_addr {}{}", sym_name(decls, sym), off(offset as i64)),
         InstData::TlsAddr { data } => write!(out, "tls_addr {}", sym_name(decls, Symbol::Data(data))),
         InstData::Call { callee, args } => {
@@ -546,9 +569,6 @@ pub fn write_inst(out: &mut String, f: &Function, decls: Option<&ModuleDecls>, i
             write_bc(out, f, normal)?;
             out.push_str(if catch { ", catch " } else { ", unwind " });
             write_bc(out, f, unwind)
-        }
-        InstData::Lifetime { addr, start } => {
-            write!(out, "{} {}", if start { "lifetime_start" } else { "lifetime_end" }, r(addr))
         }
     }
 }

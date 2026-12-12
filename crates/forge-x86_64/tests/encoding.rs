@@ -1094,10 +1094,10 @@ fn cases() -> Vec<Case> {
     t.c(MInst::VUn { op: MOVDDUP, rd: x(11), rn: x(13) }, "movddup xmm11, xmm13");
     t.c(MInst::VExtrHiF64 { rd: x(0), rn: x(0) }, "unpckhpd xmm0, xmm0");
     t.c(MInst::VExtrHiF64 { rd: x(13), rn: x(13) }, "unpckhpd xmm13, xmm13");
-    t.c(MInst::VExtrHiF64 { rd: x(4), rn: x(0) }, "movhlps xmm4, xmm0");
-    t.c(MInst::VExtrHiF64 { rd: x(4), rn: x(13) }, "movhlps xmm4, xmm13");
-    t.c(MInst::VExtrHiF64 { rd: x(12), rn: x(0) }, "movhlps xmm12, xmm0");
-    t.c(MInst::VExtrHiF64 { rd: x(12), rn: x(13) }, "movhlps xmm12, xmm13");
+    t.c(MInst::VExtrHiF64 { rd: x(4), rn: x(0) }, "xorps xmm4, xmm4; movhlps xmm4, xmm0");
+    t.c(MInst::VExtrHiF64 { rd: x(4), rn: x(13) }, "xorps xmm4, xmm4; movhlps xmm4, xmm13");
+    t.c(MInst::VExtrHiF64 { rd: x(12), rn: x(0) }, "xorps xmm12, xmm12; movhlps xmm12, xmm0");
+    t.c(MInst::VExtrHiF64 { rd: x(12), rn: x(13) }, "xorps xmm12, xmm12; movhlps xmm12, xmm13");
     let vuni: &[(SseOp, &str)] = &[
         (PSHUFD, "pshufd"),
         (PSHUFLW, "pshuflw"),
@@ -1712,6 +1712,12 @@ fn cases() -> Vec<Case> {
     t.c(double(true, Q, r9, r9, rdi, None), "shld r9, rdi, cl");
     t.c(double(false, Q, rcx, rax, rdi, None), "mov r11, rax; shrd r11, rdi, cl; mov rcx, r11");
     t.c(double(true, Q, rsi, rdx, rsi, None), "mov r11, rdx; shld r11, rsi, cl; mov rsi, r11");
+    // 16-bit forms carry the 0x66 operand-size prefix, in both the immediate
+    // and the cl forms and through the conflict scratch.
+    t.c(double(true, W, rax, rcx, rdx, Some(5)), "mov eax, ecx; shld ax, dx, 5");
+    t.c(double(false, W, r8, r9, r10, Some(7)), "mov r8d, r9d; shrd r8w, r10w, 7");
+    t.c(double(true, W, r12, r12, r13, None), "shld r12w, r13w, cl");
+    t.c(double(false, W, rcx, rax, rdi, None), "mov r11d, eax; shrd r11w, di, cl; mov rcx, r11");
 
     alt_cases(&mut t);
     t.0
@@ -2743,6 +2749,11 @@ fn avx_ymm_and_vex128_reencoding_match_clang() {
     push(MInst::VexAluImm256 { op: sse::VPBLENDD, rd: x(8), rn: x(9), rm: x(10), imm: 0x55 }, true, true, "vpblendd ymm8, ymm9, ymm10, 0x55");
     push(MInst::VexAluImm256 { op: sse::VPERM2I128, rd: x(8), rn: x(9), rm: x(10), imm: 0x31 }, true, true, "vperm2i128 ymm8, ymm9, ymm10, 0x31");
     push(MInst::VexAluImm256 { op: sse::MPSADBW, rd: x(1), rn: x(2), rm: x(3), imm: 0x15 }, true, true, "vmpsadbw ymm1, ymm2, ymm3, 0x15");
+    // VPCLMULQDQ (`VEX.256.66.0F3A.WIG 44 /r ib`): every qword selector, low and extended registers.
+    push(MInst::VexAluImm256 { op: sse::PCLMULQDQ, rd: x(1), rn: x(2), rm: x(3), imm: 0x00 }, true, true, "vpclmulqdq ymm1, ymm2, ymm3, 0x00");
+    push(MInst::VexAluImm256 { op: sse::PCLMULQDQ, rd: x(8), rn: x(9), rm: x(10), imm: 0x01 }, true, true, "vpclmulqdq ymm8, ymm9, ymm10, 0x01");
+    push(MInst::VexAluImm256 { op: sse::PCLMULQDQ, rd: x(0), rn: x(14), rm: x(7), imm: 0x10 }, true, true, "vpclmulqdq ymm0, ymm14, ymm7, 0x10");
+    push(MInst::VexAluImm256 { op: sse::PCLMULQDQ, rd: x(13), rn: x(4), rm: x(12), imm: 0x11 }, true, true, "vpclmulqdq ymm13, ymm4, ymm12, 0x11");
     push(MInst::VexAluImm256 { op: sse::VINSERTI128, rd: x(8), rn: x(9), rm: x(10), imm: 0 }, true, true, "vinserti128 ymm8, ymm9, xmm10, 0");
     push(MInst::VexAluImm256 { op: sse::VINSERTI128, rd: x(8), rn: x(9), rm: x(10), imm: 1 }, true, true, "vinserti128 ymm8, ymm9, xmm10, 1");
     push(MInst::VexUn256 { op: sse::SQRTPS, rd: x(8), rn: x(9) }, false, true, "vsqrtps ymm8, ymm9");

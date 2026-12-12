@@ -268,6 +268,18 @@ impl<'a> FunctionBuilder<'a> {
                 insts.insert(1, wide);
                 self.func.first_result(wide)
             }
+            Type::V512 => {
+                let lo = self.func.make_inst(InstData::Vconst { bits: [0, 0] }, &[Type::V128]);
+                let lo_val = self.func.first_result(lo);
+                let half = self.func.make_inst(InstData::VConcat { args: [lo_val, lo_val] }, &[Type::V256]);
+                let half_val = self.func.first_result(half);
+                let full = self.func.make_inst(InstData::VConcat { args: [half_val, half_val] }, &[Type::V512]);
+                let insts = &mut self.func.blocks[b.index()].insts;
+                insts.insert(0, lo);
+                insts.insert(1, half);
+                insts.insert(2, full);
+                self.func.first_result(full)
+            }
             Type::V128 => {
                 let inst = self.func.make_inst(InstData::Vconst { bits: [0, 0] }, &[ty]);
                 self.func.blocks[b.index()].insts.insert(0, inst);
@@ -448,16 +460,20 @@ impl<'a> FunctionBuilder<'a> {
     }
     /// Sign bit of every lane, lane 0 in bit 0, as an `i32`.
     pub fn vbitmask(&mut self, shape: VecShape, v: Value) -> Value {
-        self.ins1(InstData::VBitmask { shape, arg: v }, Type::I32)
+        self.ins1(InstData::VBitmask { shape, arg: v }, shape.bitmask_ty())
     }
     pub fn vreduce(&mut self, op: BinaryOp, shape: VecShape, v: Value) -> Value {
         self.ins1(InstData::VReduce { op, shape, arg: v }, shape.lane_ty())
     }
+    /// Two `v128` halves into a `v256`, or two `v256` halves into a `v512`.
     pub fn vconcat(&mut self, lo: Value, hi: Value) -> Value {
-        self.ins1(InstData::VConcat { args: [lo, hi] }, Type::V256)
+        let ty = self.func.value_type(lo).double_vector().expect("vconcat operands must be v128 or v256");
+        self.ins1(InstData::VConcat { args: [lo, hi] }, ty)
     }
+    /// One `v128` half of a `v256`, or one `v256` half of a `v512`.
     pub fn vhalf(&mut self, hi: bool, v: Value) -> Value {
-        self.ins1(InstData::VHalf { hi, arg: v }, Type::V128)
+        let ty = self.func.value_type(v).half_vector().expect("vhalf operand must be v256 or v512");
+        self.ins1(InstData::VHalf { hi, arg: v }, ty)
     }
     /// Converts an integer to `ty` by sign/zero extension or truncation.
     pub fn int_cast(&mut self, v: Value, ty: Type, signed: bool) -> Value {
@@ -520,15 +536,9 @@ impl<'a> FunctionBuilder<'a> {
     pub fn fence(&mut self, order: AtomicOrdering) {
         self.ins(InstData::Fence { order }, &[]);
     }
-
-    /// Opens the lifetime of the stack object `addr` points into.
-    pub fn lifetime_start(&mut self, addr: Value) {
-        self.ins(InstData::Lifetime { addr, start: true }, &[]);
-    }
-
-    /// Closes the lifetime of the stack object `addr` points into.
-    pub fn lifetime_end(&mut self, addr: Value) {
-        self.ins(InstData::Lifetime { addr, start: false }, &[]);
+    /// A [`InstData::Lifetime`] marker of `slot`.
+    pub fn lifetime(&mut self, kind: LifetimeKind, slot: StackSlot) {
+        self.ins(InstData::Lifetime { kind, slot }, &[]);
     }
 
     // ---------------------------------------------------------- terminators

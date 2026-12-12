@@ -12,11 +12,15 @@
 //! Inside a user namespace (bubblewrap, Flatpak, toolbox, rootless
 //! containers) there is no private group: `/etc/passwd` and `/etc/group` may
 //! be the sandbox's own, listing only this user, while the group id is a
-//! shared group outside. Every owner the namespace does not map shows as
-//! `overflowuid`, root included. Directories above this user's home
-//! directory may be owned by it: whoever owns one of those controls the home
-//! directory, and everything this user runs from it, already. Anything else
-//! owned by `overflowuid` could be another user's.
+//! shared group outside. Nor need the group numbered 0 be root's there:
+//! `unshare -Ur` maps it from this user's own group, and `gid_map` only says
+//! which group of the parent namespace it is, never which of the host's. So
+//! on Linux no group may write, root's included, unless `/proc/self/gid_map`
+//! reads as the initial user namespace's identity map. Every owner the
+//! namespace does not map shows as `overflowuid`, root included. Directories
+//! above this user's home directory may be owned by it: whoever owns one of
+//! those controls the home directory, and everything this user runs from
+//! it, already. Anything else owned by `overflowuid` could be another user's.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -26,6 +30,7 @@ use std::sync::OnceLock;
 pub(crate) struct Writers {
     pub(crate) euid: u32,
     /// Groups no other user is in: root's, and this user's private group.
+    /// None in a Linux user namespace (see the module's documentation).
     pub(crate) groups: Vec<u32>,
     pub(crate) unmapped: Option<Unmapped>,
 }
@@ -132,7 +137,10 @@ mod linux {
     }
 
     pub(super) fn writers(euid: u32) -> Writers {
-        let mut writers = Writers::strict(euid);
+        // Read first: every return below, the early ones included, must
+        // trust no group outside the initial user namespace.
+        let gid_map = fs::read_to_string("/proc/self/gid_map").ok();
+        let mut writers = strict_in(euid, gid_map.as_deref());
         // Without the file glibc reads the files; a file it cannot read here
         // may name any source.
         let nsswitch = match fs::read_to_string("/etc/nsswitch.conf") {
@@ -156,7 +164,6 @@ mod linux {
             return writers;
         };
         let uid_map = fs::read_to_string("/proc/self/uid_map").ok();
-        let gid_map = fs::read_to_string("/proc/self/gid_map").ok();
         // In a user namespace the account files may be the sandbox's own
         // while the group is shared outside it: no private group there.
         if identity(uid_map.as_deref()) && identity(gid_map.as_deref()) {
@@ -415,6 +422,22 @@ mod linux {
         map.and_then(id_ranges).is_some_and(|ranges| ranges == [[0, 0, u64::from(u32::MAX)]])
     }
 
+    /// [`Writers::strict`] in the user namespace whose `gid_map` is
+    /// `gid_map`: root's group may write only in the initial namespace, the
+    /// one whose map is the identity. In any other the id numbered 0 is the
+    /// group the map takes from the parent namespace: this user's own group
+    /// under `unshare -Ur` (`0 1000 1`), and the parent's id 0, no longer
+    /// root's, under `unshare -Ur unshare -Ur` (`0 0 1`) or Podman's
+    /// `keep-id` (`1001 0 1`). Other users may be in that group. So no group
+    /// may write there, nor when the map cannot be read.
+    pub(super) fn strict_in(euid: u32, gid_map: Option<&str>) -> Writers {
+        let mut writers = Writers::strict(euid);
+        if !identity(gid_map) {
+            writers.groups.clear();
+        }
+        writers
+    }
+
     /// [`Unmapped`] in a user namespace (`uid_map` is not the identity) that
     /// maps no one to `overflowuid`, for the home directory spelled
     /// `homes`. `None` outside of one, or if anything is unclear.
@@ -660,6 +683,115 @@ mod tests {
             assert!(!identity(Some(map)), "{map:?}");
         }
         assert!(!identity(None));
+    }
+
+    #[test]
+    fn only_the_initial_user_namespace_trusts_root_s_group() {
+        // The initial user namespace maps every id to itself.
+        assert_eq!(strict_in(1000, Some("         0          0 4294967295\n")).groups, [0]);
+        // `unshare -Ur`; `unshare -Ur unshare -Ur`, whose id 0 is the first
+        // namespace's, this user's group again; Podman's `keep-id`; a range
+        // that starts at the parent's id 0; a rootless container; a map cut
+        // short; one that is not a map; and none.
+        for map in [
+            Some("         0       1000          1\n"),
+            Some("         0          0          1\n"),
+            Some("      1001          0          1\n"),
+            Some("0 0 65536\n"),
+            Some("0 1000 1\n1 100000 65536\n"),
+            Some("0 0 4294967294\n"),
+            Some("0 0\n"),
+            Some(""),
+            None,
+        ] {
+            let writers = strict_in(1000, map);
+            assert!(writers.groups.is_empty() && !writers.group(0), "{map:?}");
+            assert!(writers.others_can_write(0o775, 0) && writers.others_can_write(0o664, 0), "{map:?}");
+        }
+    }
+
+    /// Set to the `nsswitch.conf` to bind-mount over `/etc/nsswitch.conf`
+    /// in the namespace, if any; [`in_a_user_namespace`] sets it.
+    const NSSWITCH: &str = "FORGE_TRUST_TEST_NSSWITCH";
+    /// Set to the `gid_map` the test expects in the namespace, whitespace
+    /// collapsed; [`in_a_user_namespace`] sets it.
+    const GID_MAP: &str = "FORGE_TRUST_TEST_GID_MAP";
+
+    /// Runs the test `name` of this binary again in the user namespace that
+    /// `unshare` (a command line ending in `--`) makes, with `gid_map`
+    /// expected there, and `nsswitch` (if any) bind-mounted over
+    /// `/etc/nsswitch.conf`. Skipped (with a note) where this machine makes
+    /// no such namespace, as in a container that forbids nested ones.
+    fn in_a_user_namespace(name: &str, unshare: &[&str], gid_map: &str, nsswitch: Option<&str>) {
+        use std::process::{Command, Stdio};
+        let made = Command::new(unshare[0]).args(&unshare[1..]).arg("true").stdout(Stdio::null()).stderr(Stdio::null()).status();
+        if !made.is_ok_and(|s| s.success()) {
+            return eprintln!("skipped: `{}` cannot make a user namespace here", unshare.join(" "));
+        }
+        let dir = crate::private_tmp::PrivateDir::new("trust-nsswitch").unwrap();
+        let mut child = Command::new(unshare[0]);
+        child.args(&unshare[1..]).arg(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture", "--test-threads=1"]);
+        child.env(GID_MAP, gid_map).env_remove(NSSWITCH);
+        if let Some(text) = nsswitch {
+            let fake = dir.path().join("nsswitch.conf");
+            std::fs::write(&fake, text).unwrap();
+            child.env(NSSWITCH, &fake);
+        }
+        let out = child.output().unwrap();
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        for note in stderr.lines().filter(|line| line.starts_with("skipped:")) {
+            eprintln!("in `{}`: {note}", unshare.join(" "));
+        }
+        // A filter that matched no test passes too: make sure it ran.
+        assert!(out.status.success() && stdout.contains("1 passed"), "in `{}`: {stdout}{stderr}", unshare.join(" "));
+    }
+
+    /// In the namespace [`in_a_user_namespace`] made: the map is the one
+    /// expected, and no group may write, whatever `nsswitch.conf` names.
+    fn no_group_writes_in_this_namespace() {
+        let gid_map = std::fs::read_to_string("/proc/self/gid_map").unwrap();
+        let collapsed = gid_map.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(collapsed, std::env::var(GID_MAP).unwrap(), "{gid_map:?}");
+        if let Some(fake) = std::env::var_os(NSSWITCH) {
+            let source = std::ffi::CString::new(fake.into_encoded_bytes()).unwrap();
+            let target = c"/etc/nsswitch.conf";
+            // SAFETY: both are NUL-terminated paths that outlive the call; a
+            // bind mount takes no file system type or data.
+            let mounted = unsafe { libc::mount(source.as_ptr(), target.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) };
+            if mounted == 0 {
+                // The early return for a source Forge does not read.
+                let names = std::fs::read_to_string("/etc/nsswitch.conf").unwrap();
+                assert_eq!(sources(Some(&names), "group"), None, "{names:?}");
+            } else {
+                eprintln!("skipped: cannot bind-mount over /etc/nsswitch.conf: {}", std::io::Error::last_os_error());
+            }
+        }
+        let writers = Writers::current();
+        assert!(writers.groups.is_empty() && !writers.group(0), "{gid_map:?}: {writers:?}");
+    }
+
+    /// `unshare -Ur` maps the id numbered 0 from this user's group, and
+    /// `unshare -Ur unshare -Ur` (`0 0 1`) from the first namespace's 0,
+    /// this user's group again: neither is root's, and neither may write.
+    /// With `unshare -m`, an `nsswitch.conf` that names SSSD takes the early
+    /// return, which trusts no group either.
+    #[test]
+    fn a_user_namespace_trusts_no_group_not_even_the_one_numbered_zero() {
+        const NAME: &str = "trust::tests::a_user_namespace_trusts_no_group_not_even_the_one_numbered_zero";
+        if std::env::var_os(GID_MAP).is_some() {
+            return no_group_writes_in_this_namespace();
+        }
+        // SAFETY: `getegid` has no preconditions and cannot fail.
+        let first = format!("0 {} 1", unsafe { libc::getegid() });
+        let sss = Some("passwd: files sss\ngroup: files sss\n");
+        for (unshare, gid_map, nsswitch) in [
+            (&["unshare", "-Ur", "--"][..], first.as_str(), None),
+            (&["unshare", "-Ur", "--", "unshare", "-Ur", "--"][..], "0 0 1", None),
+            (&["unshare", "-Ur", "-m", "--"][..], first.as_str(), sss),
+            (&["unshare", "-Ur", "--", "unshare", "-Ur", "-m", "--"][..], "0 0 1", sss),
+        ] {
+            in_a_user_namespace(NAME, unshare, gid_map, nsswitch);
+        }
     }
 
     #[test]

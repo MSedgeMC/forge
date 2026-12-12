@@ -4,7 +4,7 @@
 use forge_ir::{AbiParam, ArgExt, Block, IntCC, MemFlags, Signature, Symbol as IrSym, Type, Value, VecShape};
 use rustc_abi::{BackendRepr, CanonAbi, ExternAbi, FieldIdx, Float, Primitive, Reg, RegKind, Scalar, Size};
 use rustc_index::IndexVec;
-use rustc_middle::mir::{self, BasicBlock, Local, Operand, Place, RETURN_PLACE};
+use rustc_middle::mir::{self, BasicBlock, Local, Operand, Place, RETURN_PLACE, StatementKind};
 use rustc_middle::ty::layout::{FnAbiOf, HasTypingEnv, TyAndLayout};
 use rustc_index::Idx;
 use rustc_middle::ty::{self, Instance, InstanceKind, ShimKind, Ty, TyCtxt};
@@ -33,6 +33,7 @@ fn reg_type(reg: Reg) -> Type {
         (RegKind::Float, 8) | (RegKind::Vector { .. }, 8) => Type::F64,
         (RegKind::Float, 16) | (RegKind::Vector { .. }, 16) => Type::V128,
         (RegKind::Float, 32) | (RegKind::Vector { .. }, 32) => Type::V256,
+        (RegKind::Float, 64) | (RegKind::Vector { .. }, 64) => Type::V512,
         _ => panic!("rustc_codegen_forge: unsupported ABI register {reg:?}"),
     }
 }
@@ -178,6 +179,9 @@ fn direct_simd_plan_for_shape(
         8 => return Some(DirectSimdPlan::Direct(Type::F64)),
         16 => return Some(DirectSimdPlan::Direct(Type::V128)),
         32 if matches!(arch, Arch::X86_64) => return Some(DirectSimdPlan::Direct(Type::V256)),
+        // `__m512` in `zmm` (SysV) or by reference (Win64), which the
+        // backend decides; a function without `avx512f` is its error.
+        64 if matches!(arch, Arch::X86_64) => return Some(DirectSimdPlan::Direct(Type::V512)),
         n if n >= 8 => return None,
         _ => {}
     }
@@ -811,6 +815,89 @@ pub(crate) fn has_pointer_varargs(tcx: TyCtxt<'_>) -> bool {
         || tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32
 }
 
+/// How the target's `VaList` reaches the anonymous arguments of a
+/// C-variadic definition.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(crate) enum VaListKind {
+    /// A pointer that walks the caller's argument slots.
+    Pointer,
+    /// The System V x86-64 `__va_list_tag`: two register save area offsets,
+    /// the stack argument pointer and the register save area pointer.
+    SysV64,
+}
+
+/// `None`: Forge cannot define C-variadic functions for the target yet.
+pub(crate) fn va_list_kind(tcx: TyCtxt<'_>) -> Option<VaListKind> {
+    if has_pointer_varargs(tcx) {
+        Some(VaListKind::Pointer)
+    } else if tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 && tcx.data_layout.pointer_size().bytes() == 8 {
+        Some(VaListKind::SysV64)
+    } else {
+        None
+    }
+}
+
+/// Size of the System V x86-64 `__va_list_tag`.
+const SYSV64_VA_LIST_SIZE: u64 = 24;
+/// End of the integer part of the System V x86-64 register save area
+/// (`rdi`..`r9`), and of the whole area (then `xmm0`..`xmm7`).
+const SYSV64_GP_END: i64 = 48;
+const SYSV64_FP_END: i64 = 176;
+
+/// `va_arg` on a System V x86-64 `__va_list_tag` (AMD64 ABI 3.5.7):
+/// returns the address of the next argument, of `layout`, and steps `list`
+/// past it. Every `VaArgSafe` type is one scalar: an integer or pointer in
+/// one or two general-purpose registers, or a float in one vector register.
+pub(crate) fn sysv64_va_arg<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, list: Value, layout: TyAndLayout<'tcx>, span: rustc_span::Span) -> Value {
+    let BackendRepr::Scalar(scalar) = layout.backend_repr else {
+        fx.tcx.dcx().span_fatal(span, format!("rustc_codegen_forge: `va_arg` of non-scalar type `{}` is not supported", layout.ty));
+    };
+    let size = layout.size.bytes();
+    // The offset field to step, its distance from one register to the
+    // next, and the end of that part of the register save area.
+    let (field, step, end) = match scalar.primitive() {
+        rustc_abi::Primitive::Float(_) => (4, size.next_multiple_of(16) as i64, SYSV64_FP_END),
+        rustc_abi::Primitive::Int(..) | rustc_abi::Primitive::Pointer(_) => (0, size.next_multiple_of(8) as i64, SYSV64_GP_END),
+    };
+    let ptr = fx.ptr_ty();
+    let flags = MemFlags::default();
+    let in_reg = fx.bcx.create_block();
+    let in_mem = fx.bcx.create_block();
+    let done = fx.bcx.create_block();
+    let addr = fx.bcx.append_block_param(done, ptr);
+
+    let offset = fx.bcx.load(Type::I32, flags, list, field);
+    let fits = fx.bcx.icmp_imm(IntCC::Ule, offset, end - step);
+    fx.bcx.brif(fits, in_reg, &[], in_mem, &[]);
+    fx.bcx.seal_block(in_reg);
+    fx.bcx.seal_block(in_mem);
+
+    fx.bcx.switch_to_block(in_reg);
+    let save_area = fx.bcx.load(ptr, flags, list, 16);
+    let wide = fx.bcx.int_cast(offset, ptr, false);
+    let reg_addr = fx.bcx.iadd(save_area, wide);
+    let next = fx.bcx.iadd_imm(offset, step);
+    fx.bcx.store(flags, next, list, field);
+    fx.bcx.jump(done, &[reg_addr]);
+
+    // A stack argument takes whole eightbytes; one aligned to more than
+    // eight bytes (`i128`, `f128`) starts at a multiple of its alignment.
+    fx.bcx.switch_to_block(in_mem);
+    let mut mem_addr = fx.bcx.load(ptr, flags, list, 8);
+    let align = layout.align.bytes() as i64;
+    if align > 8 {
+        let rounded = fx.bcx.iadd_imm(mem_addr, align - 1);
+        mem_addr = fx.bcx.band_imm(rounded, -align);
+    }
+    let after = fx.bcx.iadd_imm(mem_addr, size.next_multiple_of(8) as i64);
+    fx.bcx.store(flags, after, list, 8);
+    fx.bcx.jump(done, &[mem_addr]);
+
+    fx.bcx.seal_block(done);
+    fx.bcx.switch_to_block(done);
+    addr
+}
+
 pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_block: Block, locals: IndexVec<Local, LocalInfo<'tcx>>) {
     let block_params: SmallVec<[Value; 8]> = SmallVec::from_slice(fx.bcx.func.block_params(start_block));
     let mut params = block_params.as_slice();
@@ -822,19 +909,48 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
     };
     assert_eq!(fx.local_map.push(ret_place), RETURN_PLACE);
 
-    if fx.fn_abi.c_variadic && !has_pointer_varargs(fx.tcx) {
-        fx.tcx.dcx().span_fatal(fx.mir.span, "defining C-variadic functions is not supported by rustc_codegen_forge");
-    }
-
     let fn_abi = fx.fn_abi;
+    let va_list = fn_abi.c_variadic.then(|| {
+        let Some(kind) = va_list_kind(fx.tcx) else {
+            fx.tcx.dcx().span_fatal(
+                fx.mir.span,
+                format!(
+                    "defining C-variadic functions is not supported by rustc_codegen_forge for `{}`",
+                    fx.tcx.sess.target.llvm_target
+                ),
+            );
+        };
+        // `VaList` has the layout of the target's C ABI: the arguments of
+        // another calling convention (`win64` off Windows, `sysv64` on it)
+        // do not fit it.
+        if fx.bcx.func.sig.call_conv != forge_ir::CallConv::Default {
+            fx.tcx.dcx().span_fatal(
+                fx.mir.span,
+                format!("defining C-variadic functions with the {:?} ABI is not supported by rustc_codegen_forge", fn_abi.conv),
+            );
+        }
+        kind
+    });
+
     let mut arg_abis = fn_abi.args.iter();
     for local in fx.mir.args_iter() {
         let info = locals[local];
         let place = if fn_abi.c_variadic && local.index() == fn_abi.args.len() + 1 {
             let layout = info.layout;
             let slot = fx.create_stack_slot(layout.size.bytes() as u32, layout.align.bytes() as u32);
-            let first = fx.bcx.variadic_start();
-            slot.store(fx, first, MemFlags::default());
+            let start = fx.bcx.variadic_start();
+            match va_list.unwrap() {
+                // The address of the first anonymous argument.
+                VaListKind::Pointer => slot.store(fx, start, MemFlags::default()),
+                // The address of the `__va_list_tag` the backend built.
+                VaListKind::SysV64 => {
+                    assert_eq!(layout.size.bytes(), SYSV64_VA_LIST_SIZE, "unexpected System V `VaList` layout");
+                    for offset in [0, 8, 16] {
+                        let word = fx.bcx.load(Type::I64, MemFlags::default(), start, offset);
+                        slot.offset_i64(fx, i64::from(offset)).store(fx, word, MemFlags::default());
+                    }
+                }
+            }
             CPlace::for_ptr(slot, layout)
         } else if Some(local) == fx.mir.spread_arg {
             let ty::Tuple(tys) = info.layout.ty.kind() else { bug(format_args!("spread arg isn't a tuple")) };
@@ -879,10 +995,43 @@ pub(crate) fn codegen_fn_prelude<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, start_
     }
     assert!(params.is_empty(), "param left behind");
 
+    // A local that MIR allocates with `StorageLive` and frees with
+    // `StorageDead` gets lifetime markers on the slot made for it alone,
+    // when that slot is not small.
+    let scoped = scoped_locals(fx);
     for local in fx.mir.vars_and_temps_iter() {
+        let first_slot = fx.bcx.func.slots.len();
         let place = make_local_place(fx, local, locals[local]);
         assert_eq!(fx.local_map.push(place), local);
+        if scoped.as_ref().is_some_and(|s| s.contains(local))
+            && fx.bcx.func.slots.len() == first_slot + 1
+            && fx.bcx.func.slots[first_slot].size >= forge_ir::SCOPED_SLOT_MIN_BYTES
+        {
+            fx.storage_slots.ensure_contains_elem(local, || None);
+            fx.storage_slots[local] = Some(forge_ir::StackSlot::new(first_slot));
+        }
     }
+}
+
+/// The locals with a `StorageLive` statement, when optimizing (debug
+/// builds keep one slot per local, as LLVM does) and unless
+/// `FORGE_NO_LIFETIMES=1`.
+fn scoped_locals(fx: &FunctionCx<'_, '_, '_>) -> Option<rustc_index::bit_set::DenseBitSet<Local>> {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if fx.tcx.sess.opts.optimize == rustc_session::config::OptLevel::No
+        || *OFF.get_or_init(|| crate::env_flag("FORGE_NO_LIFETIMES"))
+    {
+        return None;
+    }
+    let mut scoped = rustc_index::bit_set::DenseBitSet::new_empty(fx.mir.local_decls.len());
+    for bb in fx.mir.basic_blocks.iter() {
+        for stmt in &bb.statements {
+            if let StatementKind::StorageLive(local) = stmt.kind {
+                scoped.insert(local);
+            }
+        }
+    }
+    Some(scoped)
 }
 
 // ----------------------------------------------------- casts across the ABI
@@ -1236,7 +1385,8 @@ pub(crate) fn codegen_terminator_call<'tcx>(
     codegen_call(fx, source_info, func, args, destination, CallExit::Jump(target))
 }
 
-/// `become func(args)`: the callee returns for this function.
+/// `become func(args)`: the callee returns for this function. On wasm32 it
+/// is a tail call the backend guarantees ([`emit_guaranteed_tail_call`]).
 pub(crate) fn codegen_tail_call<'tcx>(
     fx: &mut FunctionCx<'_, '_, 'tcx>,
     source_info: mir::SourceInfo,
@@ -1244,6 +1394,104 @@ pub(crate) fn codegen_tail_call<'tcx>(
     args: &[Spanned<Operand<'tcx>>],
 ) {
     codegen_call(fx, source_info, func, args, Place::return_place(), CallExit::Return)
+}
+
+/// A call's argument, before the ABI splits it.
+struct CallArg<'tcx> {
+    value: CValue<'tcx>,
+    is_owned: bool,
+}
+
+/// `become` on wasm32, where `return_call` frees the caller's frame before
+/// the callee runs:
+///
+/// ```text
+/// p = call @__forge_wasm_musttail(callee)
+/// results = call_indirect sig, p(args)
+/// return results
+/// ```
+/// The marker returns the address it is given, so the call cannot be
+/// inlined, given another signature or taken for another call, and
+/// `forge-wasm` lowers the pair to `return_call callee`
+/// (`return_call_indirect` for a function pointer or a method), or refuses
+/// the function when the call is no longer in tail position.
+///
+/// rustc gives the callee the caller's signature, so each argument has the
+/// caller's own incoming parameter to go in:
+///
+/// * the return pointer is the caller's;
+/// * an argument passed by reference would point into the frame that is
+///   about to go, so it is copied to a temporary, then (all arguments
+///   read) into the memory the caller's own parameter points to, which
+///   the caller's caller owns, and that pointer is passed. This is what
+///   rustc does for LLVM.
+fn emit_guaranteed_tail_call<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    span: rustc_span::Span,
+    target: CallTarget,
+    first_arg_override: Option<Value>,
+    fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
+    call_args: SmallVec<[CallArg<'tcx>; 4]>,
+) {
+    let unsupported = |fx: &FunctionCx<'_, '_, 'tcx>, what: &str| -> ! {
+        fx.tcx.dcx().span_fatal(span, format!("rustc_codegen_forge: an explicit tail call {what} is not supported on wasm32"))
+    };
+    let caller = fx.fn_abi;
+    if fn_abi.c_variadic || caller.c_variadic {
+        unsupported(fx, "of or from a C-variadic function");
+    }
+    let indirect = |mode: &PassMode| matches!(mode, PassMode::Indirect { .. });
+    if !returns_like_caller(fx, fn_abi) || fn_abi.args.len() != caller.args.len() {
+        unsupported(fx, "with another signature than its caller's");
+    }
+    let entry = fx.bcx.func.entry_block().expect("a function being lowered has an entry block");
+    let incoming: SmallVec<[Value; 8]> = SmallVec::from_slice(fx.bcx.func.block_params(entry));
+    let mut next = 0;
+    let mut vals: SmallVec<[Value; 8]> = SmallVec::new();
+    if indirect(&fn_abi.ret.mode) {
+        vals.push(incoming[0]);
+        next = 1;
+    }
+    // Every argument is read before any of the caller's parameters is
+    // written: `become f(b, a)` swaps them.
+    let mut by_ref: SmallVec<[(CPlace<'tcx>, Value); 2]> = SmallVec::new();
+    for (i, a) in call_args.into_iter().enumerate() {
+        let arg_abi = &fn_abi.args[i];
+        let mine = &caller.args[i];
+        let at = next;
+        next += arg_abi_param_count(fx.tcx, mine);
+        if i == 0 && let Some(receiver) = first_arg_override {
+            vals.push(receiver);
+        } else if arg_abi.layout.is_unsized() {
+            unsupported(fx, "with an unsized argument");
+        } else if indirect(&arg_abi.mode) {
+            if !indirect(&mine.mode) || mine.layout.is_unsized() || mine.layout.size != arg_abi.layout.size {
+                unsupported(fx, "with another signature than its caller's");
+            }
+            let tmp = CPlace::new_stack_slot(fx, arg_abi.layout);
+            tmp.write_cvalue(fx, a.value);
+            by_ref.push((tmp, incoming[at]));
+            vals.push(incoming[at]);
+        } else {
+            vals.extend(adjust_arg_for_abi(fx, a.value, arg_abi, a.is_owned));
+        }
+    }
+    for (tmp, dst) in by_ref {
+        let v = tmp.to_cvalue(fx);
+        CPlace::for_ptr(Pointer::new(dst), v.layout()).write_cvalue(fx, v);
+    }
+    let callee = match target {
+        CallTarget::Direct(id) => fx.symbol_addr(IrSym::Func(id)),
+        CallTarget::Indirect(v) => v,
+    };
+    let ptr = fx.ptr_ty();
+    let marker = fx.mcx.lib_func(forge_ir::wasm_intrinsic::MUSTTAIL, &[ptr], &[ptr]);
+    let marked = fx.bcx.call(marker, &[callee], &[ptr]);
+    let marked = fx.bcx.func.first_result(marked);
+    let sig = fx.bcx.func.import_signature(sig_from_fn_abi(fx.tcx, fn_abi));
+    let call = fx.bcx.call_indirect(sig, marked, &vals);
+    let results: SmallVec<[Value; 4]> = fx.bcx.func.inst_results(call).collect();
+    fx.bcx.ret(&results);
 }
 
 fn codegen_call<'tcx>(
@@ -1316,10 +1564,6 @@ fn codegen_call<'tcx>(
     }
 
     // Untuple the "rust-call" argument pack.
-    struct CallArg<'tcx> {
-        value: CValue<'tcx>,
-        is_owned: bool,
-    }
     let mut call_args: SmallVec<[CallArg<'tcx>; 4]> = if fn_sig.abi() == ExternAbi::RustCall {
         let (self_arg, pack) = match args {
             [pack] => (None, pack),
@@ -1360,6 +1604,16 @@ fn codegen_call<'tcx>(
         }
     };
 
+    // wasm32: a call followed by a return keeps the caller's frame unless
+    // the backend is told to make it a tail call, so `become` is marked for
+    // `forge-wasm` to guarantee, or refused.
+    if let CallExit::Return = exit
+        && fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32
+    {
+        emit_guaranteed_tail_call(fx, source_info.span, call_target, first_arg_override, fn_abi, call_args);
+        return;
+    }
+
     let call = |fx: &mut FunctionCx<'_, '_, 'tcx>, ret_ptr: Option<Value>| {
         let mut vals: SmallVec<[Value; 8]> = ret_ptr.into_iter().collect();
         vals.extend(first_arg_override);
@@ -1368,8 +1622,12 @@ fn codegen_call<'tcx>(
             let arg_abi = call_arg_abi(fx.tcx, fn_abi.c_variadic, &fn_abi.args[i]);
             vals.extend(adjust_arg_for_abi(fx, a.value, &arg_abi, a.is_owned));
         }
-        if fn_abi.c_variadic && fn_abi.conv != CanonAbi::C {
-            fx.tcx.dcx().span_fatal(source_info.span, "variadic call for non-C ABI");
+        // `sysv64` and `win64` take variable arguments like the C ABI of
+        // their platform; `sig_from_fn_abi` selects the convention.
+        if fn_abi.c_variadic
+            && !matches!(fn_abi.conv, CanonAbi::C | CanonAbi::X86(rustc_abi::X86Call::SysV64 | rustc_abi::X86Call::Win64))
+        {
+            fx.tcx.dcx().span_fatal(source_info.span, format!("variadic call for the {:?} ABI is not supported by rustc_codegen_forge", fn_abi.conv));
         }
         emit_call(fx, call_target, fn_abi, &vals)
     };
@@ -1516,12 +1774,15 @@ fn direct_simd_plan_matches_llvm_across_targets() {
     use SimdElemKind as E;
 
     // 8-byte and 16-byte vectors continue to use the pre-existing F64/V128 carrier paths (unchanged by sub-8-byte SIMD lowering);
-    // 32-byte vectors use V256 on x86-64.
+    // 32-byte vectors use V256 and 64-byte vectors V512 on x86-64.
     for arch in [Arch::AArch64, Arch::X86_64, Arch::Wasm32] {
         assert_eq!(direct_simd_plan_for_shape(&arch, false, 8, 8, E::Int, 1), Some(P::Direct(Type::F64)));
         assert_eq!(direct_simd_plan_for_shape(&arch, false, 16, 16, E::Int, 1), Some(P::Direct(Type::V128)));
         let expected_32 = if arch == Arch::X86_64 { Some(P::Direct(Type::V256)) } else { None };
         assert_eq!(direct_simd_plan_for_shape(&arch, false, 32, 8, E::Int, 4), expected_32);
+        let expected_64 = if arch == Arch::X86_64 { Some(P::Direct(Type::V512)) } else { None };
+        assert_eq!(direct_simd_plan_for_shape(&arch, false, 64, 16, E::Int, 4), expected_64);
+        assert_eq!(direct_simd_plan_for_shape(&arch, false, 64, 16, E::F32, 4), expected_64);
     }
 
     // AArch64 (Darwin, Linux, Windows): all 10 sub-8-byte SIMD shapes.

@@ -55,6 +55,11 @@ use smallvec::SmallVec;
 
 use crate::{OptLevel, PassCtx, run_passes};
 
+/// The instructions of `f` that are code (not lifetime markers).
+fn code_insts(f: &Function) -> usize {
+    f.layout_insts().filter(|&(_, i)| !matches!(f.inst(i), InstData::Lifetime { .. })).count()
+}
+
 /// Inlining cost of a function body (roughly: machine instructions added).
 pub fn inline_cost(f: &Function) -> usize {
     f.layout_insts().map(|(_, i)| inst_cost(f, i)).sum()
@@ -118,6 +123,8 @@ fn inst_cost(f: &Function, i: Inst) -> usize {
     match f.inst(i) {
         // (An `invoke` falls through to its normal edge.)
         InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Jump { .. } | InstData::Return { .. } | InstData::Invoke { .. } => 0,
+        // Lifetime markers emit no code.
+        InstData::Lifetime { .. } => 0,
         // These annotations and narrowing operations share the input's
         // register. Integer loads and comparisons already clear their high
         // bits, so widening their result adds no instruction either.
@@ -132,85 +139,145 @@ fn inst_cost(f: &Function, i: Inst) -> usize {
     }
 }
 
-/// [`callee_cost`] of the part of `f` that is reached when its params
-/// `consts` (`(index, value)`) have these values: a `brif` or `switch` on
-/// such a param (or on its compare with a constant) has one successor.
-/// serde_json's `skip_to_escape(validate)` holds a `memchr2` and a
-/// word-at-a-time scan; every caller picks one with a constant.
+/// The stack slots of `f` that only its own loads and stores see: every use
+/// of their address is the address operand of a `load` or a `store` that is
+/// not volatile. Slots wider than the 64 bytes [`pruned_cost`] tracks are
+/// left out.
+fn private_slots(f: &Function) -> Vec<bool> {
+    let mut private: Vec<bool> = f.slots.iter().map(|s| s.size <= 64).collect();
+    let slot_of = |v: Value| match f.value_inst_data(f.resolve(v)) {
+        Some(&InstData::StackAddr { slot, .. }) => Some(slot.index()),
+        _ => None,
+    };
+    for (_, i) in f.layout_insts() {
+        let (addr, volatile) = match *f.inst(i) {
+            InstData::Load { flags, addr, .. } => (Some(addr), flags.contains(MemFlags::VOLATILE)),
+            InstData::Store { flags, addr, .. } => (Some(addr), flags.contains(MemFlags::VOLATILE)),
+            _ => (None, false),
+        };
+        let mut addr_uses = 0;
+        f.for_each_arg(i, |v| {
+            if let Some(s) = slot_of(v) {
+                // (A store of the address to the slot itself names it twice.)
+                if volatile || addr != Some(v) || addr_uses > 0 {
+                    private[s] = false;
+                }
+                addr_uses += 1;
+            }
+        });
+    }
+    private
+}
+
+/// [`callee_cost`] of what is left of `f` when its params `consts`
+/// (`(index, value)`) have these values, as the caller's pipeline leaves the
+/// copy:
+///
+/// * The integers that the constants decide are computed (`i & 1`,
+///   `i + 1 < 10`). A `brif` or `switch` on one has one successor and is a
+///   jump itself, and only the blocks reached that way count. serde_json's
+///   `skip_to_escape(validate)` holds a `memchr2` and a word-at-a-time scan,
+///   and every caller picks one with a constant; curve25519-dalek's
+///   `carry(&mut z, i)` picks the 25- or the 26-bit limb with `i % 2` and
+///   checks `i + 1` against the length of `z`.
+/// * A load from a private stack slot (see [`private_slots`]) is a constant
+///   when its own block stored constants to every byte it reads, and
+///   nothing else to them since. A slot whose loads all are, and that only
+///   constants are stored to, is a constant itself: its stores, its loads
+///   and its address are free. That is the `[u32; 8]` behind a
+///   `_mm256_set_epi32`, written as four words and loaded as one `v256`.
+///   A fill counts in its own block alone: after a join it is on some of
+///   the paths to the load, and in a loop header the body may have stored
+///   something else since. The cost then does not depend on the order the
+///   blocks are walked in either.
 fn pruned_cost(f: &Function, consts: &[(usize, u128)], decls: &ModuleDecls, unrolled: &[(Block, usize)]) -> usize {
     let Some(entry) = f.entry_block() else { return usize::MAX };
     let params = f.block_params(entry);
-    let known = |v: Value| -> Option<u128> {
-        let v = f.resolve(v);
-        consts.iter().find(|&&(i, _)| params.get(i) == Some(&v)).map(|&(_, c)| crate::util::mask(f.value_type(v), c))
-    };
-    let cond_val = |v: Value| -> Option<u128> {
-        if let Some(c) = known(v) {
-            return Some(c);
+    // The integers the constants decide.
+    let mut vals: FxHashMap<Value, u128> = FxHashMap::default();
+    // The values that fold, these and the vectors and floats made of
+    // constants: helpers that pack constant arguments into scalars or
+    // vectors (e.g. `_mm_setr_epi8` lookup tables) are charged their
+    // post-folding cost rather than their unfolded lane-assembly IR.
+    let mut const_vals = vec![false; f.values.len()];
+    for &(idx, c) in consts {
+        if let Some(&p) = params.get(idx) {
+            vals.insert(p, crate::util::mask(f.value_type(p), c));
+            const_vals[p.index()] = true;
         }
-        match *f.value_inst_data(f.resolve(v))? {
-            InstData::Icmp { cc, args: [a, b] } => {
-                let x = known(a)?;
-                let k = f.iconst_value(b)? as u128;
-                Some(crate::fold::icmp(cc, f.value_type(f.resolve(a)), x, k) as u128)
-            }
-            _ => None,
+    }
+    let private = if f.slots.is_empty() { Vec::new() } else { private_slots(f) };
+    // Per private slot: the bytes that hold constants stored in the block
+    // being walked, whether an access was not one of a constant, and what
+    // its accesses cost if so.
+    let mut filled = vec![0u64; private.len()];
+    let mut opaque = vec![false; private.len()];
+    let mut pending = vec![0usize; private.len()];
+    // The private slot and the bytes of it that an access of `size` bytes at
+    // `addr + offset` covers; no bytes when it leaves the slot.
+    let slot_bytes = |addr: Value, offset: i32, size: u32| -> Option<(usize, u64)> {
+        let &InstData::StackAddr { slot, offset: base } = f.value_inst_data(f.resolve(addr))? else { return None };
+        let s = slot.index();
+        if !private[s] {
+            return None;
         }
+        let start = i64::from(base) + i64::from(offset);
+        let fits = size > 0 && start >= 0 && start + i64::from(size) <= i64::from(f.slots[s].size);
+        Some((s, if fits { (u64::MAX >> (64 - size)) << start } else { 0 }))
     };
     let mut seen = vec![false; f.blocks.len()];
     let mut stack = vec![entry];
     seen[entry.index()] = true;
-    while let Some(b) = stack.pop() {
-        let Some(t) = f.terminator(b) else { continue };
-        let only = match *f.inst(t) {
-            InstData::Brif { cond, then_dest, else_dest } => cond_val(cond).map(|c| if c != 0 { then_dest.block } else { else_dest.block }),
-            InstData::Switch { arg, table } => known(arg).map(|c| {
-                let d = &f.switches[table.index()];
-                d.cases.iter().find(|x| x.0 as u128 == c).map_or(d.default.block, |x| x.1.block)
-            }),
-            _ => None,
-        };
-        let mut reach = |s: Block| {
-            if !seen[s.index()] {
-                seen[s.index()] = true;
-                stack.push(s);
-            }
-        };
-        match only {
-            Some(s) => reach(s),
-            None => (0..crate::util::num_edges(f, t)).for_each(|k| reach(crate::util::edge(f, t, k).block)),
-        }
-    }
-    // Track pure instructions whose operands are all compile-time constants so
-    // helpers that pack constant arguments into scalars or vectors (e.g.
-    // `_mm_setr_epi8` lookup tables) are charged their post-folding cost
-    // rather than their unfolded lane-assembly IR.
-    let mut const_vals = vec![false; f.values.len()];
-    for &(idx, _) in consts {
-        if let Some(&p) = params.get(idx) {
-            const_vals[p.index()] = true;
-        }
-    }
     let mut cost = 0;
     let mut folded_v128 = false;
     let per_call = unwind_call_cost();
-    for &b in &f.layout {
-        if !seen[b.index()] {
-            continue;
-        }
+    // A block is walked after its dominators: every path to it that the
+    // constants leave goes through them.
+    while let Some(b) = stack.pop() {
+        // What another block stored is not known here: that block is on
+        // some of the paths to this one, or this one runs again after it.
+        filled.fill(0);
+        let mut only = None;
         for &i in f.block_insts(b) {
-            let folds = match *f.inst(i) {
-                InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. } => true,
-                InstData::Binary { op, args: [a, b] } if !op.can_trap() => {
-                    const_vals[f.resolve(a).index()] && const_vals[f.resolve(b).index()]
+            let known = |v: Value| -> Option<u128> {
+                let v = f.resolve(v);
+                vals.get(&v).copied().or_else(|| Some(crate::util::mask(f.value_type(v), f.iconst_value(v)? as u128)))
+            };
+            let konst = |v: Value| const_vals[f.resolve(v).index()];
+            let val = match *f.inst(i) {
+                InstData::Binary { op, args: [x, y] } if !op.is_float() => {
+                    known(x).zip(known(y)).and_then(|(x, y)| crate::fold::binary(op, f.value_type(f.first_result(i)), x, y))
                 }
-                InstData::Unary { op, arg, .. } if op != UnaryOp::NonNull => const_vals[f.resolve(arg).index()],
+                InstData::Unary { op, ty, arg } if op != UnaryOp::NonNull && ty.is_int() && f.value_type(arg).is_int() => {
+                    known(arg).and_then(|x| crate::fold::unary(op, f.value_type(arg), ty, x))
+                }
+                InstData::Icmp { cc, args: [x, y] } if f.value_type(x).is_int() => {
+                    known(x).zip(known(y)).map(|(p, q)| crate::fold::icmp(cc, f.value_type(x), p, q) as u128)
+                }
+                InstData::Select { cond, args: [x, y] } => known(cond).and_then(|c| known(if c != 0 { x } else { y })),
+                _ => None,
+            };
+            // Whether the instruction costs nothing, and whether its result is a constant.
+            let (free, folds) = match *f.inst(i) {
+                _ if val.is_some() => (true, true),
+                InstData::Iconst { .. } | InstData::Fconst { .. } | InstData::Vconst { .. } => (true, true),
+                InstData::Binary { op, args: [a, b] } if !op.can_trap() => {
+                    let c = konst(a) && konst(b);
+                    (c, c)
+                }
+                InstData::Unary { op, arg, .. } if op != UnaryOp::NonNull => {
+                    let c = konst(arg);
+                    (c, c)
+                }
                 InstData::Splat { arg, .. }
                 | InstData::ExtractLane { arg, .. }
                 | InstData::VUnary { arg, .. }
                 | InstData::VBitmask { arg, .. }
                 | InstData::VReduce { arg, .. }
-                | InstData::VHalf { arg, .. } => const_vals[f.resolve(arg).index()],
+                | InstData::VHalf { arg, .. } => {
+                    let c = konst(arg);
+                    (c, c)
+                }
                 InstData::Icmp { args: [a, b], .. }
                 | InstData::Fcmp { args: [a, b], .. }
                 | InstData::Overflow { args: [a, b], .. }
@@ -220,35 +287,92 @@ fn pruned_cost(f: &Function, consts: &[(usize, u128)], decls: &ModuleDecls, unro
                 | InstData::VFcmp { args: [a, b], .. }
                 | InstData::Shuffle { args: [a, b], .. }
                 | InstData::VConcat { args: [a, b] } => {
-                    const_vals[f.resolve(a).index()] && const_vals[f.resolve(b).index()]
+                    let c = konst(a) && konst(b);
+                    (c, c)
                 }
-                InstData::Select { cond, args: [a, b] } => {
-                    const_vals[f.resolve(cond).index()]
-                        && const_vals[f.resolve(a).index()]
-                        && const_vals[f.resolve(b).index()]
-                }
+                // The arm a known condition picks, a constant or not.
+                InstData::Select { cond, args: [a, b] } => match known(cond) {
+                    Some(c) => (true, konst(if c != 0 { a } else { b })),
+                    None => {
+                        let c = konst(cond) && konst(a) && konst(b);
+                        (c, c)
+                    }
+                },
                 InstData::VSelect { args: [m, a, b] } => {
-                    const_vals[f.resolve(m).index()]
-                        && const_vals[f.resolve(a).index()]
-                        && const_vals[f.resolve(b).index()]
+                    let c = konst(m) && konst(a) && konst(b);
+                    (c, c)
                 }
-                _ => false,
+                InstData::StackAddr { slot, .. } if private[slot.index()] => {
+                    pending[slot.index()] += inst_cost(f, i);
+                    (true, false)
+                }
+                InstData::Store { value, addr, offset, .. } => match slot_bytes(addr, offset, f.value_type(value).bytes()) {
+                    Some((s, bytes)) => {
+                        if bytes != 0 && konst(value) {
+                            filled[s] |= bytes;
+                        } else {
+                            // Its bytes are no constants any more (all of
+                            // them when it leaves the slot).
+                            filled[s] &= if bytes != 0 { !bytes } else { 0 };
+                            opaque[s] = true;
+                        }
+                        pending[s] += inst_cost(f, i);
+                        (true, false)
+                    }
+                    None => (false, false),
+                },
+                InstData::Load { ty, addr, offset, .. } => match slot_bytes(addr, offset, ty.bytes()) {
+                    Some((s, bytes)) => {
+                        let c = bytes != 0 && filled[s] & bytes == bytes;
+                        opaque[s] |= !c;
+                        pending[s] += inst_cost(f, i);
+                        (true, c)
+                    }
+                    None => (false, false),
+                },
+                InstData::Brif { cond, then_dest, else_dest } => {
+                    only = known(cond).map(|c| if c != 0 { then_dest.block } else { else_dest.block });
+                    (only.is_some(), false)
+                }
+                InstData::Switch { arg, table } => {
+                    only = known(arg).map(|c| {
+                        let d = &f.switches[table.index()];
+                        d.cases.iter().find(|x| x.0 as u128 == c).map_or(d.default.block, |x| x.1.block)
+                    });
+                    (only.is_some(), false)
+                }
+                _ => (false, false),
             };
+            if let Some(x) = val {
+                vals.insert(f.first_result(i), x);
+            }
             if folds {
                 for r in f.inst_results(i) {
                     const_vals[r.index()] = true;
-                    if f.value_type(r).is_vector() {
-                        folded_v128 = true;
-                    }
+                    folded_v128 |= f.value_type(r).is_vector();
                 }
-            } else {
+            }
+            if !free {
                 cost += inst_cost_with_decls(f, decls, i);
             }
         }
         if per_call != 0 {
             cost += per_call * unwind_calls(f, b, decls);
         }
+        let mut reach = |s: Block| {
+            if !seen[s.index()] {
+                seen[s.index()] = true;
+                stack.push(s);
+            }
+        };
+        match (only, f.terminator(b)) {
+            (Some(s), _) => reach(s),
+            (None, Some(t)) => (0..crate::util::num_edges(f, t)).for_each(|k| reach(crate::util::edge(f, t, k).block)),
+            (None, None) => {}
+        }
     }
+    // A slot that something else than constants went through stays.
+    cost += pending.iter().zip(&opaque).filter(|&(_, &o)| o).map(|(&c, _)| c).sum::<usize>();
     if cost == 0 && folded_v128 {
         cost = 1;
     }
@@ -284,6 +408,41 @@ fn const_succ(f: &Function, t: Inst) -> Option<Block> {
 }
 
 /// Marks in `live` what the successors of `starts` reach, taking one edge of a branch on a constant.
+/// The blocks reached from another by jumps alone, each the only way into
+/// its target, mapped to the block such a chain starts at.
+fn jump_runs(f: &Function) -> FxHashMap<Block, Block> {
+    let mut preds = vec![0u32; f.blocks.len()];
+    for &b in &f.layout {
+        for s in f.successors(b) {
+            preds[s.index()] += 1;
+        }
+    }
+    let entry = f.entry_block();
+    let next = |b: Block| match f.terminator(b).map(|t| f.inst(t)) {
+        Some(&InstData::Jump { dest }) if preds[dest.block.index()] == 1 && Some(dest.block) != entry => Some(dest.block),
+        _ => None,
+    };
+    let mut inner = vec![false; f.blocks.len()];
+    for &b in &f.layout {
+        if let Some(s) = next(b) {
+            inner[s.index()] = true;
+        }
+    }
+    let mut runs = FxHashMap::default();
+    for &head in &f.layout {
+        // (A cycle of such jumps has no head, and nothing reaches it.)
+        if inner[head.index()] {
+            continue;
+        }
+        let mut b = head;
+        while let Some(s) = next(b) {
+            runs.insert(s, head);
+            b = s;
+        }
+    }
+    runs
+}
+
 fn mark_live(f: &Function, starts: &[Block], live: &mut [bool]) {
     let mut stack: SmallVec<[Block; 16]> = starts.iter().copied().collect();
     for &s in starts {
@@ -368,6 +527,16 @@ const RARE_SHARED_THRESHOLD: usize = 20;
 /// for a path that is no more likely than the others. Smaller callees cost
 /// about what their call does and are always taken; `Always` callees and
 /// dropped results are not counted.
+///
+/// The sites of one block are not alternatives: they all run when the block
+/// does. In a loop (or in a function called from one) a copy taken there
+/// makes the iteration call-free only if the other sites of the block get
+/// theirs, so the limit does not refuse a site that runs with a copy already
+/// taken (the 32 `sha256_digest_round_x2` and 12 schedule steps of a SHA-256
+/// block, each passing `[u32; 4]` through memory when it stays a call: with
+/// 2 of them inlined the block function ran 2.4x LLVM's time, with all of
+/// them 1.1x). Such sites still answer to the caller's size limits, and to
+/// this one outside loops, where the calls of a run are paid once.
 const REPEAT_MAX: u32 = 2;
 /// A callee up to this many times the threshold is walked for what its
 /// constant arguments leave of it (see [`pruned_cost`]).
@@ -590,8 +759,10 @@ struct Done {
     /// feature-unlocking caller can coalesce and promote `V256` slots intact.
     deferred_wide_slots: bool,
     /// Whether the body is an acyclic `#[target_feature]` leaf wrapper (calling
-    /// at most in-place backend intrinsics) that touches `V256` types/ops,
-    /// backend intrinsics, 32-byte `sret` constructors, or 32-byte copies.
+    /// at most in-place backend intrinsics, plus panics from cold blocks) that
+    /// touches `V256`/`V512` types/ops, backend intrinsics, 32- or 64-byte
+    /// `sret` constructors, or 32- or 64-byte copies, or computes a vector on
+    /// lanes (see [`has_simd_or_intrinsic`]).
     is_simd_leaf: bool,
     /// Passes clean at the end of `pipeline_early` (bitmask over `PASSES`).
     early_clean: u64,
@@ -609,7 +780,27 @@ impl Done {
 
     #[inline]
     fn is_simd_feature_leaf(&self, d: &FuncDecl) -> bool {
-        d.inline != InlineHint::Never && self.is_simd_leaf && !self.has_loop && self.cost <= FEATURE_LEAF_MAX
+        self.is_simd_feature_leaf_at(d, self.cost)
+    }
+
+    /// [`Done::is_simd_feature_leaf`] for a call site that keeps `cost` of
+    /// the body. Constant arguments can leave one arm of a large one:
+    /// `fearless_simd`'s `cross_block_alignr_256x1` kernel costs 126 for its
+    /// 16 `alignr` arms and bounds checks, and 16 at a `slide_f32x8::<N>`
+    /// call that knows the shift.
+    #[inline]
+    fn is_simd_feature_leaf_at(&self, d: &FuncDecl, cost: usize) -> bool {
+        d.inline != InlineHint::Never && self.is_simd_leaf && !self.has_loop && cost <= FEATURE_LEAF_MAX
+    }
+
+    /// Whether a call site that takes `cost` of the body (`partial`: its
+    /// fast side only) inlines a SIMD feature leaf. The site copies the whole
+    /// body before its constants prune it, so the body may cost at most
+    /// `PRUNED_MAX` leaves.
+    #[inline]
+    fn is_simd_feature_leaf_site(&self, d: &FuncDecl, cost: usize, partial: bool) -> bool {
+        self.is_simd_feature_leaf(d)
+            || (!partial && self.cost <= PRUNED_MAX * FEATURE_LEAF_MAX && self.is_simd_feature_leaf_at(d, cost))
     }
 }
 
@@ -628,17 +819,40 @@ fn calls_only_backend_intrinsics(b: &Function, decls: &ModuleDecls) -> bool {
     })
 }
 
-/// Whether `b` touches `Type::V256` values/ops, calls in-place backend
-/// intrinsics, is a 32-byte `sret` vector constructor (such as
-/// `_mm256_setr_ps` / `_mm256_setr_epi8`), is a 32-byte `byref` pure store/copy
-/// wrapper (such as `_mm256_storeu_si256` lowered to 4x `load.i64`/`store.i64`
-/// under default SysV ABI), or performs a fixed 32-byte `MemOp::Copy`/`Move`.
+/// [`calls_only_backend_intrinsics`], where a cold block may also call a
+/// cold or `noreturn` function (the panic of a bounds check, such as
+/// `a[..64]` in a `_mm512_loadu_si512` getter): that call is not on the path
+/// that returns the vector.
+fn calls_only_backend_intrinsics_or_panics(b: &Function, decls: &ModuleDecls) -> bool {
+    b.layout.iter().all(|&blk| {
+        let cold = b.blocks[blk.index()].cold;
+        b.block_insts(blk).iter().all(|&i| match *b.inst(i) {
+            InstData::Call { callee, .. } => {
+                let d = decls.func(callee);
+                crate::util::is_backend_intrinsic(d) || (cold && (d.noreturn || d.cold))
+            }
+            InstData::CallIndirect { .. } => false,
+            _ => true,
+        })
+    })
+}
+
+/// Whether `b` touches `Type::V256` or `Type::V512` values/ops, calls in-place backend
+/// intrinsics, is a 32- or 64-byte `sret` vector constructor (such as
+/// `_mm256_setr_ps` / `_mm256_setr_epi8`, or a `_mm512_loadu_si512` getter,
+/// whose `ptr::read_unaligned::<__m512i>` copies 8x `i64` into the `sret`),
+/// is a 32- or 64-byte `byref` pure store/copy wrapper (such as
+/// `_mm256_storeu_si256` lowered to 4x `load.i64`/`store.i64` under default
+/// SysV ABI), performs a fixed 32- or 64-byte `MemOp::Copy`/`Move`, or
+/// computes a vector on lanes of any width (see [`makes_lane_vector`]).
 fn has_simd_or_intrinsic(b: &Function, decls: &ModuleDecls) -> bool {
-    if b.sig.params.iter().any(|p| p.ty == Type::V256) || b.sig.returns.iter().any(|r| r.ty == Type::V256) {
+    let wide = |ty: Type| matches!(ty, Type::V256 | Type::V512);
+    let vector_bytes = |n: u32| matches!(n, 32 | 64);
+    if b.sig.params.iter().any(|p| wide(p.ty)) || b.sig.returns.iter().any(|r| wide(r.ty)) {
         return true;
     }
     if b.sig.params.first().is_some_and(|p| p.purpose == ArgPurpose::StructReturn)
-        && b.deref_args.contains(&(0, 32))
+        && b.deref_args.iter().any(|&(idx, n)| idx == 0 && vector_bytes(n))
         && b.sig.params[1..].iter().all(|p| p.ty.is_int() || p.ty.is_float())
     {
         return true;
@@ -648,7 +862,7 @@ fn has_simd_or_intrinsic(b: &Function, decls: &ModuleDecls) -> bool {
             .params
             .iter()
             .enumerate()
-            .any(|(idx, p)| p.purpose == ArgPurpose::ByRef && b.deref_args.contains(&(idx as u32, 32)))
+            .any(|(idx, p)| p.purpose == ArgPurpose::ByRef && b.deref_args.iter().any(|&(i, n)| i == idx as u32 && vector_bytes(n)))
         && b.layout_insts().all(|(_, i)| {
             matches!(
                 *b.inst(i),
@@ -665,18 +879,49 @@ fn has_simd_or_intrinsic(b: &Function, decls: &ModuleDecls) -> bool {
         return true;
     }
     b.layout_insts().any(|(_, i)| {
-        if b.inst_results(i).any(|v| b.value_type(v) == Type::V256) {
+        if b.inst_results(i).any(|v| wide(b.value_type(v))) {
             return true;
         }
         match *b.inst(i) {
-            InstData::Load { ty, .. } => ty == Type::V256,
-            InstData::Store { value, .. } => b.value_type(value) == Type::V256,
+            InstData::Load { ty, .. } => wide(ty),
+            InstData::Store { value, .. } => wide(b.value_type(value)),
             InstData::MemOp { kind: MemOpKind::Copy | MemOpKind::Move, args: [_, _, len] } => {
-                crate::util::iconst_of(b, len).is_some_and(|(_, k)| k == 32)
+                crate::util::iconst_of(b, len).is_some_and(|(_, k)| k == 32 || k == 64)
             }
             InstData::Call { callee, .. } => crate::util::is_backend_intrinsic(decls.func(callee)),
             _ => false,
         }
+    }) || makes_lane_vector(b)
+}
+
+/// Whether lane arithmetic, compares or shuffles in `b` make a vector that
+/// leaves them: returned, stored, or passed to a call or another block.
+/// That is SIMD work on a `v128` as well (`fearless_simd`'s
+/// `dyn_alignr_128` kernel is one shuffle per arm), where a 16-byte load
+/// and store is a copy. Lanes only reduced to a scalar (`vbitmask`,
+/// `vreduce`, `extractlane`) are not: the frontend compares 33 to 64 bytes
+/// so (`raw_eq` of a `[u8; 32]`), in code of any kind. Nor are splats and
+/// lane inserts, what a copy can fold to.
+fn makes_lane_vector(b: &Function) -> bool {
+    let lanes = |d: &InstData| {
+        matches!(
+            d,
+            InstData::VUnary { .. }
+                | InstData::VBinary { .. }
+                | InstData::VIcmp { .. }
+                | InstData::VFcmp { .. }
+                | InstData::VSelect { .. }
+                | InstData::Shuffle { .. }
+        )
+    };
+    b.layout_insts().any(|(_, i)| {
+        let d = b.inst(i);
+        if lanes(d) || matches!(d, InstData::VBitmask { .. } | InstData::VReduce { .. } | InstData::ExtractLane { .. }) {
+            return false;
+        }
+        let mut takes = false;
+        b.for_each_arg(i, |v| takes |= b.value_inst_data(b.resolve(v)).is_some_and(lanes));
+        takes
     })
 }
 
@@ -1110,6 +1355,9 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
     let mut succ: Vec<Vec<FuncId>> = vec![Vec::new(); nf];
     let mut call_sites = vec![0u32; nf];
     let mut addr_taken = BitSet::new(nf);
+    // The callees of each `#[inline(always)]` body, a call instruction each
+    // (see `spread_always_inline_sites`).
+    let mut always_calls: Vec<(usize, Vec<FuncId>)> = Vec::new();
     {
         let defined_count = m.bodies.iter().filter(|b| b.is_some()).count();
         let scan_threads = forge_ir::threads::limit().min(defined_count / 32 + 1);
@@ -1121,10 +1369,15 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                     None => continue,
                 }
                 let f = m.bodies[id].as_ref().unwrap();
+                let always = decls.funcs[id].inline == InlineHint::Always;
+                let mut f_calls: Vec<FuncId> = Vec::new();
                 for (_, i) in f.layout_insts() {
                     match f.inst(i) {
                         InstData::Call { callee, .. } => {
                             call_sites[callee.index()] += 1;
+                            if always {
+                                f_calls.push(*callee);
+                            }
                             if m.bodies[callee.index()].is_some() && !succ[id].contains(callee) {
                                 succ[id].push(*callee);
                             }
@@ -1134,6 +1387,9 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
                         }
                         _ => {}
                     }
+                }
+                if !f_calls.is_empty() {
+                    always_calls.push((id, f_calls));
                 }
             }
         } else {
@@ -1178,8 +1434,11 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             for r in results {
                 let (id, f_succ, f_calls, f_addr) = r.into_inner().unwrap().unwrap();
                 succ[id] = f_succ;
-                for c in f_calls {
+                for &c in &f_calls {
                     call_sites[c.index()] += 1;
+                }
+                if !f_calls.is_empty() && decls.funcs[id].inline == InlineHint::Always {
+                    always_calls.push((id, f_calls));
                 }
                 for a in f_addr {
                     addr_taken.insert(a);
@@ -1194,6 +1453,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             }
         }
     }
+    spread_always_inline_sites(&m.decls, &always_calls, &mut call_sites, &addr_taken);
     // The functions nothing reaches any more are not optimized:
     // `remove_dead_functions` drops them after the first phase whatever
     // they have become. `FORGE_OPT_DEAD_FUNCTIONS=1` optimizes them as
@@ -1211,7 +1471,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         dead_f
     };
     let decls = &m.decls;
-    let sizes: Vec<usize> = (0..nf).map(|f| m.bodies[f].as_ref().map_or(0, |b| b.layout.iter().map(|&x| b.block_insts(x).len()).sum())).collect();
+    let sizes: Vec<usize> = (0..nf).map(|f| m.bodies[f].as_ref().map_or(0, code_insts)).collect();
     let family = sccs(nf, &succ);
     let mut family_size = vec![0u32; nf];
     for &c in &family {
@@ -1579,7 +1839,7 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             };
         let is_simd_leaf = fid_decl.target_features.is_some()
             && !has_loop
-            && calls_only_backend_intrinsics(&body, decls)
+            && calls_only_backend_intrinsics_or_panics(&body, decls)
             && has_simd_or_intrinsic(&body, decls);
         let deferred_wide_slots = pre_blocked || has_feature_blocked_calls;
         let _ = done[fid.index()].set(Done {
@@ -1799,7 +2059,9 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
         }
     }
     let devirt = crate::options().devirt;
-    if level >= OptLevel::O2 && (m.decls.whole_program || devirt) && std::env::var_os("FORGE_NO_IPCP").is_none() {
+    // One walk of the module, then only the bodies it changed: worth it at
+    // O1 too (a `&dyn` helper's calls, a function pointer argument).
+    if level >= OptLevel::O1 && (m.decls.whole_program || devirt) && std::env::var_os("FORGE_NO_IPCP").is_none() {
         let mut ipcp_touched = BitSet::new(nf);
         // The calls a known function pointer made direct, by caller.
         let mut direct: Vec<(FuncId, FuncId)> = Vec::new();
@@ -1848,6 +2110,15 @@ pub fn optimize_module_staged(m: &mut Module, level: OptLevel, after_inline: Opt
             crate::merge_funcs::dedup_anon_data(m);
         }
         crate::merge_funcs::merge_direct_duplicates_pre_late(m);
+    }
+    // The calls are final: a `bool` lane that only code of this module
+    // hands over needs no mask on receipt.
+    if level >= OptLevel::O1 {
+        let mut masks_gone = BitSet::new(nf);
+        crate::boolmask::run(m, &mut masks_gone);
+        for i in masks_gone.iter() {
+            early_clean[i] = 0;
+        }
     }
     // The calls are final: parameters that always receive a private slot
     // of their caller become `noalias` and dereferenceable.
@@ -2040,7 +2311,7 @@ fn tiny_callees(m: &Module) -> Vec<Option<(Function, bool)>> {
             if d.cold || d.noreturn {
                 return None;
             }
-            let inst_count: usize = b.layout.iter().map(|&x| b.block_insts(x).len()).sum();
+            let inst_count = code_insts(b);
             let max_insts = if d.target_features.is_some() { 2 * FEATURE_LEAF_MAX } else { 2 * TINY_MAX };
             // Nothing larger is ever looked at.
             if b.layout.len() > 4 || inst_count > max_insts {
@@ -2373,7 +2644,14 @@ fn inline_calls_of<'a>(
 /// `wasm-bindgen` reads the descriptor of a `#[inline(always)]` helper
 /// only in the function it is inlined into. A call within a recursive
 /// cycle of such functions stays.
-pub fn inline_always(m: &mut Module) {
+///
+/// A local function whose every call took its body goes, as LLVM's
+/// always-inliner removes it (see [`remove_inlined_bodies`]): the module
+/// does not carry both the copies and the original.
+///
+/// Returns whether any call took a body (when none did, the module is
+/// left as it was).
+pub fn inline_always(m: &mut Module) -> bool {
     let nf = m.decls.funcs.len();
     m.bodies.resize_with(nf, || None);
     let always: Vec<bool> = (0..nf)
@@ -2383,7 +2661,7 @@ pub fn inline_always(m: &mut Module) {
         })
         .collect();
     if !always.contains(&true) {
-        return;
+        return false;
     }
     let succ: Vec<Vec<FuncId>> = (0..nf)
         .map(|i| match &m.bodies[i] {
@@ -2426,14 +2704,82 @@ pub fn inline_always(m: &mut Module) {
         }
     }
     order.extend((0..nf).filter(|&i| !target[i] && m.bodies[i].is_some()));
+    let mut inlined = false;
     for i in order {
         let Some(mut f) = m.bodies[i].take() else { continue };
         let bodies = &m.bodies;
-        inline_calls_of(&mut f, FuncId::new(i), &m.decls, 0, false, false, None, &|g, _| {
+        if inline_calls_of(&mut f, FuncId::new(i), &m.decls, 0, false, false, None, &|g, _| {
             if target[g.index()] { bodies[g.index()].as_ref() } else { None }
-        });
+        }) {
+            // Unoptimized code keeps every variable in a place of its own,
+            // as without inlining (rustc gives `-O0` no lifetime markers).
+            crate::util::drop_lifetimes_where(&mut f, |_| true);
+            inlined = true;
+        }
         m.bodies[i] = Some(f);
     }
+    if inlined {
+        remove_inlined_bodies(m, &target);
+    }
+    inlined
+}
+
+/// Removes the bodies of the `inlined` functions (the ones
+/// [`inline_always`] copied into their callers) that nothing references
+/// any more. Each of them would be compiled once more for no caller: in a
+/// debug build of `aho-corasick` they were three quarters of the code.
+///
+/// Nothing else goes, reached or not (`O0` removes no function and no
+/// data object of its own). So an inlined function stays when another
+/// object can name it, when it is the personality routine, and when a
+/// body that stays (any function that is not one of them, or one of them
+/// that stays) or a data object still references it: a call that kept
+/// its callee (other target features, another signature), or its address.
+fn remove_inlined_bodies(m: &mut Module, inlined: &[bool]) {
+    let nf = m.decls.funcs.len();
+    let mut live = BitSet::new(nf);
+    let mut work: Vec<usize> = Vec::new();
+    let mut keep = |g: FuncId, work: &mut Vec<usize>| {
+        if inlined[g.index()] && live.insert(g.index()) {
+            work.push(g.index());
+        }
+    };
+    let references = |f: &Function, work: &mut Vec<usize>, keep: &mut dyn FnMut(FuncId, &mut Vec<usize>)| {
+        for (_, inst) in f.layout_insts() {
+            if let InstData::Call { callee: g, .. } | InstData::SymbolAddr { sym: Symbol::Func(g), .. } = *f.inst(inst) {
+                keep(g, work);
+            }
+        }
+    };
+    for (i, d) in m.decls.funcs.iter().enumerate() {
+        if d.linkage != Linkage::Local {
+            keep(FuncId::new(i), &mut work);
+        }
+    }
+    if let Some(p) = m.decls.personality.or_else(|| m.decls.func_by_name("rust_eh_personality")) {
+        keep(p, &mut work);
+    }
+    for d in &m.decls.datas {
+        for r in &d.relocs {
+            if let Symbol::Func(g) = r.target {
+                keep(g, &mut work);
+            }
+        }
+    }
+    for (i, f) in m.bodies.iter().enumerate() {
+        if let Some(f) = f
+            && !inlined[i]
+        {
+            references(f, &mut work, &mut keep);
+        }
+    }
+    while let Some(i) = work.pop() {
+        if let Some(f) = &m.bodies[i] {
+            references(f, &mut work, &mut keep);
+        }
+    }
+    let dead: Vec<Function> = (0..m.bodies.len()).filter(|&i| inlined[i] && !live.contains(i)).filter_map(|i| m.bodies[i].take()).collect();
+    free_later(dead);
 }
 
 /// The bottom-up worker has finished inlining. Its early passes read the
@@ -2848,6 +3194,50 @@ fn is_cold_block_with(f: &Function, b: Block, _decls: &ModuleDecls, is_cold_call
         InstData::Call { callee, .. } => is_cold_callee(*callee),
         _ => false,
     })
+}
+
+/// Counts each call in an `#[inline(always)]` body once per copy of that
+/// body: the body is copied into every caller (and stays out of line too
+/// when it is not local or its address is taken), and so is each call it
+/// makes. LLVM sees the same counts, its always-inliner running before its
+/// inliner. Without this, a callee whose only call is in such a body takes
+/// the single-site limit there and is then copied along with it: the soft
+/// backend of the RustCrypto `aes` crate calls `fixslice::aes256::encrypt`
+/// once, from its `#[inline(always)]` `encrypt_block`, and those AES rounds
+/// were copied into every cipher-mode dispatcher.
+///
+/// `always_calls` holds, for each `#[inline(always)]` body, the callee of
+/// each of its call instructions. Bodies are visited callers first, so that
+/// one copied into another counts the copies of that one; bodies in a cycle
+/// keep their counts (they cannot all be inlined).
+fn spread_always_inline_sites(decls: &ModuleDecls, always_calls: &[(usize, Vec<FuncId>)], call_sites: &mut [u32], addr_taken: &BitSet) {
+    if always_calls.is_empty() {
+        return;
+    }
+    let index: FxHashMap<usize, usize> = always_calls.iter().enumerate().map(|(k, &(f, _))| (f, k)).collect();
+    let mut indegree = vec![0u32; always_calls.len()];
+    for (_, calls) in always_calls {
+        for g in calls {
+            if let Some(&k) = index.get(&g.index()) {
+                indegree[k] += 1;
+            }
+        }
+    }
+    let mut ready: Vec<usize> = (0..always_calls.len()).filter(|&k| indegree[k] == 0).collect();
+    while let Some(k) = ready.pop() {
+        let (f, ref calls) = always_calls[k];
+        let kept = decls.funcs[f].linkage != Linkage::Local || addr_taken.contains(f);
+        let copies = call_sites[f].saturating_add(u32::from(kept)).max(1);
+        for g in calls {
+            call_sites[g.index()] = call_sites[g.index()].saturating_add(copies - 1);
+            if let Some(&j) = index.get(&g.index()) {
+                indegree[j] -= 1;
+                if indegree[j] == 0 {
+                    ready.push(j);
+                }
+            }
+        }
+    }
 }
 
 /// True when every target feature required by `callee` is also enabled on
@@ -4065,6 +4455,13 @@ fn inline_into(
     let mut big: Option<CallerInfo> = None;
     // Copies taken per callee (see `REPEAT_MAX`).
     let mut repeats: FxHashMap<FuncId, u32> = FxHashMap::default();
+    // The first block of the run each block belongs to (itself when absent):
+    // blocks joined by a jump that is the only way in, and what follows an
+    // inlined call. They all run when the first does.
+    let mut runs = jump_runs(f);
+    let run_of = |runs: &FxHashMap<Block, Block>, b: Block| runs.get(&b).copied().unwrap_or(b);
+    // The runs a counted copy of each callee was taken in.
+    let mut run_copies: SmallVec<[(FuncId, Block); 8]> = SmallVec::new();
     // Cost of the shared bodies copied outside loops (see `LARGE_CALLER`).
     let mut copies = 0usize;
     // What the footprint budget has been charged (see `FOOTPRINT_MIN`).
@@ -4150,6 +4547,9 @@ fn inline_into(
                         && (candidate.has_loop || candidate.cost > SIZE_THRESHOLD));
                 let resolved_callback = resolves_callback(f, f.list(args), &candidate.specializes);
                 let mut choice = if only { None } else { should_inline(fid, callee, decls, info, candidate, level, caller_size, orig_size, cold && !pad, lvl_depth, nconst, &consts, ponly, false, pgo_site, resolved_callback) };
+                // Whether `choice` takes a SIMD feature leaf: judged by what
+                // this site keeps of the body (see `Done::is_simd_feature_leaf_at`).
+                let feature_leaf_site = |choice: Option<(usize, bool)>| choice.is_some_and(|(cost, partial)| candidate.is_simd_feature_leaf_site(d, cost, partial));
                 // The partial plan in `choice` is the callee's `cold_tail`.
                 let mut cold_tail = false;
                 if choice.is_none() && pgo_site != PgoSite::Cold && !only && !ponly && lvl_depth == 0 && nonhot_few && !cold && !pad
@@ -4280,7 +4680,7 @@ fn inline_into(
                                     || matches!(f.value_inst_data(a), Some(InstData::Vconst { .. } | InstData::TlsAddr { .. }))
                             });
                         choice = match choice {
-                            Some((_, false)) if keep_shared || !dn.fits(limit) => dn.partial.as_ref().filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true)),
+                            Some((cost, false)) if keep_shared || (cost > limit && !dn.fits(limit)) => dn.partial.as_ref().filter(|p| p.fast_cost <= limit).map(|p| (p.fast_cost, true)),
                             c => c.filter(|&(cost, partial)| cost <= limit || (!partial && dn.fits(limit))),
                         };
                     }
@@ -4352,7 +4752,7 @@ fn inline_into(
                 if choice.is_some()
                     && xcrate(callee)
                     && decls.func(callee).inline != InlineHint::Always
-                    && !candidate.is_simd_feature_leaf(decls.func(callee))
+                    && !feature_leaf_site(choice)
                 {
                     let d = decls.func(callee);
                     let single = d.linkage == Linkage::Local && info.call_sites[callee.index()] == 1 && !info.addr_taken.contains(callee.index());
@@ -4397,7 +4797,7 @@ fn inline_into(
                     && !pgo_hot
                     && info.call_sites[callee.index()] >= MANY_SITES
                     && decls.func(callee).inline != InlineHint::Always
-                    && !candidate.is_simd_feature_leaf(decls.func(callee))
+                    && !feature_leaf_site(choice)
                 {
                     let d = decls.func(callee);
                     let dn = done[callee.index()].get();
@@ -4647,7 +5047,7 @@ fn inline_into(
                         }
                     }
                 }
-                let feature_leaf = candidate.is_simd_feature_leaf(decls.func(callee));
+                let feature_leaf = feature_leaf_site(choice);
                 if let Some((cost, _)) = choice {
                     let rep_cost = if (lvl_depth == 0 && !info.loop_called.contains(fid.index())) || (decls.ptr_32 && candidate.has_loop) {
                         REPEAT_NOLOOP_COST
@@ -4656,7 +5056,9 @@ fn inline_into(
                     };
                     let counted = cost > rep_cost && !dropped && !feature_leaf && decls.func(callee).inline != InlineHint::Always;
                     let rep_limit = if pgo_site == PgoSite::VeryHot { REPEAT_MAX + 2 } else { REPEAT_MAX };
-                    if counted && repeats.get(&callee).copied().unwrap_or(0) >= rep_limit {
+                    // (See `REPEAT_MAX` for the sites that run with a copy already taken.)
+                    let same_run = rep_cost == REPEAT_COST && run_copies.contains(&(callee, run_of(&runs, b)));
+                    if counted && !same_run && repeats.get(&callee).copied().unwrap_or(0) >= rep_limit {
                         choice = None;
                         if !capped_out.contains(&callee) {
                             capped_out.push(callee);
@@ -4702,12 +5104,18 @@ fn inline_into(
         };
         if cost > rep_cost
             && !dropped
-            && !dn.is_simd_feature_leaf(decls.func(callee))
+            && !dn.is_simd_feature_leaf_site(decls.func(callee), cost, partial)
             && decls.func(callee).inline != InlineHint::Always
         {
             *repeats.entry(callee).or_insert(0) += 1;
+            let run = (callee, run_of(&runs, b));
+            if !run_copies.contains(&run) {
+                run_copies.push(run);
+            }
         }
         let (mut blocks, cont) = inline_call_ex(f, b, pos, call, body, slow, Some(decls));
+        // What follows the call runs when the call returns.
+        runs.insert(cont, run_of(&runs, b));
         // The calls of the body that are waiting for `inline_late_calls`
         // wait here now.
         for &g in &dn.late {
@@ -5065,12 +5473,22 @@ fn inline_call_ex(
         }
     }
     let centry = callee.layout[0];
+    // The callee's frame lives while the inlined body runs: the slots it
+    // brings without lifetime markers of their own (its byval copies too)
+    // start before the body and end where it returns, so that the backend
+    // can share their storage with the rest of the caller's slots.
+    let scope = crate::options().lifetimes;
+    let mut scoped_here: SmallVec<[StackSlot; 8]> = SmallVec::new();
     for ((&p, &a), param) in callee.block_params(centry).iter().zip(&args).zip(&callee.sig.params) {
         vmap[p.index()] = if let ArgPurpose::ByVal { size, align } = param.purpose {
             let slot = f.create_stack_slot(size, align);
             let mut state = forge_ir::builder::SsaState::default();
             let mut builder = forge_ir::builder::FunctionBuilder::new(f, &mut state);
             builder.switch_to_block(b);
+            if scope {
+                builder.lifetime(LifetimeKind::Start, slot);
+                scoped_here.push(slot);
+            }
             let copy = builder.stack_addr(slot, 0);
             let ptr_ty = builder.func.ptr_ty();
             let len = builder.iconst(ptr_ty, i64::from(size));
@@ -5176,6 +5594,7 @@ fn inline_call_ex(
                 catch,
             },
             InstData::StackAddr { slot, offset } => InstData::StackAddr { slot: smap[slot.index()], offset },
+            InstData::Lifetime { kind, slot } => InstData::Lifetime { kind, slot: smap[slot.index()] },
             InstData::Load { ty, flags, addr, offset } if flags.contains(MemFlags::SCOPED) => InstData::Load {
                 ty,
                 flags: flags.without(MemFlags::SCOPED).without(MemFlags::READONLY),
@@ -5210,6 +5629,16 @@ fn inline_call_ex(
                 .flat_map(|cb| callee.block_insts(cb))
                 .map(|&ci| callee.locs.get(ci.index()).copied().filter(|&l| l != 0).unwrap_or(call_loc)),
         );
+    }
+    if scope && !smap.is_empty() {
+        scope_inlined_slots(f, first_clone, &smap, b, &mut scoped_here);
+    }
+    if !scoped_here.is_empty() {
+        let ends: SmallVec<[Inst; 8]> = scoped_here
+            .iter()
+            .map(|&slot| f.make_inst(InstData::Lifetime { kind: LifetimeKind::End, slot }, &[]))
+            .collect();
+        f.blocks[cont.index()].insts.splice(0..0, ends);
     }
     // Enter the inlined body.
     let entry_call = f.block_call(bmap[centry.index()], &[]);
@@ -5274,6 +5703,34 @@ fn inline_call_ex(
     (blocks, cont)
 }
 
+/// Starts, at the end of `b` (the call's block, before the jump into the
+/// body), the lifetime of each slot of an inlined body that its cloned code
+/// uses (`stack_addr`) without markers of its own and that is not small
+/// ([`SCOPED_SLOT_MIN_BYTES`]), and pushes it on
+/// `scoped` for the caller to end where the body returns. The slots of the
+/// body are `smap` (in order), its instructions those from `first_clone`.
+fn scope_inlined_slots(f: &mut Function, first_clone: usize, smap: &[StackSlot], b: Block, scoped: &mut SmallVec<[StackSlot; 8]>) {
+    let base = smap[0].index();
+    debug_assert!(smap.iter().enumerate().all(|(k, s)| s.index() == base + k), "inlined slots are numbered in order");
+    // Per inlined slot: 1 = used, 2 = has markers.
+    let mut state = vec![0u8; smap.len()];
+    for d in &f.insts[first_clone..] {
+        match *d {
+            InstData::StackAddr { slot, .. } if slot.index() >= base => state[slot.index() - base] |= 1,
+            InstData::Lifetime { slot, .. } if slot.index() >= base => state[slot.index() - base] |= 2,
+            _ => {}
+        }
+    }
+    for (k, &st) in state.iter().enumerate() {
+        if st == 1 && f.slots[base + k].size >= SCOPED_SLOT_MIN_BYTES {
+            let slot = StackSlot::new(base + k);
+            let i = f.make_inst(InstData::Lifetime { kind: LifetimeKind::Start, slot }, &[]);
+            f.append_inst(b, i);
+            scoped.push(slot);
+        }
+    }
+}
+
 /// Remaps the inline (non-list) operands. Exhaustive on purpose: a new
 /// instruction kind must decide here how its operands are remapped.
 #[inline]
@@ -5309,7 +5766,7 @@ pub(crate) fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
             args[0] = mv(args[0]);
             args[1] = mv(args[1]);
         }
-        InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } | InstData::Lifetime { addr, .. } => *addr = mv(*addr),
+        InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => *addr = mv(*addr),
         InstData::Store { value, addr, .. } | InstData::AtomicStore { value, addr, .. } => {
             *value = mv(*value);
             *addr = mv(*addr);
@@ -5333,6 +5790,7 @@ pub(crate) fn remap_fixed(d: &mut InstData, mv: impl Fn(Value) -> Value) {
         | InstData::Vconst { .. }
         | InstData::VariadicStart
         | InstData::StackAddr { .. }
+        | InstData::Lifetime { .. }
         | InstData::SymbolAddr { .. }
         | InstData::TlsAddr { .. }
         | InstData::Fence { .. }
@@ -5657,8 +6115,178 @@ block0(x: i32):
         assert!(!text.contains("call @describe_pair") && !text.contains("call @inform"), "{text}");
         assert!(text.contains("call @plain") && text.contains("call @spin"), "{text}");
         assert!(text.contains("iadd"), "{text}");
-        let plain = m.decls.func_by_name("plain").unwrap();
-        assert!(m.body(plain).is_some());
+        // The two that every call took are gone; the others stay.
+        let has_body = |name: &str| m.body(m.decls.func_by_name(name).unwrap()).is_some();
+        assert!(!has_body("describe_pair") && !has_body("inform"));
+        assert!(has_body("plain") && has_body("spin") && has_body("f"));
+    }
+
+    /// The bodies `O0` removes are those of the `alwaysinline` functions it
+    /// inlined that nothing references any more. One stays when another
+    /// object can name it, when its address is taken (in a body, in a data
+    /// object), when it is the personality routine, and when a call kept it
+    /// (here: the callee needs a target feature its caller lacks). No other
+    /// function goes, reached or not, and no data object.
+    #[test]
+    fn o0_removes_only_the_inlined_bodies_nothing_references() {
+        let src = r#"
+decl @describe(i32) import
+func @exported(i32) export alwaysinline {
+block0(x: i32):
+  call @describe(x)
+  return
+}
+func @in_body(i32) local alwaysinline {
+block0(x: i32):
+  call @describe(x)
+  return
+}
+func @in_data(i32) local alwaysinline {
+block0(x: i32):
+  call @describe(x)
+  return
+}
+func @from_kept(i32) local alwaysinline {
+block0(x: i32):
+  call @describe(x)
+  return
+}
+func @keeps_another(i32) local alwaysinline {
+block0(x: i32):
+  p = symbol_addr @from_kept
+  return
+}
+func @from_unreached(i32) local alwaysinline {
+block0(x: i32):
+  call @describe(x)
+  return
+}
+func @unreached(i32) local {
+block0(x: i32):
+  p = symbol_addr @from_unreached
+  call @leaf(x)
+  return
+}
+func @wide(i32) local alwaysinline target_features "avx2" {
+block0(x: i32):
+  call @describe(x)
+  return
+}
+func @pers(i32) local alwaysinline {
+block0(x: i32):
+  call @describe(x)
+  return
+}
+func @leaf(i32) local alwaysinline {
+block0(x: i32):
+  call @describe(x)
+  return
+}
+func @chain(i32) local alwaysinline {
+block0(x: i32):
+  call @leaf(x)
+  return
+}
+data @table local rodata align 8 zero 8 reloc 0 @in_data
+data @unused local rodata align 8 = "\01\00\00\00\00\00\00\00"
+func @f(i32) export {
+block0(x: i32):
+  call @exported(x)
+  call @in_body(x)
+  p = symbol_addr @in_body
+  call @in_data(x)
+  q = symbol_addr @keeps_another
+  call @wide(x)
+  call @pers(x)
+  call @chain(x)
+  return
+}
+personality @pers
+"#;
+        let mut m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+        let f = m.decls.func_by_name("f").unwrap();
+        let before = m.clone();
+        assert!(inline_always(&mut m.clone()), "calls took bodies");
+        crate::optimize_module(&mut m, OptLevel::O0);
+        verify_module(&m).unwrap();
+        let text = forge_ir::print::function_to_string(m.body(f).unwrap(), Some(&m.decls));
+        // Every call but the one that needs `avx2` took its body.
+        assert_eq!(text.matches("call @describe(").count(), 5, "{text}");
+        assert_eq!(text.matches("call @").count() - text.matches("call @describe(").count(), 1, "{text}");
+        assert!(text.contains("call @wide("), "{text}");
+        let has_body = |name: &str| m.body(m.decls.func_by_name(name).unwrap()).is_some();
+        for kept in ["exported", "in_body", "in_data", "from_kept", "keeps_another", "from_unreached", "unreached", "wide", "pers", "f"] {
+            assert!(has_body(kept), "@{kept} lost its body");
+        }
+        // `leaf` went into `chain` and into `unreached`, `chain` into `f`.
+        assert!(!has_body("leaf") && !has_body("chain"));
+        assert_eq!(m.decls.datas.len(), before.decls.datas.len());
+        assert!(m.decls.data_by_name("unused").is_some());
+        // Nothing but the bodies changed hands: same declarations.
+        assert_eq!(m.decls.funcs.len(), before.decls.funcs.len());
+        for (a, b) in m.decls.funcs.iter().zip(&before.decls.funcs) {
+            assert_eq!((&a.name, a.linkage, a.inline), (&b.name, b.linkage, b.inline));
+        }
+    }
+
+    /// Without a call to inline, `O0` leaves the module as it is: an
+    /// `alwaysinline` function nothing calls keeps its body.
+    #[test]
+    fn o0_without_an_inlined_call_removes_nothing() {
+        let src = r#"
+func @lonely(i32) -> i32 local alwaysinline {
+block0(x: i32):
+  return x
+}
+func @f(i32) -> i32 export {
+block0(x: i32):
+  return x
+}
+"#;
+        let mut m = parse_module(src).unwrap();
+        let before = forge_ir::print::module_to_string(&m);
+        assert!(!inline_always(&mut m.clone()), "no call took a body");
+        crate::optimize_module(&mut m, OptLevel::O0);
+        assert_eq!(forge_ir::print::module_to_string(&m), before);
+    }
+
+    /// What `O0` computes does not change: the callers run their copies.
+    #[test]
+    fn o0_inlined_callers_compute_the_same_without_the_removed_bodies() {
+        let src = r#"
+func @twice(i64) -> i64 local alwaysinline {
+block0(x: i64):
+  y = iadd x, x
+  return y
+}
+func @plus_twice(i64, i64) -> i64 local alwaysinline {
+block0(a: i64, b: i64):
+  t = call @twice(b)
+  r = iadd a, t
+  return r
+}
+func @f(i64, i64) -> i64 export {
+block0(a: i64, b: i64):
+  r = call @plus_twice(a, b)
+  s = call @twice(r)
+  return s
+}
+"#;
+        let before = parse_module(src).unwrap();
+        let mut after = before.clone();
+        crate::optimize_module(&mut after, OptLevel::O0);
+        verify_module(&after).unwrap();
+        let f = after.decls.func_by_name("f").unwrap();
+        assert!(after.body(after.decls.func_by_name("twice").unwrap()).is_none());
+        assert!(after.body(after.decls.func_by_name("plus_twice").unwrap()).is_none());
+        for (a, b) in [(1, 2), (-7, 40), (i64::MAX, 3)] {
+            let args = [Val::i64(a), Val::i64(b)];
+            assert_eq!(
+                run_outcome(&after, f, &args, 100).result.unwrap(),
+                run_outcome(&before, f, &args, 100).result.unwrap()
+            );
+        }
     }
 
     /// `-Copt-level=z` copies a body of a few instructions that `-O2` takes
@@ -5859,6 +6487,48 @@ block2:
                 }
                 check_run(&orig, &opt, name, &[11, 3]);
             }
+        }
+    }
+
+    /// `sha1_digest_round_x4(abcd, work, 0)`: a `match` on the round's
+    /// index, each arm a round function. The call is charged the arm its
+    /// constant leaves, and a large caller judges it on that charge, not on
+    /// the arms together.
+    #[test]
+    fn big_o3_callers_take_what_a_constant_leaves_of_a_callee() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let caller = work("q", "x", "y");
+        let arms: String = ["a", "b", "c", "d", "e"].iter().enumerate().map(|(k, p)| format!("block{}:\n{}  return {p}24\n", k + 1, chain(p, "x", "y", 24))).collect();
+        let src = format!(
+            r#"func @round(i64, i64, i64) -> i64 local {{
+block0(x: i64, y: i64, i: i64):
+  switch i, block5 [0: block1, 1: block2, 2: block3, 3: block4]
+{arms}}}
+func @large(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+{caller}  zero = iconst.i64 0
+  two = iconst.i64 2
+  r = call @round(q80, y, zero)
+  s = call @round(r, y, two)
+  return s
+}}
+func @unknown(i64, i64) -> i64 export {{
+block0(x: i64, y: i64):
+{caller}  r = call @round(q80, x, y)
+  s = call @round(r, x, y)
+  return s
+}}
+"#
+        );
+        let (orig, opt) = optimize_early(&src);
+        assert!(!calls(&opt, "large", "round"), "{opt}");
+        // The five arms together are too much for the same caller.
+        assert!(calls(&opt, "unknown", "round"), "{opt}");
+        for args in [[11, 3], [0, 0], [5, 1], [7, 2]] {
+            check_run(&orig, &opt, "large", &args);
+            check_run(&orig, &opt, "unknown", &args);
         }
     }
 
@@ -8301,6 +8971,42 @@ block1:
         check_run(&orig, &opt, "match8_caller", &[0, 7, 3]);
     }
 
+    /// A callee whose only call is in an `#[inline(always)]` body is called
+    /// once per copy of that body (see `spread_always_inline_sites`): one
+    /// copied into three callers, directly or through another such body,
+    /// does not give its callee the single-site limit, so the callee stays
+    /// one out-of-line copy instead of three inlined ones (the soft AES
+    /// rounds of the RustCrypto `aes` crate). Copied once, it still does.
+    #[test]
+    fn single_call_in_copied_always_inline_body_is_not_single_site() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        let heavy_body = chain("v", "x", "y", 250); // cost ~501: over O3_FEW_THRESHOLD (400), under the single-site 1000
+        let mut src = String::from("decl @sink(i64) import nounwind\n");
+        for name in ["heavy_a", "heavy_b", "heavy_c"] {
+            writeln!(src, "func @{name}(i64, i64) -> i64 local {{\nblock0(x: i64, y: i64):\n{heavy_body}  call @sink(v250)\n  return v250\n}}").unwrap();
+        }
+        // `wrap_a`: copied into three callers. `wrap_b`: copied into
+        // `outer_b`, itself copied into three callers. `wrap_c`: copied
+        // into its one caller.
+        for (wrap, callee) in [("wrap_a", "heavy_a"), ("wrap_b", "heavy_b"), ("wrap_c", "heavy_c")] {
+            writeln!(src, "func @{wrap}(i64, i64) -> i64 local alwaysinline {{\nblock0(x: i64, y: i64):\n  r = call @{callee}(x, y)\n  return r\n}}").unwrap();
+        }
+        src.push_str("func @outer_b(i64, i64) -> i64 local alwaysinline {\nblock0(x: i64, y: i64):\n  r = call @wrap_b(x, y)\n  return r\n}\n");
+        for (caller, wrap) in [("a1", "wrap_a"), ("a2", "wrap_a"), ("a3", "wrap_a"), ("b1", "outer_b"), ("b2", "outer_b"), ("b3", "outer_b"), ("c1", "wrap_c")] {
+            writeln!(src, "func @{caller}(i64, i64) -> i64 export {{\nblock0(x: i64, y: i64):\n  r = call @{wrap}(x, y)\n  return r\n}}").unwrap();
+        }
+        let (orig, opt) = optimize_early(&src);
+        for (caller, callee) in [("a1", "heavy_a"), ("a2", "heavy_a"), ("a3", "heavy_a"), ("b1", "heavy_b"), ("b2", "heavy_b"), ("b3", "heavy_b")] {
+            assert!(calls(&opt, caller, callee), "{caller} must call the shared {callee}, not a copy of it:\n{opt}");
+        }
+        assert!(!calls(&opt, "c1", "heavy_c"), "a single-site callee of a wrapper copied once must still inline:\n{opt}");
+        for name in ["a1", "a2", "a3", "b1", "b2", "b3", "c1"] {
+            check_run(&orig, &opt, name, &[7, 3]);
+        }
+    }
+
     #[test]
     fn large_inline_hint_obeys_footprint_and_many_sites_while_small_hint_inlines() {
         if crate::options().inline_threshold.is_some() {
@@ -10291,6 +10997,779 @@ block0(dst: i64, src: i64, k: i64, v: v256, w: v256):
                 calls(&opt, "big_v3_caller", "looping_v256_leaf"),
                 "looping target_features leaf must NOT inline as feature_leaf at {level:?}"
             );
+        }
+    }
+
+    /// A leaf of scalar work under `-Ctarget-cpu=x86-64-v3` that compares the
+    /// 32 bytes at `p` and `q` as the frontend's `raw_eq` does (`vector_eq`):
+    /// two `v128` compares, a `vband`, and `reduce` to a scalar
+    /// (`vbitmask.i8x16` on x86-64, `vreduce_umin.i32x4` on AArch64).
+    fn eq32_leaf(name: &str, reduce: &str) -> String {
+        let mut s = format!(
+            "func @{name}(i64, i64, i64) -> i64 local inlinehint target_features \"avx2,fma\" {{\nblock0(p: i64, q: i64, a: i64):\n  a0 = load.v128 notrap p\n  b0 = load.v128 notrap q\n  a1 = load.v128 notrap p+16\n  b1 = load.v128 notrap q+16\n  e0 = vicmp.i8x16 eq a0, b0\n  e1 = vicmp.i8x16 eq a1, b1\n  e = vband.i8x16 e0, e1\n  m = {reduce} e\n  mm = uext.i64 m\n"
+        );
+        let mut prev = String::from("mm");
+        for k in 0..24 {
+            writeln!(s, "  s{k} = iadd {prev}, a").unwrap();
+            prev = format!("s{k}");
+        }
+        writeln!(s, "  return {prev}\n}}").unwrap();
+        s
+    }
+
+    #[test]
+    fn v128_compare_to_mask_leaf_under_all_avx2_does_not_bypass_inline_caps() {
+        // Under `-Ctarget-cpu=x86-64-v3`, every function carries
+        // `target_features`, and `[u8; 32] == [u8; 32]` compares on `v128`
+        // lanes. Lanes only reduced to a scalar are not SIMD work: such a
+        // leaf answers to `REPEAT_MAX` and `max_size` like any other, where
+        // a kernel that makes a vector of its lanes is a SIMD leaf (see
+        // `v128_lane_kernel_is_a_simd_leaf`).
+        let mut src = eq32_leaf("eq32_x86", "vbitmask.i8x16");
+        src.push_str(&eq32_leaf("eq32_arm64", "vreduce_umin.i32x4"));
+        src.push_str(&alignr128_kernel("alignr128", AVX2_FEATURES));
+        src.push_str(
+            "func @big_v3_caller(i64, i64, i64) -> i64 export target_features \"avx2,fma\" {\nblock0(p: i64, q: i64, k: i64):\n",
+        );
+        let mut prev = String::from("k");
+        for (i, leaf) in ["eq32_x86", "eq32_arm64"].iter().flat_map(|l| [l; 6]).enumerate() {
+            writeln!(src, "  t{i} = call @{leaf}(p, q, {prev})").unwrap();
+            prev = format!("t{i}");
+        }
+        // Past the caller's size limit.
+        for i in 0..1800 {
+            writeln!(src, "  pad{i} = iadd {prev}, k").unwrap();
+            prev = format!("pad{i}");
+        }
+        writeln!(src, "  return {prev}\n}}").unwrap();
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        for (name, simd) in [("eq32_x86", false), ("eq32_arm64", false), ("alignr128", true)] {
+            let b = orig.body(orig.decls.func_by_name(name).unwrap()).unwrap();
+            assert_eq!(has_simd_or_intrinsic(b, &orig.decls), simd, "{name} must {}count as SIMD work", if simd { "" } else { "not " });
+        }
+        for leaf in ["eq32_x86", "eq32_arm64"] {
+            let b = orig.body(orig.decls.func_by_name(leaf).unwrap()).unwrap();
+            assert!(inline_cost(b) <= FEATURE_LEAF_MAX, "{leaf} must be small enough for a feature leaf");
+        }
+        for level in [OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+            let mut opt = orig.clone();
+            crate::optimize_module(&mut opt, level);
+            verify_module(&opt).unwrap();
+            for leaf in ["eq32_x86", "eq32_arm64"] {
+                assert!(calls(&opt, "big_v3_caller", leaf), "{leaf} must NOT bypass REPEAT_MAX/max_size as a feature leaf at {level:?}");
+            }
+        }
+    }
+
+    /// The target features of `#[target_feature(enable = "avx2")]`,
+    /// `"avx"` and `"sse4.2"` past the x86-64 baseline, as the frontend
+    /// records them: rustc's `asm_target_features`, which closes each set
+    /// under the features it implies.
+    const AVX2_FEATURES: &str = "avx,avx2,sse3,sse4.1,sse4.2,ssse3";
+    const AVX_FEATURES: &str = "avx,sse3,sse4.1,sse4.2,ssse3";
+    const FMA_FEATURES: &str = "avx,fma,sse3,sse4.1,sse4.2,ssse3";
+    const SSE42_FEATURES: &str = "sse3,sse4.1,sse4.2,ssse3";
+
+    /// A `fearless_simd`-style `alignr` kernel: an `#[inline]`
+    /// `#[target_feature]` function that matches on a shift its callers
+    /// know, with a different vector operation chain in each of 16 arms.
+    fn alignr_kernel(name: &str, features: &str) -> String {
+        alignr_kernel_of(name, features, 16)
+    }
+
+    /// [`alignr_kernel`] with `arms` arms, each 16 past the first one more
+    /// operation long.
+    fn alignr_kernel_of(name: &str, features: &str, arms: usize) -> String {
+        const OPS: [&str; 4] = ["viadd.i32x8", "vbxor.i64x4", "vimul.i32x8", "viadd.i8x32"];
+        let cases: Vec<String> = (0..arms).map(|k| format!("{k}: block{}", k + 1)).collect();
+        let mut s = format!(
+            "func @{name}(v256, v256, i64) -> v256 local inlinehint target_features \"{features}\" {{\nblock0(a: v256, b: v256, shift: i64):\n  switch shift, block{} [{}]\n",
+            arms + 1,
+            cases.join(", ")
+        );
+        for k in 0..arms {
+            let (x, y) = if k / 4 % 2 == 0 { ("a", "b") } else { ("b", "a") };
+            let z = if k / 8 % 2 == 0 { "b" } else { "a" };
+            writeln!(s, "block{}:", k + 1).unwrap();
+            writeln!(s, "  t{k}a = {} {x}, {y}", OPS[k % 4]).unwrap();
+            writeln!(s, "  t{k}b = {} t{k}a, {y}", OPS[(k + 1) % 4]).unwrap();
+            writeln!(s, "  t{k}c = {} t{k}b, {z}", OPS[(k + 2) % 4]).unwrap();
+            let mut last = format!("t{k}d");
+            writeln!(s, "  {last} = {} t{k}c, t{k}a", OPS[(k + 3) % 4]).unwrap();
+            for j in 0..k / 16 {
+                writeln!(s, "  t{k}e{j} = {} {last}, {x}", OPS[(k + j) % 4]).unwrap();
+                last = format!("t{k}e{j}");
+            }
+            writeln!(s, "  return {last}").unwrap();
+        }
+        writeln!(s, "block{}:\n  return a\n}}", arms + 1).unwrap();
+        s
+    }
+
+    /// A `fearless_simd`-style `alignr` kernel on `v128`s: one shuffle per
+    /// arm, as `dyn_alignr_128` is once `_mm_alignr_epi8` is inlined.
+    fn alignr128_kernel(name: &str, features: &str) -> String {
+        let cases: Vec<String> = (0..16).map(|k| format!("{k}: block{}", k + 1)).collect();
+        let mut s = format!(
+            "func @{name}(v128, v128, i64) -> v128 local inlinehint target_features \"{features}\" {{\nblock0(a: v128, b: v128, shift: i64):\n  switch shift, block17 [{}]\n",
+            cases.join(", ")
+        );
+        for k in 0..16 {
+            let idx: Vec<String> = (k..k + 16).map(|i| i.to_string()).collect();
+            writeln!(s, "block{}:\n  t{k} = shuffle b, a, [{}]\n  return t{k}", k + 1, idx.join(", ")).unwrap();
+        }
+        s.push_str("block17:\n  return a\n}\n");
+        s
+    }
+
+    /// `kernel` (of `ty` vectors and a shift) behind `fearless_simd`'s
+    /// layers: `#[inline(always)]` `slide` methods that know the shift, a
+    /// large `#[inline(always)]` `run_strips` that calls them, and its
+    /// `vectorize_*` dispatch for `avx2`, `sse4.2` and the baseline.
+    fn simd_dispatch(kernel: &str, ty: &str) -> String {
+        let mut src = String::new();
+        for (name, shift) in [("slide1", 4), ("slide7", 12)] {
+            writeln!(
+                src,
+                "func @{name}({ty}, {ty}) -> {ty} local alwaysinline {{\nblock0(a: {ty}, b: {ty}):\n  s = iconst.i64 {shift}\n  r = call @{kernel}(a, b, s)\n  return r\n}}"
+            )
+            .unwrap();
+        }
+        writeln!(
+            src,
+            "func @run_strips(i64, {ty}, {ty}) -> {ty} local alwaysinline {{\nblock0(n: i64, a: {ty}, b: {ty}):\n  r0 = call @slide1(a, b)\n  r1 = call @slide7(r0, b)\n  r2 = call @slide1(r1, a)\n  r3 = call @slide7(r2, a)"
+        )
+        .unwrap();
+        // Past the size limit of the `vectorize_*` that takes it.
+        let mut pad = String::from("n");
+        for k in 0..3200 {
+            let next = format!("pad{k}");
+            writeln!(src, "  {next} = iadd {pad}, n").unwrap();
+            pad = next;
+        }
+        writeln!(src, "  z = iconst.i64 0\n  c = icmp eq {pad}, z\n  brif c, block1, block2\nblock1:\n  return r3\nblock2:\n  return r2\n}}").unwrap();
+        for (name, features) in [("vectorize_avx2", Some(AVX2_FEATURES)), ("vectorize_sse4_2", Some(SSE42_FEATURES)), ("vectorize_fallback", None)] {
+            let tf = features.map(|f| format!(" target_features \"{f}\"")).unwrap_or_default();
+            writeln!(
+                src,
+                "func @{name}(i64, {ty}, {ty}) -> {ty} export{tf} {{\nblock0(n: i64, a: {ty}, b: {ty}):\n  r = call @run_strips(n, a, b)\n  return r\n}}"
+            )
+            .unwrap();
+        }
+        src
+    }
+
+    /// Optimizes [`simd_dispatch`] at O2 and O3: `vectorize_avx2` must take
+    /// every call of `kernel`, the callers without `avx2` none, and each
+    /// must compute what it did.
+    fn check_simd_dispatch(src: &str, kernel: &str, args: &[forge_interp::Val]) {
+        let orig = parse_module(src).unwrap();
+        verify_module(&orig).unwrap();
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let mut opt = orig.clone();
+            crate::optimize_module(&mut opt, level);
+            verify_module(&opt).unwrap();
+            assert!(!calls(&opt, "vectorize_avx2", kernel), "vectorize_avx2 must inline every {kernel} call at {level:?}:\n{opt}");
+            assert!(calls(&opt, "vectorize_sse4_2", kernel), "an sse4.2 caller must not inline the avx2 {kernel} at {level:?}");
+            assert!(calls(&opt, "vectorize_fallback", kernel), "a baseline caller must not inline the avx2 {kernel} at {level:?}");
+            for name in ["vectorize_avx2", "vectorize_sse4_2", "vectorize_fallback"] {
+                let expected = forge_interp::run_outcome(&orig, orig.decls.func_by_name(name).unwrap(), args, 100_000);
+                let got = forge_interp::run_outcome(&opt, opt.decls.func_by_name(name).unwrap(), args, 100_000);
+                forge_interp::check_refines(&expected, &got).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn feature_leaf_is_judged_by_what_constant_arguments_leave_of_it() {
+        // `fearless_simd`'s `slide_f32x8::<N>` calls the `#[inline]`
+        // `#[target_feature]` `cross_block_alignr_256x1` kernel with a
+        // constant shift. Its 16 `alignr` arms cost more than
+        // `FEATURE_LEAF_MAX`; the shift leaves one. `run_strips` grows its
+        // `vectorize_avx2` past its size limit before the kernel calls it
+        // carries are looked at again there: they must inline all the same.
+        let mut src = alignr_kernel("alignr", AVX2_FEATURES);
+        src.push_str(&simd_dispatch("alignr", "v256"));
+        let m = parse_module(&src).unwrap();
+        let cost = inline_cost(m.body(m.decls.func_by_name("alignr").unwrap()).unwrap());
+        assert!(cost > FEATURE_LEAF_MAX, "the kernel must be too large for a feature leaf by itself");
+        assert!(cost <= PRUNED_MAX * FEATURE_LEAF_MAX, "a call site may copy the whole kernel");
+        for shift in [4, 12] {
+            assert!(pruned(&src, "alignr", &[(2, shift)]) <= FEATURE_LEAF_MAX, "a known shift must leave a feature leaf");
+        }
+        let a = forge_interp::Val::v256(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10, 0x1112_1314_1516_1718_191a_1b1c_1d1e_1f20);
+        let b = forge_interp::Val::v256(0x2122_2324_2526_2728_292a_2b2c_2d2e_2f30, 0x3132_3334_3536_3738_393a_3b3c_3d3e_3f40);
+        check_simd_dispatch(&src, "alignr", &[forge_interp::Val::new(Type::I64, 3), a, b]);
+    }
+
+    #[test]
+    fn feature_leaf_site_copies_at_most_pruned_max_leaves() {
+        // A call site that knows the shift copies the whole kernel before
+        // the shift prunes it: past `PRUNED_MAX` leaves of body, the arm it
+        // leaves does not make the kernel a feature leaf there, and a caller
+        // past its size limit keeps the call.
+        let mut src = alignr_kernel_of("alignr", AVX2_FEATURES, 64);
+        src.push_str(&simd_dispatch("alignr", "v256"));
+        let m = parse_module(&src).unwrap();
+        verify_module(&m).unwrap();
+        assert!(inline_cost(m.body(m.decls.func_by_name("alignr").unwrap()).unwrap()) > PRUNED_MAX * FEATURE_LEAF_MAX, "the kernel must be too large to copy whole");
+        for shift in [4, 12] {
+            assert!(pruned(&src, "alignr", &[(2, shift)]) <= FEATURE_LEAF_MAX, "a known shift must leave a feature leaf");
+        }
+        for level in [OptLevel::O2, OptLevel::O3] {
+            let mut opt = m.clone();
+            crate::optimize_module(&mut opt, level);
+            verify_module(&opt).unwrap();
+            assert!(calls(&opt, "vectorize_avx2", "alignr"), "vectorize_avx2 must keep its calls of a kernel too large to copy at {level:?}");
+        }
+    }
+
+    #[test]
+    fn v128_lane_kernel_is_a_simd_leaf() {
+        // `dyn_alignr_128`: a kernel that only shuffles `v128`s is SIMD
+        // work, unlike a 16-byte copy (see
+        // `v128_only_leaf_under_all_avx2_does_not_bypass_inline_caps`).
+        let mut src = alignr128_kernel("alignr128", AVX2_FEATURES);
+        src.push_str(&simd_dispatch("alignr128", "v128"));
+        let a = forge_interp::Val::new(Type::V128, 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10);
+        let b = forge_interp::Val::new(Type::V128, 0x2122_2324_2526_2728_292a_2b2c_2d2e_2f30);
+        check_simd_dispatch(&src, "alignr128", &[forge_interp::Val::new(Type::I64, 3), a, b]);
+    }
+
+    #[test]
+    fn nested_inline_always_simd_helpers_inline_only_into_callers_with_their_features() {
+        // A caller with `avx2` takes callees that need what `avx2` implies
+        // (`avx`, `sse4.2`) or `avx2` itself, through two levels of
+        // `#[inline(always)]` wrappers without target features and a
+        // kernel calling kernels. A caller without the features a callee
+        // needs keeps the call: its instructions could fault there.
+        let src = format!(
+            r#"
+func @sse42_op(v128, v128) -> v128 local inlinehint target_features "{SSE42_FEATURES}" {{
+block0(a: v128, b: v128):
+  c = viadd.i64x2 a, b
+  return c
+}}
+func @avx_op(v256, v256) -> v256 local inlinehint target_features "{AVX_FEATURES}" {{
+block0(a: v256, b: v256):
+  c = vfadd.f64x4 a, b
+  return c
+}}
+func @avx2_op(v256, v256) -> v256 local inlinehint target_features "{AVX2_FEATURES}" {{
+block0(a: v256, b: v256):
+  c = viadd.i32x8 a, b
+  return c
+}}
+func @avx2_nested(v256, v256) -> v256 local inlinehint target_features "{AVX2_FEATURES}" {{
+block0(a: v256, b: v256):
+  x = call @avx_op(a, b)
+  y = call @avx2_op(x, b)
+  return y
+}}
+func @kernel_wrap(v256, v256) -> v256 local alwaysinline {{
+block0(a: v256, b: v256):
+  r = call @avx2_nested(a, b)
+  return r
+}}
+func @slide_wrap(v256, v256) -> v256 local alwaysinline {{
+block0(a: v256, b: v256):
+  r = call @kernel_wrap(a, b)
+  s = call @kernel_wrap(r, a)
+  return s
+}}
+func @all(i64, v128, v128, v256, v256) -> v256 local alwaysinline {{
+block0(p: i64, x: v128, y: v128, a: v256, b: v256):
+  w = call @sse42_op(x, y)
+  store notrap w, p
+  c = call @avx_op(a, b)
+  d = call @avx2_op(c, b)
+  e = call @slide_wrap(d, a)
+  return e
+}}
+"#
+        );
+        let mut src = src;
+        for (name, features) in [
+            ("caller_avx2", Some(AVX2_FEATURES)),
+            ("caller_fma", Some(FMA_FEATURES)),
+            ("caller_sse42", Some(SSE42_FEATURES)),
+            ("caller_baseline", None),
+        ] {
+            let tf = features.map(|f| format!(" target_features \"{f}\"")).unwrap_or_default();
+            writeln!(
+                src,
+                "func @{name}(i64, v128, v128, v256, v256) -> v256 export{tf} {{\nblock0(p: i64, x: v128, y: v128, a: v256, b: v256):\n  r = call @all(p, x, y, a, b)\n  return r\n}}"
+            )
+            .unwrap();
+        }
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        let kernels = ["sse42_op", "avx_op", "avx2_op", "avx2_nested"];
+        // What each caller may take: its features cover the callee's.
+        let takes: [(&str, &[&str]); 4] = [
+            ("caller_avx2", &kernels),
+            ("caller_fma", &["sse42_op", "avx_op"]),
+            ("caller_sse42", &["sse42_op"]),
+            ("caller_baseline", &[]),
+        ];
+        for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::O3] {
+            let mut opt = orig.clone();
+            crate::optimize_module(&mut opt, level);
+            verify_module(&opt).unwrap();
+            for (caller, inlined) in takes {
+                for callee in kernels {
+                    let kept = calls(&opt, caller, callee);
+                    if !inlined.contains(&callee) {
+                        assert!(kept, "{caller} must keep its call of {callee} at {level:?}:\n{opt}");
+                    } else if level > OptLevel::O0 {
+                        assert!(!kept, "{caller} must inline {callee} at {level:?}:\n{opt}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// `pruned_cost` of `name` in `src` when its params `consts` are known.
+    fn pruned(src: &str, name: &str, consts: &[(usize, u128)]) -> usize {
+        let m = parse_module(src).unwrap();
+        verify_module(&m).unwrap();
+        pruned_cost(m.body(m.decls.func_by_name(name).unwrap()).unwrap(), consts, &m.decls, &[])
+    }
+
+    /// A carry of limb `i` of `z` into limb `i + 1`: 26 bits stay in an even
+    /// limb and 25 in an odd one, which mixes its carry in another way.
+    /// `i + 1` is checked against the ten limbs.
+    const CARRY: &str = r#"func @carry(i64, i64) local {
+block0(z: i64, i: i64):
+  one = iconst.i64 1
+  three = iconst.i64 3
+  ten = iconst.i64 10
+  n = iadd i, one
+  ok = icmp ult n, ten
+  brif ok, block1, block5
+block1:
+  ioff = ishl i, three
+  ip = iadd z, ioff
+  noff = ishl n, three
+  np = iadd z, noff
+  x = load.i64 notrap ip
+  y = load.i64 notrap np
+  par = band i, one
+  brif par, block3, block2
+block2:
+  k26 = iconst.i64 26
+  m26 = iconst.i64 67108863
+  c26 = ushr x, k26
+  s26 = iadd y, c26
+  e1 = rotl s26, one
+  e2 = bxor e1, x
+  e3 = isub e2, y
+  e4 = bor e3, c26
+  store notrap e4, np
+  l26 = band x, m26
+  store notrap l26, ip
+  return
+block3:
+  k25 = iconst.i64 25
+  m25 = iconst.i64 33554431
+  k19 = iconst.i64 19
+  c25 = ushr x, k25
+  w25 = imul c25, k19
+  t25 = bxor y, w25
+  s25 = iadd t25, c25
+  o1 = rotr s25, three
+  o2 = isub o1, x
+  o3 = band o2, y
+  o4 = iadd o3, w25
+  store notrap o4, np
+  l25 = band x, m25
+  r25 = rotl l25, one
+  store notrap r25, ip
+  return
+block5: cold
+  trap 1
+}
+"#;
+
+    #[test]
+    fn pruned_cost_computes_the_integers_that_constants_decide() {
+        let whole = {
+            let m = parse_module(CARRY).unwrap();
+            inline_cost(m.body(m.decls.func_by_name("carry").unwrap()).unwrap())
+        };
+        // Nothing known: every block, and both branches.
+        assert_eq!(pruned(CARRY, "carry", &[]), whole);
+        assert!(whole > REPEAT_NOLOOP_COST, "{whole}");
+        // The limb pointer is not an index: nothing is decided.
+        assert_eq!(pruned(CARRY, "carry", &[(0, 4096)]), whole);
+        // An even limb: `i + 1 < 10` and `i & 1` are computed, both branches
+        // are jumps, the offsets are constants. Two address additions, two
+        // loads, the shift, the sum, its four mixing steps, the mask and
+        // two stores are left.
+        assert_eq!(pruned(CARRY, "carry", &[(1, 4)]), 13);
+        // An odd limb: the multiplication, the xor and the rotation as well.
+        assert_eq!(pruned(CARRY, "carry", &[(1, 7)]), 16);
+        const { assert!(REPEAT_NOLOOP_COST >= 16) };
+        // The last limb has no successor: the trap alone.
+        assert_eq!(pruned(CARRY, "carry", &[(1, 9)]), 1);
+        // `u64::MAX + 1` wraps to limb 0, which is in bounds, and
+        // `u64::MAX & 1` is odd.
+        assert_eq!(pruned(CARRY, "carry", &[(1, u64::MAX as u128)]), 16);
+        // Bits above the parameter's type are not part of its value.
+        assert_eq!(pruned(CARRY, "carry", &[(1, (1u128 << 64) | 4)]), 13);
+    }
+
+    #[test]
+    fn pruned_cost_leaves_undefined_integer_operations_alone() {
+        // A division by a known zero is not computed: its trap stays, and
+        // the branch on its result keeps both sides. A known divisor that
+        // is not zero decides it.
+        let src = r#"func @f(i64, i64) -> i64 local {
+block0(x: i64, d: i64):
+  hundred = iconst.i64 100
+  q = udiv hundred, d
+  five = iconst.i64 5
+  small = icmp ult q, five
+  brif small, block1, block2
+block1:
+  a = imul x, x
+  b = iadd a, x
+  return b
+block2:
+  c = bxor x, hundred
+  return c
+}
+"#;
+        // udiv, icmp, brif, two blocks of 2 and 1.
+        assert_eq!(pruned(src, "f", &[(1, 0)]), 6);
+        // 100 / 50 = 2 < 5: block1 alone.
+        assert_eq!(pruned(src, "f", &[(1, 50)]), 2);
+        // 100 / 3 = 33: block2 alone.
+        assert_eq!(pruned(src, "f", &[(1, 3)]), 1);
+        // A signed comparison sees the sign of a narrow constant.
+        let signed = r#"func @g(i32, i64) -> i64 local {
+block0(k: i32, x: i64):
+  zero = iconst.i32 0
+  neg = icmp slt k, zero
+  w = sext.i64 k
+  brif neg, block1, block2
+block1:
+  a = isub x, w
+  return a
+block2:
+  b = imul x, w
+  c = iadd b, x
+  return c
+}
+"#;
+        assert_eq!(pruned(signed, "g", &[(0, 0xffff_ffff)]), 1);
+        assert_eq!(pruned(signed, "g", &[(0, 0x7fff_ffff)]), 2);
+        assert_eq!(pruned(signed, "g", &[(0, 0)]), 2);
+    }
+
+    #[test]
+    fn pruned_cost_charges_nothing_for_a_decided_switch_or_select() {
+        let src = r#"func @pick(i64, i64, i8) -> i64 local {
+block0(x: i64, y: i64, c: i8):
+  switch c, block9 [0: block1, 1: block2, 2: block3, 3: block4, 4: block5, 5: block6]
+block1:
+  a = iadd x, y
+  return a
+block2:
+  b = isub x, y
+  return b
+block3:
+  d = imul x, y
+  return d
+block4:
+  e = bxor x, y
+  return e
+block5:
+  g = band x, y
+  return g
+block6:
+  one = iconst.i8 1
+  odd = band c, one
+  s = select odd, x, y
+  h = iadd s, x
+  return h
+block9: cold
+  trap 1
+}
+"#;
+        // The switch (2 + 6 / 2), six arms and the trap.
+        assert_eq!(pruned(src, "pick", &[]), 5 + 5 + 3 + 1);
+        // One arm: the switch is a jump.
+        assert_eq!(pruned(src, "pick", &[(2, 3)]), 1);
+        // The select of a known condition is its operand.
+        assert_eq!(pruned(src, "pick", &[(2, 5)]), 1);
+        // No case: the default.
+        assert_eq!(pruned(src, "pick", &[(2, 200)]), 1);
+    }
+
+    #[test]
+    fn pruned_cost_frees_private_slots_filled_with_constants() {
+        // A `[u32; 8]` written as four words and read back as one vector,
+        // per `control`: what a caller that knows `control` keeps is the
+        // load of `x`, the permutation and the store.
+        let body = |fill: &str, extra: &str, after: &str| {
+            format!(
+                r#"decl @__forge_x86_vpermd_256(v256, v256) -> v256 import nounwind
+decl @sink(i64) import
+func @shuffle(i64, i64, i8, i64) local {{
+  ss0 = slot 32 align 32
+  ss1 = slot 32 align 32
+block0(out: i64, x: i64, control: i8, w: i64):
+  v = load.v256 notrap x
+  switch control, block9 [0: block1, 1: block2]
+block1:
+  p0 = stack_addr ss0
+  a0 = iconst.i64 4294967296
+  a1 = iconst.i64 12884901890
+  store notrap a0, p0
+  store notrap a1, p0+8
+  store notrap a0, p0+16
+{fill}{extra}  i0 = load.v256 notrap stack p0
+{after}  jump block3(i0)
+block2:
+  p1 = stack_addr ss1
+  b0 = iconst.i64 1
+  store notrap b0, p1
+  store notrap b0, p1+8
+  store notrap b0, p1+16
+  store notrap b0, p1+24
+  i1 = load.v256 notrap stack p1
+  jump block3(i1)
+block3(idx: v256):
+  r = call @__forge_x86_vpermd_256(v, idx)
+  store notrap r, out
+  return
+block9: cold
+  trap 1
+}}
+"#
+            )
+        };
+        let whole = "  store notrap a1, p0+24\n";
+        assert_eq!(pruned(&body(whole, "", ""), "shuffle", &[(2, 0)]), 3);
+        assert_eq!(pruned(&body(whole, "", ""), "shuffle", &[(2, 1)]), 3);
+        // The address, four stores and the load stay when:
+        // one of the words is not a constant,
+        assert_eq!(pruned(&body("  store notrap w, p0+24\n", "", ""), "shuffle", &[(2, 0)]), 3 + 6);
+        // the last word is never written (three stores),
+        assert_eq!(pruned(&body("", "", ""), "shuffle", &[(2, 0)]), 3 + 5);
+        // it is written after the load,
+        assert_eq!(pruned(&body("", "", whole), "shuffle", &[(2, 0)]), 3 + 6);
+        // a store leaves the slot,
+        assert_eq!(pruned(&body("  store notrap a1, p0+28\n", "", ""), "shuffle", &[(2, 0)]), 3 + 6);
+        // a store is volatile,
+        assert_eq!(pruned(&body("  store notrap volatile a1, p0+24\n", "", ""), "shuffle", &[(2, 0)]), 3 + 6);
+        // or something else than a load or a store sees the address: a call
+        // (2 for it),
+        assert_eq!(pruned(&body(whole, "  call @sink(p0)\n", ""), "shuffle", &[(2, 0)]), 3 + 6 + 2);
+        // an addition, or a store of the address itself.
+        assert_eq!(pruned(&body(whole, "  q = iadd p0, w\n", ""), "shuffle", &[(2, 0)]), 3 + 6 + 1);
+        assert_eq!(pruned(&body(whole, "  store notrap p0, out\n", ""), "shuffle", &[(2, 0)]), 3 + 6 + 1);
+        // The other slot is judged alone.
+        assert_eq!(pruned(&body("  store notrap w, p0+24\n", "", ""), "shuffle", &[(2, 1)]), 3);
+    }
+
+    /// Four words on the stack that the entry fills with `seed` and a loop
+    /// stirs `steps` times per turn: read as one vector at the top of the
+    /// loop, the low word written back at its end and read once more after
+    /// it.
+    fn stir(steps: usize) -> String {
+        let mut work = String::new();
+        let mut last = String::from("s");
+        for n in 0..steps {
+            writeln!(work, "  t{n} = {} {last}, k", ["imul", "rotl", "bxor"][n % 3]).unwrap();
+            last = format!("t{n}");
+        }
+        format!(
+            r#"func @stir(i64, i64, i64) -> i64 local {{
+  ss0 = slot 32 align 32
+block0(x: i64, n: i64, seed: i64):
+  p = stack_addr ss0
+  store notrap seed, p
+  store notrap seed, p+8
+  store notrap seed, p+16
+  store notrap seed, p+24
+  jump block1(n)
+block1(left: i64):
+  v = load.v256 notrap stack p
+  s = extractlane.i64x4 v, 0
+  k = iconst.i64 31
+{work}  store notrap {last}, p
+  one = iconst.i64 1
+  next = isub left, one
+  zero = iconst.i64 0
+  more = icmp ne next, zero
+  brif more, block1(next), block2
+block2:
+  r = load.i64 notrap stack p
+  q = bxor r, x
+  return q
+}}
+"#
+        )
+    }
+
+    #[test]
+    fn pruned_cost_keeps_a_slot_that_a_loop_reads_before_it_writes() {
+        let src = stir(20);
+        let whole = {
+            let m = parse_module(&src).unwrap();
+            inline_cost(m.body(m.decls.func_by_name("stir").unwrap()).unwrap())
+        };
+        // The address and the four words; per turn the load, its low lane,
+        // twenty steps, the store, the count, its test and the branch; the
+        // last load and the xor.
+        assert_eq!(whole, 5 + 26 + 2);
+        // A known `seed` is what the first turn reads. The next ones read
+        // what the turn before stored: the load at the top of the loop is no
+        // constant, and neither are the steps, the store or the load after
+        // the loop.
+        assert_eq!(pruned(&src, "stir", &[(2, 5)]), whole);
+        assert_eq!(pruned(&src, "stir", &[(1, 3), (2, 5)]), whole);
+        // Nor when the turn fills the slot after it has read it.
+        let late = src.replace("  store notrap t19, p\n", "  store notrap seed, p\n");
+        assert_ne!(late, src);
+        assert_eq!(pruned(&late, "stir", &[(2, 5)]), whole);
+        // A turn that fills the slot itself before it reads it does read a
+        // constant: the count, its test, the branch and the xor are left.
+        let fill = "  store notrap seed, p\n  store notrap seed, p+8\n  store notrap seed, p+16\n  store notrap seed, p+24\n";
+        let refilled = src
+            .replace("  v = load.v256", &format!("{fill}  v = load.v256"))
+            .replace("  r = load.i64 notrap stack p\n  q = bxor r, x\n", "  q = bxor next, x\n");
+        assert_ne!(refilled, src);
+        assert_eq!(pruned(&refilled, "stir", &[(2, 5)]), 4);
+        // With the load after the loop, which the fill of the last turn does
+        // not reach, the slot stays: its address, nine stores and two loads.
+        let read_after = src.replace("  v = load.v256", &format!("{fill}  v = load.v256"));
+        assert_eq!(pruned(&read_after, "stir", &[(2, 5)]), 4 + 12);
+    }
+
+    #[test]
+    fn pruned_cost_of_a_slot_does_not_depend_on_the_order_of_the_arms() {
+        let steps = |from: &str| {
+            let mut s = format!("  k = iconst.i64 31\n  t0 = imul {from}, k\n");
+            for n in 1..10 {
+                writeln!(s, "  t{n} = {} t{}, k", ["imul", "rotl", "bxor"][n % 3], n - 1).unwrap();
+            }
+            s
+        };
+        let pick = |arms: &str, then: &str, other: &str, join: &str| {
+            format!(
+                "func @pick(i64, i64, i64) -> i64 local {{\n  ss0 = slot 8 align 8\nblock0(x: i64, c: i64, seed: i64):\n  p = stack_addr ss0\n  brif c, {arms}\nblock1:\n{then}block2:\n{other}{join}}}\n"
+            )
+        };
+        // The cost of `pick` with `seed` known, for both orders of the arms
+        // of its `brif` (the order the blocks are walked in).
+        let both = |then: &str, other: &str, join: &str| {
+            let cost = |arms| pruned(&pick(arms, then, other, join), "pick", &[(2, 5)]);
+            let (a, b) = (cost("block1, block2"), cost("block2, block1"));
+            assert_eq!(a, b, "{}", pick("block1, block2", then, other, join));
+            a
+        };
+        // The join reads the slot and works on it.
+        let read = format!("block3:\n  s = load.i64 notrap stack p\n{}  return t9\n", steps("s"));
+        let fill = "  store notrap seed, p\n  jump block3\n";
+        // One arm stores `seed` and the other `x`: the load after the join
+        // is no constant. The address, the branch, two stores, the load and
+        // ten steps.
+        assert_eq!(both(fill, "  store notrap x, p\n  jump block3\n", &read), 15);
+        // Nor when the other arm stores nothing: the fill is on one of the
+        // two paths to the load.
+        assert_eq!(both(fill, "  jump block3\n", &read), 14);
+        // An arm that fills the slot and reads it back itself reads a
+        // constant, whatever the other one stores: its ten steps fold. The
+        // address, the branch, two stores and the load are left.
+        let own = format!("  store notrap seed, p\n  s = load.i64 notrap stack p\n{}  jump block3(t9)\n", steps("s"));
+        assert_eq!(both(&own, "  store notrap x, p\n  jump block3(x)\n", "block3(v: i64):\n  return v\n"), 5);
+        // A store of something else between the fill and the load takes its
+        // bytes back, and those alone: the low word is still `seed` after a
+        // store to the high one.
+        let over = |at: &str| {
+            let then = format!(
+                "  lo = trunc.i32 x\n  store notrap seed, p\n  store notrap lo, p{at}\n  s = load.i32 notrap stack p\n  w = uext.i64 s\n{}  jump block3(t9)\n",
+                steps("w")
+            );
+            both(&then, "  jump block3(x)\n", "block3(v: i64):\n  return v\n")
+        };
+        assert_eq!(over("+4"), 5);
+        assert_eq!(over(""), 15);
+    }
+
+    #[test]
+    fn a_slot_carried_round_a_loop_does_not_hide_copies_from_the_caller_limit() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        // 4 000 calls of a helper of 53 instructions, each with a constant
+        // `seed`. Charged the 4 that a constant slot would leave, a copy is
+        // below `REPEAT_NOLOOP_COST` and every one of them went in: 204 000
+        // instructions.
+        const SITES: usize = 4000;
+        let mut body = String::new();
+        for k in 0..SITES {
+            writeln!(body, "  c{k} = iconst.i64 {}\n  a{} = call @stir(a{k}, n, c{k})", k + 1, k + 1).unwrap();
+        }
+        let src = format!("{}func @user(i64, i64) -> i64 export {{\nblock0(a0: i64, n: i64):\n{body}  return a{SITES}\n}}\n", stir(40));
+        let (_, opt) = optimize_early(&src);
+        let user = opt.body(opt.decls.func_by_name("user").unwrap()).unwrap();
+        let stir = opt.decls.func_by_name("stir").unwrap();
+        let left = user.layout_insts().filter(|&(_, i)| matches!(*user.inst(i), InstData::Call { callee, .. } if callee == stir)).count();
+        let size = inline_cost(user);
+        assert!(size <= MAX_CALLER_SIZE, "{size} instructions, {left} calls left");
+        // A body above `REPEAT_NOLOOP_COST` goes in `REPEAT_MAX` times.
+        assert_eq!(left, SITES - REPEAT_MAX as usize, "{size} instructions");
+    }
+
+    #[test]
+    fn constant_limb_carries_inline_at_every_site() {
+        if crate::options().inline_threshold.is_some() {
+            return;
+        }
+        // Ten limbs on the stack, a carry chain over them: each `carry` is
+        // a handful of instructions once its limb index is known, however
+        // many sites there are (`REPEAT_MAX` counts larger copies only).
+        let chain = |index: &dyn Fn(usize) -> String| {
+            let mut s = String::new();
+            for (k, i) in [0, 4, 1, 5, 2, 6, 3, 7, 8].into_iter().enumerate() {
+                writeln!(s, "  i{k} = {}\n  call @carry(z, i{k})", index(i)).unwrap();
+            }
+            s
+        };
+        let caller = |name: &str, calls: &str| {
+            let mut fill = String::new();
+            let mut sum = String::from("  s0 = iconst.i64 0\n");
+            for k in 0..10 {
+                writeln!(fill, "  m{k} = iconst.i64 {}\n  f{k} = imul x, m{k}\n  store notrap f{k}, z+{}", 0x9E37_79B9u64 + 2 * k, 8 * k).unwrap();
+                writeln!(sum, "  l{k} = load.i64 notrap z+{}\n  r{k} = rotl s{k}, seven\n  s{} = bxor r{k}, l{k}", 8 * k, k + 1).unwrap();
+            }
+            format!(
+                "func @{name}(i64, i64) -> i64 export {{\n  ss0 = slot 80 align 8\nblock0(x: i64, d: i64):\n  z = stack_addr ss0\n  seven = iconst.i64 7\n{fill}{calls}{sum}  return s10\n}}\n"
+            )
+        };
+        let known = caller("known", &chain(&|i| format!("iconst.i64 {i}")));
+        // The same chain with indices that only run time knows.
+        let unknown = caller("unknown", &chain(&|i| format!("iadd d, m{i}")));
+        let src = format!("{CARRY}{known}{unknown}");
+        let orig = parse_module(&src).unwrap();
+        verify_module(&orig).unwrap();
+        let mut opt = orig.clone();
+        crate::optimize_module(&mut opt, OptLevel::O3);
+        verify_module(&opt).unwrap();
+        assert!(!calls(&opt, "known", "carry"), "every constant limb must be inlined:\n{opt}");
+        let left = |m: &Module, name: &str| {
+            let f = m.body(m.decls.func_by_name(name).unwrap()).unwrap();
+            let carry = m.decls.func_by_name("carry").unwrap();
+            f.layout_insts().filter(|&(_, i)| matches!(*f.inst(i), InstData::Call { callee, .. } if callee == carry)).count()
+        };
+        assert_eq!(left(&opt, "unknown"), 9 - REPEAT_MAX as usize, "unknown limbs keep the copy limit:\n{opt}");
+        for x in [0, 1, 0x1234_5678_9abc_def0, u64::MAX, 1 << 63, (1 << 51) - 1] {
+            check_run(&orig, &opt, "known", &[x, 0]);
         }
     }
 }

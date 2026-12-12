@@ -271,7 +271,7 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
             continue;
         }
         for load in &sl.loads {
-            // Offsets are i64 and sizes at most 32 bytes: the ranges are
+            // Offsets are i64 and sizes at most 64 bytes: the ranges are
             // compared exactly in i128 so that an offset near i64::MAX
             // neither overflows nor wraps.
             let lsize = i128::from(load.size);
@@ -305,9 +305,10 @@ pub fn run(f: &mut Function, cx: &PassCtx) -> bool {
                 }
                 // Unwritten bytes, including padding, can be replaced with zero.
                 None if ty == Type::V128 => Some(vconst_data(0)),
-                None if ty == Type::V256 => {
+                None if ty == Type::V256 || ty == Type::V512 => {
                     let (_, z64) = *entry_zero_i64.get_or_insert_with(|| make1(f, InstData::Iconst { ty: Type::I64, imm: 0 }, Type::I64));
-                    Some(InstData::Splat { shape: VecShape::I64x4, arg: z64 })
+                    let shape = if ty == Type::V256 { VecShape::I64x4 } else { VecShape::I64x8 };
+                    Some(InstData::Splat { shape, arg: z64 })
                 }
                 None => const_data(ty, 0),
             };
@@ -354,6 +355,51 @@ impl Derived {
     }
 }
 
+/// Can `i` start a [`const_copies`] rewrite: a copy from a data symbol,
+/// or a store of a value loaded from one?
+pub(crate) fn is_const_copy_candidate(f: &Function, i: Inst) -> bool {
+    let from_data = |a: Value| matches!(f.value_inst_data(f.resolve(a)), Some(InstData::SymbolAddr { sym: Symbol::Data(_), .. }));
+    match *f.inst(i) {
+        InstData::MemOp { kind: MemOpKind::Copy, args: [_, src, _] } => from_data(src),
+        InstData::Store { value, .. } => {
+            matches!(f.value_inst_data(f.resolve(value)), Some(&InstData::Load { addr, .. }) if from_data(addr))
+        }
+        _ => false,
+    }
+}
+
+/// A store into slot `s` (`addr` is its address) that copies a piece of
+/// defined read-only data in place:
+///
+/// ```text
+/// t = load.i64 @g+d       (an integer load, not volatile)
+/// store t, ss+o           (o = the stack address's offset + the store's)
+/// ```
+/// Returns the data and the offset `d - o` at which the slot's bytes sit in
+/// it, when the whole slot fits in the data from there (every read of the
+/// slot then stays inside the data).
+fn ro_piece(f: &Function, cx: &PassCtx, s: u32, flags: MemFlags, value: Value, addr: Value, offset: i32) -> Option<(DataId, i32)> {
+    if flags.contains(MemFlags::VOLATILE) {
+        return None;
+    }
+    let &InstData::StackAddr { offset: base, .. } = f.value_inst_data(addr)? else { return None };
+    let &InstData::Load { ty, flags: lflags, addr: la, offset: lo } = f.value_inst_data(f.resolve(value))? else { return None };
+    if !ty.is_int() || lflags.contains(MemFlags::VOLATILE) {
+        return None;
+    }
+    let &InstData::SymbolAddr { sym: Symbol::Data(g), offset: go } = f.value_inst_data(f.resolve(la))? else { return None };
+    let dd = cx.decls.datas.get(g.index())?;
+    if dd.kind != DataKind::ReadOnly || matches!(dd.linkage, Linkage::Import | Linkage::Weak) {
+        return None;
+    }
+    let size = i64::from(f.slots[s as usize].size);
+    let at_slot = i64::from(base) + i64::from(offset);
+    let at_data = i64::from(go) + i64::from(lo);
+    let at = at_data - at_slot;
+    let fits = at_slot >= 0 && at_slot + i64::from(ty.bytes()) <= size && at >= 0 && at + size <= dd.bytes.len() as i64;
+    (fits && at <= i64::from(i32::MAX)).then_some((g, at as i32))
+}
+
 /// What is known of a slot in [`const_copies`].
 #[derive(Copy, Clone)]
 enum Filled {
@@ -379,8 +425,20 @@ enum Filled {
 /// go (threading leaves one per path). (A
 /// read that the copy does not dominate reads uninitialized bytes: any
 /// value will do, and the data is as readable as the slot was.)
+///
+/// A small constant is copied piece by piece instead (`LENGTH_BASE[i]`
+/// in `miniz_oxide`'s inflate loop, a 64-byte `const [u16; 32]`):
+///
+/// ```text
+/// t0 = load.i64 @table          store t0, ss
+/// t1 = load.i64 @table+8        store t1, ss+8      ...
+/// ```
+/// Each such store writes the bytes the data holds at the same distance
+/// from one base, so the slot again only ever holds that data, whether or
+/// not the pieces cover all of it (bytes no piece writes are uninitialized,
+/// as above).
 pub fn const_copies(f: &mut Function, cx: &PassCtx) -> bool {
-    if f.slots.is_empty() || !f.layout_insts().any(|(_, i)| matches!(f.inst(i), InstData::MemOp { kind: MemOpKind::Copy, .. })) {
+    if f.slots.is_empty() || !f.layout_insts().any(|(_, i)| is_const_copy_candidate(f, i)) {
         return false;
     }
     let ana = crate::util::analyses_rpo(f);
@@ -472,6 +530,23 @@ pub fn const_copies(f: &mut Function, cx: &PassCtx) -> bool {
                             }
                         } else {
                             src == v && len != v
+                        }
+                    }
+                    InstData::Store { flags, value, addr, offset } if f.resolve(addr) == v && f.resolve(value) != v => {
+                        match ro_piece(f, cx, s, flags, value, v, offset) {
+                            Some(from) => match state[s as usize] {
+                                Filled::No => {
+                                    state[s as usize] = Filled::By(from.0, from.1);
+                                    copies.push((i, b, s));
+                                    true
+                                }
+                                Filled::By(g, at) if from == (g, at) => {
+                                    copies.push((i, b, s));
+                                    true
+                                }
+                                _ => false,
+                            },
+                            None => false,
                         }
                     }
                     _ => false,
@@ -608,6 +683,85 @@ block0:
         };
         check(1, false);
         check(8, true);
+    }
+
+    /// `const T: [u16; 8]` indexed at run time: the frontend copies the
+    /// constant into a temporary with integer loads and stores.
+    const PIECEWISE: &str = r#"
+data @ro local rodata align 8 = "0123456789abcdef"
+func @f(i64) -> i16 export {
+  ss0 = slot 16 align 2
+block0(i: i64):
+  g = symbol_addr @ro
+  t0 = load.i64 notrap g
+  s0 = stack_addr ss0
+  store notrap stack t0, s0
+  t1 = load.i64 notrap g+8
+  s1 = stack_addr ss0
+  store notrap stack t1, s1+8
+  s2 = stack_addr ss0
+  p = iadd s2, i
+  v = load.i16 notrap aligned p
+  return v
+}
+"#;
+
+    fn const_copies_of(src: &str) -> (Module, bool) {
+        let mut module = forge_ir::parse::parse_module(src).unwrap();
+        let mut f = module.bodies[0].take().unwrap();
+        let changed = {
+            let cx = PassCtx { decls: &module.decls, level: crate::OptLevel::O2, attrs: None };
+            const_copies(&mut f, &cx)
+        };
+        forge_ir::verify::verify_function(&f, Some(&module.decls)).unwrap();
+        module.bodies[0] = Some(f);
+        (module, changed)
+    }
+
+    fn stores_and_stack_addrs(f: &Function) -> (usize, usize) {
+        let n = |p: fn(&InstData) -> bool| f.layout_insts().filter(|&(_, i)| p(f.inst(i))).count();
+        (n(|d| matches!(d, InstData::Store { .. })), n(|d| matches!(d, InstData::StackAddr { .. })))
+    }
+
+    #[test]
+    fn piecewise_copy_of_read_only_data_reads_the_data() {
+        let (module, changed) = const_copies_of(PIECEWISE);
+        assert!(changed);
+        let f = module.bodies[0].as_ref().unwrap();
+        assert_eq!(stores_and_stack_addrs(f), (0, 0));
+        // The indexed load now reads @ro itself, without the `stack` flag.
+        let load = f.layout_insts().find_map(|(_, i)| match *f.inst(i) {
+            InstData::Load { ty: Type::I16, flags, .. } => Some(flags),
+            _ => None,
+        }).unwrap();
+        assert!(!load.contains(MemFlags::STACK) && load.contains(MemFlags::ALIGNED));
+        let orig = forge_ir::parse::parse_module(PIECEWISE).unwrap();
+        let func = forge_ir::FuncId::new(0);
+        for i in [0i64, 2, 7, 14] {
+            let args = [forge_interp::Val::i64(i)];
+            let want = forge_interp::run_outcome(&orig, func, &args, 1000);
+            assert!(want.result.is_ok());
+            forge_interp::check_refines(&want, &forge_interp::run_outcome(&module, func, &args, 1000)).unwrap();
+        }
+    }
+
+    #[test]
+    fn piecewise_copy_needs_pieces_in_place_from_one_read_only_object() {
+        // A piece taken from another offset of the data than where it lands.
+        let shifted = PIECEWISE.replace("t1 = load.i64 notrap g+8", "t1 = load.i64 notrap g");
+        assert!(!const_copies_of(&shifted).1);
+        // Writable data can change between the copy and the read.
+        let writable = PIECEWISE.replace("local rodata", "local data");
+        assert!(!const_copies_of(&writable).1);
+        // A later store of anything else into the slot.
+        let other = PIECEWISE.replace("  s2 = stack_addr ss0\n", "  s2 = stack_addr ss0\n  store notrap stack i, s2\n");
+        assert!(!const_copies_of(&other).1);
+        // The slot does not fit in the data from the piece's base.
+        let short = PIECEWISE.replace("\"0123456789abcdef\"", "\"0123456789abcde\"");
+        assert!(!const_copies_of(&short).1);
+        // A float piece.
+        let float = PIECEWISE.replace("t1 = load.i64 notrap g+8", "t1 = load.f64 notrap g+8");
+        assert!(!const_copies_of(&float).1);
     }
 
     #[test]

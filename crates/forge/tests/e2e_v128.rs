@@ -763,7 +763,9 @@ int main(void) {
 
 #[test]
 fn v128_rejected_uses_are_clean_errors() {
-    // Variadic vector arguments have no ABI here: a clear error, no panic.
+    // Windows ARM64 homes only x0-x7 for variadic functions, so va_arg has
+    // no vector home area: a clear error, no panic. Darwin and AAPCS64 pass
+    // a variadic vector like a named one.
     let ir = r#"
 decl @vf(i64, ... v128) import
 func @f(v128) export {
@@ -774,10 +776,15 @@ block0(a: v128):
 }
 "#;
     if !common::aarch64() {
-        return; // Only the AArch64 backend rejects variadic vector parameters.
+        return; // Only the AArch64 backend has a vector ABI to reject.
     }
     let m = forge::ir::parse::parse_module(ir).unwrap();
     let opts = forge::CompileOptions { threads: 1, ..common::options() };
-    let e = forge::compile_module(m, &opts).unwrap_err().to_string();
-    assert!(e.contains("variadic v128"), "{e}");
+    let r = forge::compile_module(m, &opts);
+    if common::test_triple().contains("-windows-") {
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("v128"), "{e}");
+    } else {
+        r.unwrap();
+    }
 }

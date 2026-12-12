@@ -180,6 +180,23 @@ pub(crate) fn codegen_const_value<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, const
                     return CValue::by_val(crate::simd::vconst256_bytes(fx, arr), layout);
                 }
             }
+            if matches!(layout.backend_repr, rustc_abi::BackendRepr::SimdVector { .. })
+                && layout.size.bytes() == 64
+                && crate::simd::v512_enabled(fx)
+            {
+                let alloc = fx.tcx.global_alloc(alloc_id).unwrap_memory();
+                let inner = alloc.inner();
+                if inner.mutability == Mutability::Not
+                    && inner.provenance().ptrs().is_empty()
+                    && let Ok(bytes) = inner.get_bytes_strip_provenance(
+                        fx,
+                        rustc_middle::mir::interpret::alloc_range(offset, rustc_abi::Size::from_bytes(64)),
+                    )
+                    && let Ok(arr) = <[u8; 64]>::try_from(bytes)
+                {
+                    return CValue::by_val(crate::simd::vconst512_bytes(fx, arr), layout);
+                }
+            }
             let p = pointer_for_allocation(fx, alloc_id);
             CValue::by_ref(Pointer::new(p).offset_i64(fx, offset.bytes() as i64), layout)
         }
@@ -246,7 +263,8 @@ fn static_linkage(tcx: ty::TyCtxt<'_>, def_id: DefId) -> Linkage {
         match linkage {
             RLinkage::External => Linkage::Export,
             RLinkage::Internal => Linkage::Local,
-            RLinkage::ExternalWeak | RLinkage::WeakAny | RLinkage::WeakODR => Linkage::Weak,
+            // `linkonce` is a weak definition the linker may also drop when nothing refers to it: as for functions, keeping it is one way to honor it.
+            RLinkage::ExternalWeak | RLinkage::WeakAny | RLinkage::WeakODR | RLinkage::LinkOnceAny | RLinkage::LinkOnceODR => Linkage::Weak,
             l => tcx.dcx().fatal(format!("unsupported static linkage {l:?}")),
         }
     } else if tcx.is_reachable_non_generic(def_id) {

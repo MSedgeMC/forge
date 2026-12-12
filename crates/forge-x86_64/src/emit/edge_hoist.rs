@@ -116,7 +116,7 @@ fn succs(mi: &MInst, jt: &[u32], out: &mut Vec<u32>) -> Option<()> {
         MInst::CondBr { taken, not_taken, .. } => out.extend([taken, not_taken]),
         MInst::CmpBr3 { eq, lt, gt } => out.extend([eq, lt, gt]),
         MInst::JumpTable { start, len, .. } => out.extend_from_slice(&jt[start as usize..(start + len) as usize]),
-        MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::Trap { .. } => {}
+        MInst::Ret { .. } | MInst::TailCall { .. } | MInst::TailCallInd { .. } | MInst::TailCallIndMem { .. } | MInst::Trap { .. } => {}
         _ => return None,
     }
     Some(())

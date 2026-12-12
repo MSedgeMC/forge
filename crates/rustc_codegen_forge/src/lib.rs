@@ -20,6 +20,7 @@
 //! * `FORGE_PGO_GEN=<dir>`          instrument compiled modules with MST edge counters writing `.fprof` profiles into `<dir>`
 //! * `FORGE_PGO_ATOMIC=1`           use atomic counter increments during `FORGE_PGO_GEN`
 //! * `FORGE_PGO_USE=<file-or-dir>`  consume merged `.fprof` profile(s) for C³/HFSort hot/cold layout
+//! * `__FORGE_LLVM_CODEGEN=1`       LLVM generates the code (see [`ForgeCodegenBackend::llvm`])
 
 #![feature(rustc_private)]
 #![allow(clippy::too_many_arguments)]
@@ -27,6 +28,7 @@
 extern crate rustc_abi;
 extern crate rustc_ast;
 extern crate rustc_attr_ir;
+extern crate rustc_codegen_llvm;
 extern crate rustc_codegen_ssa;
 extern crate rustc_const_eval;
 extern crate rustc_data_structures;
@@ -35,6 +37,7 @@ extern crate rustc_errors;
 extern crate rustc_fs_util;
 extern crate rustc_hir;
 extern crate rustc_index;
+extern crate rustc_lint_defs;
 extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_session;
@@ -60,6 +63,8 @@ mod num;
 mod place;
 mod shims;
 mod simd;
+#[cfg(all(test, unix))]
+mod source_tests;
 mod timings;
 
 use std::any::Any;
@@ -92,6 +97,15 @@ pub(crate) type InitSession = Session;
 pub struct ForgeCodegenBackend {
     #[cfg(not(forge_rustc_1_100))]
     thin_lto: std::sync::atomic::AtomicBool,
+    /// `__FORGE_LLVM_CODEGEN`: LLVM generates this crate's code, and Forge
+    /// still answers what decides the crate rustc compiles (the
+    /// `cfg(target_feature)` set, the intrinsics whose fallback bodies MIR
+    /// inlines). `forge`'s wrapper runs the same rustc command again this
+    /// way when the backend fails on a library whose metadata cargo has
+    /// already handed to the crates that depend on it: the option string
+    /// `-Zcodegen-backend` is part of the crate hash (SVH), so a retry
+    /// without it would give them a crate they were not compiled against.
+    llvm: Option<Box<dyn CodegenBackend>>,
 }
 
 impl ForgeCodegenBackend {
@@ -99,6 +113,7 @@ impl ForgeCodegenBackend {
         ForgeCodegenBackend {
             #[cfg(not(forge_rustc_1_100))]
             thin_lto: std::sync::atomic::AtomicBool::new(driver::crate_wide_opt(false)),
+            llvm: None,
         }
     }
 }
@@ -109,6 +124,13 @@ pub(crate) const WASM_MEMORY_SIZE: &str = "__forge_wasm_memory_size";
 /// Import name for `llvm.wasm.memory.grow.i32`. The wasm backend
 /// (`forge_wasm::lower`) emits `memory.grow` in place of calls to it.
 pub(crate) const WASM_MEMORY_GROW: &str = "__forge_wasm_memory_grow";
+/// Import names for `llvm.wasm.memory.atomic.{wait32,wait64,notify}`
+/// (`core::arch::wasm32::memory_atomic_*`, std's futex on a threaded
+/// wasm32). The wasm backend emits the instructions in place of calls to
+/// them; they are in `forge_ir::wasm_intrinsic`, not pure.
+pub(crate) const WASM_MEMORY_ATOMIC_WAIT32: &str = "__forge_wasm_memory_atomic_wait32";
+pub(crate) const WASM_MEMORY_ATOMIC_WAIT64: &str = "__forge_wasm_memory_atomic_wait64";
+pub(crate) const WASM_MEMORY_ATOMIC_NOTIFY: &str = "__forge_wasm_memory_atomic_notify";
 
 /// Whether `target` uses the x86-64 Win64 ABI and COFF format (`x86_64-pc-windows-gnu`
 /// or `x86_64-pc-windows-msvc`).
@@ -152,26 +174,16 @@ fn init_common(sess: &InitSession) {
         sess.dcx().fatal(format!("rustc_codegen_forge: {e}"));
     }
     if sess.target.arch == Arch::Wasm32 {
-        if sess.opts.cg.panic.unwrap_or(sess.target.panic_strategy).unwinds() {
-            sess.dcx().fatal("rustc_codegen_forge: wasm32 panic=unwind requires LLVM; use -Cpanic=abort with Forge");
+        // Unwinding is WebAssembly exception handling (`try_table`,
+        // `throw`); Forge has no other scheme for wasm32.
+        if sess.opts.cg.panic.unwrap_or(sess.target.panic_strategy).unwinds() && !wasm_exception_handling_enabled(sess) {
+            sess.dcx().fatal(
+                "rustc_codegen_forge: wasm32 panic=unwind needs the `exception-handling` target feature; drop -Ctarget-feature=-exception-handling or use -Cpanic=abort",
+            );
         }
         let cli_cpu = sess.opts.cg.target_cpu.as_deref();
-        let cpu = cli_cpu.unwrap_or(sess.target.cpu.as_ref());
         if let Some(e) = wasm1_error(cli_cpu, sess.target.cpu.as_ref(), &sess.target.features, &sess.opts.cg.target_feature) {
             sess.dcx().fatal(e);
-        }
-        let atomics = sess.target.features
-            .split(',')
-            .chain(sess.opts.cg.target_feature.split(','))
-            .rev()
-            .find_map(|f| match f {
-                "+atomics" => Some(true),
-                "-atomics" => Some(false),
-                _ => None,
-            })
-            .unwrap_or(cpu == "bleeding-edge");
-        if atomics {
-            sess.dcx().fatal("rustc_codegen_forge: wasm32 +atomics requires LLVM; Forge only supports unshared memory");
         }
     }
     // Exploit mitigations Forge does not implement must not vanish
@@ -198,9 +210,17 @@ impl CodegenBackend for ForgeCodegenBackend {
 
     #[cfg(forge_rustc_1_100)]
     fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {
-        init_common(sess);
+        // LLVM's target machine features; the rest is what Forge says, so
+        // that the MIR rustc writes in the metadata is the same.
+        let global_backend_features = match self.llvm.as_mut() {
+            Some(llvm) => llvm.init(sess).global_backend_features,
+            None => {
+                init_common(sess);
+                vec![]
+            }
+        };
         CodegenBackendInit {
-            global_backend_features: vec![],
+            global_backend_features,
             replaced_intrinsics: vec![],
             fallback_intrinsics: vec![sym::type_id_eq],
             thin_lto_supported: driver::crate_wide_opt(sess.opts.incremental.is_some()),
@@ -209,7 +229,10 @@ impl CodegenBackend for ForgeCodegenBackend {
 
     #[cfg(not(forge_rustc_1_100))]
     fn init(&self, sess: &Session) {
-        init_common(sess);
+        match &self.llvm {
+            Some(llvm) => llvm.init(sess),
+            None => init_common(sess),
+        }
         self.thin_lto.store(driver::crate_wide_opt(sess.opts.incremental.is_some()), std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -224,6 +247,12 @@ impl CodegenBackend for ForgeCodegenBackend {
     }
 
     fn target_config(&self, sess: &InitSession) -> TargetConfig {
+        // rustc's checks of `-Ctarget-feature` (a name without `+` or `-`,
+        // unknown, unstable and forbidden names, features that go
+        // together) come with the function its backends compute the
+        // enabled features with. Forge answers with the features it
+        // implements, below, and keeps the checks.
+        let _ = rustc_codegen_ssa::target_features::internal_target_features::<1>(sess, |feature| std::iter::once(feature).collect(), |_| false);
         let target_features = match sess.target.arch {
             Arch::AArch64 => match &sess.target.os {
                 Os::MacOs => vec![sym::neon, sym::aes, sym::sha2, sym::sha3, Symbol::intern("fp-armv8"), Symbol::intern("fp16"), Symbol::intern("lse")],
@@ -237,12 +266,16 @@ impl CodegenBackend for ForgeCodegenBackend {
                 Os::None => vec![],
                 _ => vec![sym::neon, Symbol::intern("fp-armv8")],
             },
-            // The x86-64 baseline plus supported features implied by `-Ctarget-cpu`
-            // and `-Ctarget-feature` (clamped to the unmasked Phase 1 + Phase 2 set).
+            // The features of `-Ctarget-cpu` and `-Ctarget-feature`, with rustc's
+            // implications, that Forge implements (`X86_CFG_FEATURES`).
             Arch::X86_64 => {
                 let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
                 let host_native = host_x86_native_features();
-                x86_target_config_features(cpu, &sess.opts.cg.target_feature, &host_native)
+                let rust_features = sess.target.rust_target_features();
+                let implied = |feature: &str| {
+                    rust_features.iter().find(|&&(name, ..)| name == feature).map_or(&[][..], |&(_, _, implied)| implied)
+                };
+                x86_target_config_features(cpu, &sess.opts.cg.target_feature, &host_native, &implied)
                     .into_iter()
                     .map(Symbol::intern)
                     .collect()
@@ -257,6 +290,28 @@ impl CodegenBackend for ForgeCodegenBackend {
                 // vectorizers (`base.rs` reads it back from the session).
                 if wasm_simd_enabled(sess) {
                     features.push(Symbol::intern("simd128"));
+                }
+                // Likewise `cfg(target_feature = "atomics")` (std's futex
+                // locks and thread-locals) and the code of every module:
+                // atomic instructions, thread-locals through `__tls_base`.
+                if wasm_atomics_enabled(sess) {
+                    features.push(Symbol::intern("atomics"));
+                }
+                // `cfg(target_feature = "tail-call")`, and what lets
+                // `forge-wasm` emit `return_call` (`base.rs` reads it back).
+                if wasm_tail_call_enabled(sess) {
+                    features.push(Symbol::intern("tail-call"));
+                }
+                // `cfg(target_feature = "exception-handling")`, and what
+                // lets `forge-wasm` lower landing pads to `try_table`
+                // (`base.rs` reads it back).
+                if wasm_exception_handling_enabled(sess) {
+                    features.push(Symbol::intern("exception-handling"));
+                }
+                // `cfg(target_feature = "relaxed-simd")`, and the module's
+                // `WasmFeatures::RELAXED_SIMD` (`base.rs`).
+                if wasm_relaxed_simd_enabled(sess) {
+                    features.push(Symbol::intern("relaxed-simd"));
                 }
                 features
             }
@@ -282,11 +337,17 @@ impl CodegenBackend for ForgeCodegenBackend {
     }
 
     fn provide(&self, providers: &mut rustc_middle::util::Providers) {
+        if let Some(llvm) = &self.llvm {
+            return llvm.provide(providers);
+        }
         let _ = DEFAULT_PARTITION.set(providers.queries.collect_and_partition_mono_items);
         providers.queries.collect_and_partition_mono_items = partition_mono_items;
     }
 
     fn target_cpu(&self, sess: &Session) -> String {
+        if let Some(llvm) = &self.llvm {
+            return llvm.target_cpu(sess);
+        }
         match sess.opts.cg.target_cpu {
             Some(ref name) => name,
             None => sess.target.cpu.as_ref(),
@@ -295,6 +356,9 @@ impl CodegenBackend for ForgeCodegenBackend {
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
+        if let Some(llvm) = &self.llvm {
+            return llvm.codegen_crate(tcx);
+        }
         if let Err(e) = lto::check_cli_crate_types(tcx.sess, tcx.crate_types()) {
             tcx.dcx().fatal(e);
         }
@@ -332,6 +396,9 @@ impl CodegenBackend for ForgeCodegenBackend {
         outputs: &OutputFilenames,
         crate_info: &CrateInfo,
     ) -> (CompiledModules, WorkProductMap) {
+        if let Some(llvm) = &self.llvm {
+            return llvm.join_codegen(ongoing_codegen, sess, incr_comp_session, outputs, crate_info);
+        }
         let (mut modules, products) = ongoing_codegen
             .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<driver::ForgeDriver>>()
             .unwrap()
@@ -357,6 +424,9 @@ impl CodegenBackend for ForgeCodegenBackend {
         metadata: rustc_metadata::EncodedMetadata,
         outputs: &OutputFilenames,
     ) {
+        if let Some(llvm) = &self.llvm {
+            return llvm.link(sess, compiled_modules, crate_info, metadata, outputs);
+        }
         let link_started = timings::enabled().then(|| (crate_info.local_crate_name.to_string(), timings::now_us()));
         hide_rust_symbols_of_executable(sess, &mut crate_info);
         let linked_drop_sidecars = lto::filter_dylib_link_exports(sess, &mut crate_info, &compiled_modules);
@@ -822,53 +892,36 @@ fn hide_rust_symbols_of_executable(sess: &Session, crate_info: &mut CrateInfo) {
 /// Entry point for a hot-plugged codegen backend (`-Zcodegen-backend=...`).
 #[unsafe(no_mangle)]
 pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
-    Box::new(ForgeCodegenBackend::new())
+    let mut backend = ForgeCodegenBackend::new();
+    if std::env::var_os("__FORGE_LLVM_CODEGEN").is_some_and(|v| v == "1") {
+        backend.llvm = Some(rustc_codegen_llvm::LlvmCodegenBackend::new());
+    }
+    Box::new(backend)
 }
 
 #[cfg(target_arch = "x86_64")]
 fn host_x86_native_features() -> Vec<&'static str> {
     let mut out = Vec::new();
-    if std::is_x86_feature_detected!("sse3") {
-        out.push("sse3");
+    macro_rules! detect {
+        ($($feature:tt),*) => {
+            $(if std::is_x86_feature_detected!($feature) {
+                out.push($feature);
+            })*
+        };
     }
-    if std::is_x86_feature_detected!("ssse3") {
-        out.push("ssse3");
-    }
-    if std::is_x86_feature_detected!("sse4.1") {
-        out.push("sse4.1");
-    }
-    if std::is_x86_feature_detected!("sse4.2") {
-        out.push("sse4.2");
-    }
-    if std::is_x86_feature_detected!("popcnt") {
-        out.push("popcnt");
-    }
-    if std::is_x86_feature_detected!("pclmulqdq") {
-        out.push("pclmulqdq");
-    }
-    if std::is_x86_feature_detected!("aes") {
-        out.push("aes");
-    }
-    if std::is_x86_feature_detected!("sha") {
-        out.push("sha");
-    }
-    if std::is_x86_feature_detected!("bmi1") {
-        out.push("bmi1");
-    }
-    if std::is_x86_feature_detected!("bmi2") {
-        out.push("bmi2");
-    }
-    if std::is_x86_feature_detected!("lzcnt") {
-        out.push("lzcnt");
-    }
-    if std::is_x86_feature_detected!("avx") {
-        out.push("avx");
-    }
-    if std::is_x86_feature_detected!("avx2") {
-        out.push("avx2");
-    }
-    if std::is_x86_feature_detected!("fma") {
-        out.push("fma");
+    detect!(
+        "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "pclmulqdq", "aes", "sha", "bmi1", "bmi2", "lzcnt", "avx", "avx2",
+        "fma", "f16c", "cmpxchg16b", "movbe", "xsave", "xsaveopt", "xsavec", "xsaves"
+    );
+    // `std_detect` has no `lahfsahf`: LAHF/SAHF in 64-bit mode is CPUID
+    // 0x8000_0001 ECX bit 0.
+    #[allow(unused_unsafe)] // `__cpuid` is safe on newer toolchains.
+    let lahfsahf = unsafe {
+        use std::arch::x86_64::__cpuid;
+        __cpuid(0x8000_0000).eax >= 0x8000_0001 && __cpuid(0x8000_0001).ecx & 1 != 0
+    };
+    if lahfsahf {
+        out.push("lahfsahf");
     }
     out
 }
@@ -878,136 +931,47 @@ fn host_x86_native_features() -> Vec<&'static str> {
     Vec::new()
 }
 
-/// Computes `TargetConfig::internal_target_features` for x86-64 from
-/// `-Ctarget-cpu` and `-Ctarget-feature`, clamped to the features Forge
-/// exposes natively (never exposing masked features such as `f16c` or
-/// `avx512*`, while honoring their `avx`/`avx2`/`fma` implications).
-fn x86_target_config_features(cpu: &str, target_feature: &str, host_native: &[&str]) -> Vec<&'static str> {
-    #[derive(Default)]
-    struct Feats {
-        sse3: bool,
-        ssse3: bool,
-        sse41: bool,
-        sse42: bool,
-        popcnt: bool,
-        pclmulqdq: bool,
-        aes: bool,
-        sha: bool,
-        bmi1: bool,
-        bmi2: bool,
-        lzcnt: bool,
-        avx: bool,
-        avx2: bool,
-        fma: bool,
-    }
-    impl Feats {
-        fn enable(&mut self, feat: &str) {
-            match feat {
-                "sse3" => self.sse3 = true,
-                "ssse3" => {
-                    self.sse3 = true;
-                    self.ssse3 = true;
-                }
-                "sse4.1" => {
-                    self.sse3 = true;
-                    self.ssse3 = true;
-                    self.sse41 = true;
-                }
-                "sse4.2" => {
-                    self.sse3 = true;
-                    self.ssse3 = true;
-                    self.sse41 = true;
-                    self.sse42 = true;
-                }
-                "popcnt" => self.popcnt = true,
-                "pclmulqdq" => self.pclmulqdq = true,
-                "aes" => self.aes = true,
-                "sha" => self.sha = true,
-                "bmi1" => self.bmi1 = true,
-                "bmi2" => self.bmi2 = true,
-                "lzcnt" => self.lzcnt = true,
-                "avx" | "f16c" => {
-                    self.enable("sse4.2");
-                    self.avx = true;
-                }
-                "vpclmulqdq" => {
-                    self.enable("avx");
-                    self.pclmulqdq = true;
-                }
-                "avx2" | "avxvnni" => {
-                    self.enable("avx");
-                    self.avx2 = true;
-                }
-                "vaes" => {
-                    self.enable("avx2");
-                    self.aes = true;
-                }
-                "fma" => {
-                    self.enable("avx");
-                    self.fma = true;
-                }
-                f if f.starts_with("avx512") => {
-                    self.enable("avx2");
-                    self.fma = true;
-                }
-                _ => {}
-            }
-        }
-        fn disable(&mut self, feat: &str) {
-            match feat {
-                "sse3" => {
-                    self.sse3 = false;
-                    self.disable("ssse3");
-                }
-                "ssse3" => {
-                    self.ssse3 = false;
-                    self.disable("sse4.1");
-                }
-                "sse4.1" => {
-                    self.sse41 = false;
-                    self.disable("sse4.2");
-                }
-                "sse4.2" => {
-                    self.sse42 = false;
-                    self.disable("avx");
-                }
-                "popcnt" => self.popcnt = false,
-                "pclmulqdq" => self.pclmulqdq = false,
-                "aes" => self.aes = false,
-                "sha" => self.sha = false,
-                "bmi1" => self.bmi1 = false,
-                "bmi2" => self.bmi2 = false,
-                "lzcnt" => self.lzcnt = false,
-                "avx" => {
-                    self.avx = false;
-                    self.avx2 = false;
-                    self.fma = false;
-                }
-                "avx2" => self.avx2 = false,
-                "fma" => self.fma = false,
-                _ => {}
-            }
-        }
-    }
+/// The x86-64 target features Forge can report in `cfg(target_feature)`, in
+/// the order it lists them: the baseline, then the extensions whose
+/// intrinsics Forge lowers natively (`codegen_x86_intrinsic_call`) or that
+/// have none to lower (`cmpxchg16b`'s is a 128-bit atomic; `lahfsahf` and
+/// `movbe` only gate instructions in inline assembly). VAES, VPCLMULQDQ,
+/// AVX-512 and the rest stay out, though enabling one of them still enables
+/// the features it implies (`avx512f` implies `avx2`, `fma` and `f16c`).
+const X86_CFG_FEATURES: [&str; 26] = [
+    "x87", "fxsr", "sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "pclmulqdq", "aes", "sha", "bmi1",
+    "bmi2", "lzcnt", "avx", "avx2", "fma", "f16c", "cmpxchg16b", "lahfsahf", "movbe", "xsave", "xsaveopt", "xsavec",
+    "xsaves",
+];
 
-    let mut f = Feats::default();
-    match cpu.trim().to_ascii_lowercase().as_str() {
-        "native" => {
-            for &feat in host_native {
-                f.enable(feat);
-            }
+/// The features of `-Ctarget-cpu=<cpu>` as LLVM defines the CPU, limited to
+/// [`X86_CFG_FEATURES`] and given as its x86-64 level and the rest; the
+/// features each one implies come with it. Every CPU has the baseline.
+fn x86_cpu_features(cpu: &str) -> [&'static [&'static str]; 2] {
+    const V2: &[&str] = &["cmpxchg16b", "lahfsahf", "popcnt", "sse4.2"];
+    const V3: &[&str] = &[
+        "cmpxchg16b", "lahfsahf", "popcnt", "sse4.2", "avx2", "bmi1", "bmi2", "f16c", "fma", "lzcnt", "movbe", "xsave",
+    ];
+    match cpu {
+        "x86-64-v2" | "nehalem" => [V2, &[]],
+        "westmere" => [V2, &["pclmulqdq"]],
+        "silvermont" => [V2, &["movbe", "pclmulqdq"]],
+        "goldmont" | "goldmont-plus" | "tremont" => {
+            [V2, &["aes", "movbe", "pclmulqdq", "sha", "xsave", "xsavec", "xsaveopt", "xsaves"]]
         }
-        "x86-64-v3"
-        | "x86-64-v4"
-        | "haswell"
-        | "core-avx2"
-        | "broadwell"
-        | "skylake"
-        | "skylake-avx512"
-        | "skx"
-        | "cascadelake"
-        | "cooperlake"
-        | "cannonlake"
+        "sandybridge" | "corei7-avx" => [V2, &["avx", "pclmulqdq", "xsave", "xsaveopt"]],
+        "ivybridge" | "core-avx-i" => [V2, &["avx", "f16c", "pclmulqdq", "xsave", "xsaveopt"]],
+        "bdver1" => [V2, &["aes", "avx", "lzcnt", "pclmulqdq", "xsave"]],
+        "bdver2" => [V2, &["aes", "bmi1", "f16c", "fma", "lzcnt", "pclmulqdq", "xsave"]],
+        "bdver3" => [V2, &["aes", "bmi1", "f16c", "fma", "lzcnt", "pclmulqdq", "xsave", "xsaveopt"]],
+        "btver2" => [V2, &["aes", "avx", "bmi1", "f16c", "lzcnt", "movbe", "pclmulqdq", "xsave", "xsaveopt"]],
+        "x86-64-v3" | "x86-64-v4" => [V3, &[]],
+        "haswell" | "core-avx2" | "broadwell" => [V3, &["pclmulqdq", "xsaveopt"]],
+        "bdver4" => [V3, &["aes", "pclmulqdq", "xsaveopt"]],
+        "skylake" | "skylake-avx512" | "skx" | "cascadelake" | "cooperlake" => {
+            [V3, &["aes", "pclmulqdq", "xsavec", "xsaveopt", "xsaves"]]
+        }
+        "cannonlake"
         | "icelake-client"
         | "icelake-server"
         | "tigerlake"
@@ -1019,6 +983,7 @@ fn x86_target_config_features(cpu: &str, target_feature: &str, host_native: &[&s
         | "arrowlake-s"
         | "lunarlake"
         | "pantherlake"
+        | "gracemont"
         | "sapphirerapids"
         | "emeraldrapids"
         | "graniterapids"
@@ -1030,85 +995,72 @@ fn x86_target_config_features(cpu: &str, target_feature: &str, host_native: &[&s
         | "znver2"
         | "znver3"
         | "znver4"
-        | "znver5"
-        | "bdver4" => {
-            f.enable("avx2");
-            f.fma = true;
-            f.popcnt = true;
-            f.bmi1 = true;
-            f.bmi2 = true;
-            f.lzcnt = true;
-        }
-        "bdver2" | "bdver3" => {
-            f.enable("fma");
-            f.popcnt = true;
-            f.bmi1 = true;
-            f.lzcnt = true;
-        }
-        "sandybridge" | "corei7-avx" | "ivybridge" | "core-avx-i" | "bdver1" | "btver2" => {
-            f.enable("avx");
-            f.popcnt = true;
-        }
-        "x86-64-v2" | "nehalem" | "westmere" | "silvermont" | "goldmont" | "goldmont-plus" | "tremont" | "gracemont" => {
-            f.enable("sse4.2");
-            f.popcnt = true;
-        }
-        _ => {}
+        | "znver5" => [V3, &["aes", "pclmulqdq", "sha", "xsavec", "xsaveopt", "xsaves"]],
+        _ => [&[], &[]],
     }
+}
 
+/// `feature` and every feature it implies, transitively, by `implied` (the
+/// features a Rust target feature implies directly, as rustc lists them).
+fn x86_implied_closure<'a>(feature: &'a str, implied: &dyn Fn(&str) -> &'static [&'static str]) -> Vec<&'a str> {
+    let mut out = vec![feature];
+    let mut next = 0;
+    while let Some(&f) = out.get(next) {
+        for &g in implied(f) {
+            if !out.contains(&g) {
+                out.push(g);
+            }
+        }
+        next += 1;
+    }
+    out
+}
+
+/// Computes `TargetConfig::internal_target_features` for x86-64 from
+/// `-Ctarget-cpu` and `-Ctarget-feature` as rustc computes it for LLVM: the
+/// CPU's features, then each `+feature` with every feature it implies and
+/// each `-feature` with every feature that implies it, in order. Only
+/// [`X86_CFG_FEATURES`] are reported. `implied` gives the features a Rust
+/// target feature implies directly (`Target::rust_target_features`).
+fn x86_target_config_features(
+    cpu: &str,
+    target_feature: &str,
+    host_native: &[&str],
+    implied: &dyn Fn(&str) -> &'static [&'static str],
+) -> Vec<&'static str> {
+    let mut on = [false; X86_CFG_FEATURES.len()];
+    // `+feature` turns on what it implies (itself included), `-feature`
+    // turns off what implies it.
+    let mut set = |feature: &str, enable: bool| {
+        let implied_by_feature = x86_implied_closure(feature, implied);
+        for (on, cfg) in on.iter_mut().zip(X86_CFG_FEATURES) {
+            let hit = if enable {
+                implied_by_feature.contains(&cfg)
+            } else {
+                x86_implied_closure(cfg, implied).contains(&feature)
+            };
+            if hit {
+                *on = enable;
+            }
+        }
+    };
+    let cpu = cpu.trim().to_ascii_lowercase();
+    let cpu_features = match cpu.as_str() {
+        "native" => [host_native, &[][..]],
+        cpu => x86_cpu_features(cpu),
+    };
+    for feature in ["x87", "fxsr", "sse2"].into_iter().chain(cpu_features.into_iter().flatten().copied()) {
+        set(feature, true);
+    }
     for token in target_feature.split(',') {
         let token = token.trim();
         if let Some(name) = token.strip_prefix('+') {
-            f.enable(name);
+            set(name, true);
         } else if let Some(name) = token.strip_prefix('-') {
-            f.disable(name);
+            set(name, false);
         }
     }
-
-    let mut features = vec!["x87", "fxsr", "sse", "sse2"];
-    if f.sse3 {
-        features.push("sse3");
-    }
-    if f.ssse3 {
-        features.push("ssse3");
-    }
-    if f.sse41 {
-        features.push("sse4.1");
-    }
-    if f.sse42 {
-        features.push("sse4.2");
-    }
-    if f.popcnt {
-        features.push("popcnt");
-    }
-    if f.pclmulqdq {
-        features.push("pclmulqdq");
-    }
-    if f.aes {
-        features.push("aes");
-    }
-    if f.sha {
-        features.push("sha");
-    }
-    if f.bmi1 {
-        features.push("bmi1");
-    }
-    if f.bmi2 {
-        features.push("bmi2");
-    }
-    if f.lzcnt {
-        features.push("lzcnt");
-    }
-    if f.avx {
-        features.push("avx");
-    }
-    if f.avx2 {
-        features.push("avx2");
-    }
-    if f.fma {
-        features.push("fma");
-    }
-    features
+    X86_CFG_FEATURES.into_iter().zip(on).filter_map(|(feature, on)| on.then_some(feature)).collect()
 }
 
 /// The WebAssembly 2.0 features rustc knows by name (`cfg(target_feature)`)
@@ -1164,6 +1116,168 @@ pub(crate) fn wasm_simd_enabled(sess: &InitSession) -> bool {
         match f.trim() {
             "+simd128" | "+relaxed-simd" => on = true,
             "-simd128" => on = false,
+            _ => {}
+        }
+    }
+    on
+}
+
+/// Whether wasm32 code may share its memory with other threads: the
+/// `atomics` feature, from the target (`wasm32-wasip1-threads`),
+/// `-Ctarget-feature=+atomics` or `-Ctarget-cpu=bleeding-edge`, the last of
+/// `+atomics`/`-atomics` winning, as with LLVM. Atomic operations are then
+/// the threads proposal's and thread-locals are per thread.
+pub(crate) fn wasm_atomics_enabled(sess: &InitSession) -> bool {
+    let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
+    wasm_atomics_feature(cpu, sess.target.features.split(',').chain(sess.opts.cg.target_feature.split(',')))
+}
+
+/// [`wasm_atomics_enabled`] of a CPU and the features in order: the
+/// target's, then the command line's.
+fn wasm_atomics_feature<'a>(cpu: &str, features: impl Iterator<Item = &'a str>) -> bool {
+    let mut on = cpu == "bleeding-edge";
+    for f in features {
+        match f.trim() {
+            "+atomics" => on = true,
+            "-atomics" => on = false,
+            _ => {}
+        }
+    }
+    on
+}
+
+#[cfg(test)]
+#[test]
+fn wasm_atomics_follow_the_cpu_and_the_last_feature() {
+    let on = |cpu: &str, features: &str| wasm_atomics_feature(cpu, features.split(','));
+    assert!(!on("generic", ""));
+    assert!(!on("generic", "+simd128,+bulk-memory"));
+    assert!(!on("mvp", ""));
+    assert!(!on("lime1", ""));
+    assert!(on("generic", "+atomics"));
+    assert!(on("generic", "+bulk-memory, +atomics ,+mutable-globals"));
+    assert!(on("bleeding-edge", ""));
+    assert!(!on("bleeding-edge", "-atomics"));
+    // The target's features come first: the command line overrides them
+    // (`wasm32-wasip1-threads` has `+atomics`).
+    assert!(!on("generic", "+atomics,+bulk-memory,-atomics"));
+    assert!(on("generic", "-atomics,+atomics"));
+    // Only the feature itself.
+    assert!(!on("generic", "+atomics-extra,atomics,+shared-mem"));
+}
+
+/// Whether wasm32 code may use `return_call` / `return_call_indirect`:
+/// `-Ctarget-feature=+tail-call` or `-Ctarget-cpu=bleeding-edge`, the last
+/// of `+tail-call`/`-tail-call` winning, as with LLVM. Off by default, like
+/// the wasm32 targets' base features.
+pub(crate) fn wasm_tail_call_enabled(sess: &InitSession) -> bool {
+    let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
+    wasm_feature_enabled(cpu, sess.target.features.split(',').chain(sess.opts.cg.target_feature.split(',')), "tail-call")
+}
+
+/// Whether wasm32 code may use WebAssembly exception handling: the
+/// `exception-handling` feature. `-Ctarget-cpu=bleeding-edge` enables it,
+/// and so does a panic strategy that unwinds (rustc implies the feature
+/// there, as unwinding has no other implementation on wasm32); the last of
+/// `+exception-handling`/`-exception-handling` wins, as with LLVM. Landing
+/// pads are then `try_table`s.
+pub(crate) fn wasm_exception_handling_enabled(sess: &InitSession) -> bool {
+    let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
+    let unwinds = sess.opts.cg.panic.unwrap_or(sess.target.panic_strategy).unwinds();
+    wasm_exception_handling_feature(cpu, unwinds, sess.target.features.split(',').chain(sess.opts.cg.target_feature.split(',')))
+}
+
+/// [`wasm_exception_handling_enabled`] of a CPU, whether panics unwind, and
+/// the feature flags in order: the target's, then the command line's.
+fn wasm_exception_handling_feature<'a>(cpu: &str, unwinds: bool, flags: impl Iterator<Item = &'a str> + Clone) -> bool {
+    // The flags decide alone when one of them names the feature.
+    let off = wasm_feature_enabled("generic", flags.clone(), "exception-handling");
+    let on = wasm_feature_enabled("bleeding-edge", flags, "exception-handling");
+    if on == off { on } else { unwinds || cpu == "bleeding-edge" }
+}
+
+#[cfg(test)]
+#[test]
+fn wasm_exception_handling_follows_the_cpu_the_panic_strategy_and_the_last_flag() {
+    let on = |cpu: &str, unwinds: bool, flags: &str| wasm_exception_handling_feature(cpu, unwinds, "".split(',').chain(flags.split(',')));
+    for cpu in ["generic", "mvp", "lime1"] {
+        // Off unless asked for, or needed to unwind.
+        assert!(!on(cpu, false, ""));
+        assert!(on(cpu, true, ""));
+        assert!(on(cpu, false, "+exception-handling"));
+        assert!(on(cpu, false, "+simd128, +exception-handling ,-atomics"));
+        // The last flag wins, over the panic strategy too.
+        assert!(!on(cpu, false, "+exception-handling,-exception-handling"));
+        assert!(on(cpu, false, "-exception-handling,+exception-handling"));
+        assert!(!on(cpu, true, "-exception-handling"));
+        assert!(!on(cpu, true, "+exception-handling,-exception-handling"));
+        // Other features do not decide it.
+        assert!(!on(cpu, false, "+tail-call,+exception-handling-x,+xexception-handling"));
+    }
+    assert!(on("bleeding-edge", false, ""));
+    assert!(on("bleeding-edge", true, ""));
+    assert!(!on("bleeding-edge", false, "-exception-handling"));
+    assert!(!on("bleeding-edge", true, "-exception-handling"));
+    assert!(on("bleeding-edge", false, "-exception-handling,+exception-handling"));
+}
+
+/// Whether the optional wasm32 feature `name` is on for `-Ctarget-cpu=cpu`
+/// and the `+feature`/`-feature` flags `flags` (the target's, then the
+/// command line's): `bleeding-edge` enables it, the last flag that names it
+/// wins.
+fn wasm_feature_enabled<'a>(cpu: &str, flags: impl Iterator<Item = &'a str>, name: &str) -> bool {
+    let mut on = cpu == "bleeding-edge";
+    for flag in flags {
+        match flag.trim().split_at_checked(1) {
+            Some(("+", f)) if f == name => on = true,
+            Some(("-", f)) if f == name => on = false,
+            _ => {}
+        }
+    }
+    on
+}
+
+#[cfg(test)]
+#[test]
+fn wasm_tail_call_follows_the_target_cpu_and_the_last_feature_flag() {
+    let on = |cpu: &str, flags: &str| wasm_feature_enabled(cpu, "".split(',').chain(flags.split(',')), "tail-call");
+    // Off unless asked for: the wasm32 targets' `generic` and `mvp`/`lime1`.
+    for cpu in ["generic", "mvp", "lime1"] {
+        assert!(!on(cpu, ""));
+        assert!(on(cpu, "+tail-call"));
+        assert!(on(cpu, "+simd128, +tail-call ,-atomics"));
+        assert!(!on(cpu, "+tail-call,-tail-call"));
+        assert!(on(cpu, "-tail-call,+tail-call"));
+        // Other features, and names that only contain it, are not it.
+        assert!(!on(cpu, "+simd128,+tail-calls,tail-call,++tail-call"));
+    }
+    assert!(on("bleeding-edge", ""));
+    assert!(on("bleeding-edge", "-atomics"));
+    assert!(!on("bleeding-edge", "-tail-call"));
+    assert!(on("bleeding-edge", "-tail-call,+tail-call"));
+}
+
+/// Whether wasm32 code may use relaxed SIMD (the `0xFD 0x100..=0x113`
+/// instructions of `core::arch::wasm32`'s `*_relaxed_*` functions):
+/// `-Ctarget-feature=+relaxed-simd` or `-Ctarget-cpu=bleeding-edge`. Never
+/// without SIMD128 ([`wasm_simd_enabled`]), which it needs: `FORGE_WASM_SIMD=0`
+/// turns it off too.
+pub(crate) fn wasm_relaxed_simd_enabled(sess: &InitSession) -> bool {
+    let cpu = sess.opts.cg.target_cpu.as_deref().unwrap_or(sess.target.cpu.as_ref());
+    wasm_relaxed_simd_requested(cpu, sess.target.features.split(',').chain(sess.opts.cg.target_feature.split(',')))
+        && wasm_simd_enabled(sess)
+}
+
+/// What `-Ctarget-cpu` and the target features (the target's, then
+/// `-Ctarget-feature`'s) say of `relaxed-simd`: on with the `bleeding-edge`
+/// CPU, then the last of `+relaxed-simd`, `-relaxed-simd` and `-simd128`
+/// (turning SIMD128 off turns off what implies it) wins, as with LLVM.
+fn wasm_relaxed_simd_requested<'a>(cpu: &str, features: impl Iterator<Item = &'a str>) -> bool {
+    let mut on = cpu == "bleeding-edge";
+    for f in features {
+        match f.trim() {
+            "+relaxed-simd" => on = true,
+            "-relaxed-simd" | "-simd128" => on = false,
             _ => {}
         }
     }
@@ -1695,6 +1809,243 @@ fn main() {{
             dir.join(format!("{stem}.exe"))
         } else {
             dir.join(stem)
+        }
+    }
+
+    /// rustc's `tests/ui/limits/vtable.rs`: the type is too big where no
+    /// place in the source names it, and the error says so without one.
+    #[test]
+    fn layout_error_nothing_in_the_source_asked_for_has_no_span() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let dir = test_temp_dir("limits-vtable");
+        let rs = dir.0.join("vtable.rs");
+        std::fs::write(
+            &rs,
+            "pub trait Trait {}\nimpl<T> Trait for T {}\npub fn foo(x: &[u8; usize::MAX]) -> &dyn Trait {\n    x as &dyn Trait\n}\n",
+        )
+        .unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--crate-type=lib", "--emit=mir", "-Cdebuginfo=0", "--error-format=json", "--out-dir"])
+            .arg(&dir.0)
+            .arg(&rs)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected compilation error");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let error = stderr
+            .lines()
+            .find(|l| l.contains("\"message\":\"values of the type `[u8; usize::MAX]` are too big for the target architecture\""))
+            .unwrap_or_else(|| panic!("{stderr}"));
+        assert!(error.contains("\"spans\":[]"), "{error}");
+    }
+
+    /// rustc's `tests/ui/layout/size-of-val-raw-too-big-64.rs`: the call that
+    /// needs the layout is where the error is.
+    #[test]
+    fn layout_error_of_size_of_val_points_at_the_call() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let dir = test_temp_dir("size-of-val-too-big");
+        let rs = dir.0.join("too_big.rs");
+        std::fs::write(
+            &rs,
+            "#![feature(core_intrinsics)]\n#![allow(internal_features)]\n#[repr(C)]\npub struct Example([u8; isize::MAX as usize], [u16]);\npub fn check(x: *const Example) -> usize {\n    unsafe { std::intrinsics::size_of_val(x) }\n}\n",
+        )
+        .unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--crate-type=lib", "-Cdebuginfo=0", "--error-format=json", "--out-dir"])
+            .arg(&dir.0)
+            .arg(&rs)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected compilation error");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let error = stderr.lines().find(|l| l.contains("are too big for the target architecture\",")).unwrap_or_else(|| panic!("{stderr}"));
+        assert!(error.contains("\"line_start\":6,\"line_end\":6,\"column_start\":14,\"column_end\":45,\"is_primary\":true"), "{error}");
+    }
+
+    /// rustc's `tests/ui/extern/extern-types-field-offset.rs`: the offset of
+    /// a field after an extern type needs an alignment nobody knows, which
+    /// is a panic when the code runs, not an error when it is compiled.
+    #[test]
+    fn size_of_an_extern_type_panics_at_run_time() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let dir = test_temp_dir("extern-type-offset");
+        let rs = dir.0.join("offset.rs");
+        std::fs::write(
+            &rs,
+            r#"#![feature(extern_types)]
+extern "C" {
+    type Opaque;
+}
+struct Newtype(Opaque);
+struct S {
+    i: i32,
+    j: i32,
+    a: Newtype,
+}
+fn main() {
+    let buf = [7i32; 4];
+    let x: &Newtype = unsafe { &*(&buf as *const _ as *const Newtype) };
+    std::hint::black_box(&x.0);
+    let x: &S = unsafe { &*(&buf as *const _ as *const S) };
+    assert_eq!(*std::hint::black_box(&x.i) + *std::hint::black_box(&x.j), 14);
+    eprintln!("sized fields read");
+    if std::env::args().count() > 1 {
+        std::hint::black_box(&x.a);
+    }
+}
+"#,
+        )
+        .unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        for opt in ["0", "3"] {
+            let bin = exe_path(&dir.0, &format!("offset-{opt}"));
+            let out = std::process::Command::new(&rustc)
+                .arg(format!("-Zcodegen-backend={}", plugin.display()))
+                .arg(format!("-Copt-level={opt}"))
+                .arg(&rs)
+                .arg("-o")
+                .arg(&bin)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "rustc -O{opt} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+            let run = std::process::Command::new(&bin).output().unwrap();
+            assert!(run.status.success(), "-O{opt}: {}", String::from_utf8_lossy(&run.stderr));
+            let run = std::process::Command::new(&bin).arg("unsized").env("RUST_BACKTRACE", "0").output().unwrap();
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            assert!(!run.status.success(), "-O{opt}: {stderr}");
+            assert!(stderr.contains("sized fields read\n"), "-O{opt}: {stderr}");
+            assert!(stderr.contains("attempted to compute the size or alignment of extern type `Opaque`"), "-O{opt}: {stderr}");
+        }
+    }
+
+    /// rustc's `tests/ui/linkage-attr/linkage-attr-does-not-panic-llvm-issue-33992.rs`:
+    /// `linkonce` statics are definitions, as `linkonce` functions are.
+    #[cfg(unix)]
+    #[test]
+    fn linkonce_statics_are_weak_definitions() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let dir = test_temp_dir("linkonce-static");
+        let rs = dir.0.join("linkonce.rs");
+        let bin = exe_path(&dir.0, "linkonce");
+        std::fs::write(
+            &rs,
+            r#"#![feature(linkage)]
+#[linkage = "linkonce"]
+pub static ONCE: u32 = 4;
+#[linkage = "linkonce_odr"]
+pub static ONCE_ODR: u32 = 5;
+#[linkage = "weak"]
+pub static WEAK: u32 = 7;
+#[linkage = "weak_odr"]
+pub static WEAK_ODR: u32 = 8;
+fn main() {
+    let all = [&ONCE, &ONCE_ODR, &WEAK, &WEAK_ODR].map(|v| *std::hint::black_box(v));
+    assert_eq!(all, [4, 5, 7, 8]);
+}
+"#,
+        )
+        .unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let out = std::process::Command::new(&rustc).arg(format!("-Zcodegen-backend={}", plugin.display())).arg(&rs).arg("-o").arg(&bin).output().unwrap();
+        assert!(out.status.success(), "rustc failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        let run = std::process::Command::new(&bin).output().unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    }
+
+    /// rustc's `tests/ui/explicit-tail-calls/callee_is_track_caller.rs`: the
+    /// warning comes from the backend, where the call is emitted.
+    #[test]
+    fn tail_call_of_a_track_caller_function_is_a_warning() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let dir = test_temp_dir("tail-call-track-caller");
+        let rs = dir.0.join("become.rs");
+        let bin = exe_path(&dir.0, "become");
+        std::fs::write(
+            &rs,
+            "#![expect(incomplete_features)]\n#![feature(explicit_tail_calls)]\nfn a(x: u32) -> u32 {\n    become b(x);\n}\n#[track_caller]\nfn b(x: u32) -> u32 {\n    x + 42\n}\nfn c(x: u32) -> u32 {\n    become a(x);\n}\nfn main() {\n    assert_eq!(c(12), 54);\n}\n",
+        )
+        .unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .arg("-Zdeduplicate-diagnostics=no")
+            .arg(&rs)
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(stderr.matches("warning: tail calling a function marked with `#[track_caller]` has no special effect").count(), 1, "{stderr}");
+        assert!(stderr.contains("become.rs:4:12") && stderr.contains("`#[warn(tail_call_track_caller)]` on by default"), "{stderr}");
+        assert!(std::process::Command::new(&bin).status().unwrap().success());
+    }
+
+    /// rustc's `tests/ui/target-feature/missing-plusminus.rs`: the checks of
+    /// `-Ctarget-feature` rustc's own backends make.
+    #[test]
+    fn target_feature_flag_without_a_sign_is_a_warning() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let dir = test_temp_dir("target-feature-flag");
+        let rs = dir.0.join("lib.rs");
+        std::fs::write(&rs, "pub fn f() {}\n").unwrap();
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let out = std::process::Command::new(&rustc)
+            .arg(format!("-Zcodegen-backend={}", plugin.display()))
+            .args(["--crate-type=rlib", "-Ctarget-feature=banana", "-Zdeduplicate-diagnostics=no", "--out-dir"])
+            .arg(&dir.0)
+            .arg(&rs)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(stderr.matches("warning: ignoring feature with missing prefix in `-Ctarget-feature`: `banana`").count(), 1, "{stderr}");
+        assert!(stderr.contains("warning: 1 warning emitted"), "{stderr}");
+    }
+
+    /// `tests/rust/inline_asm_goto.rs` (`label` operands, and `sym` and
+    /// `const` operands that name a symbol) prints what it prints with LLVM.
+    #[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn asm_label_and_symbol_operands_match_llvm_end_to_end() {
+        let Some(plugin) = find_plugin_for_tests() else {
+            return;
+        };
+        let dir = test_temp_dir("asm-goto");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/rust/inline_asm_goto.rs");
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let run = |name: &str, flags: &[String]| {
+            let bin = exe_path(&dir.0, name);
+            let out = std::process::Command::new(&rustc).args(flags).arg(&source).arg("-o").arg(&bin).output().unwrap();
+            assert!(out.status.success(), "rustc {flags:?} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+            let out = std::process::Command::new(&bin).output().unwrap();
+            assert!(out.status.success(), "{name} failed: {:?}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let llvm = run("llvm", &["-Copt-level=2".into()]);
+        for line in ["jump true false", "sign -5 -1 -1 10", "every_register 6 2013", "calls [111, 222, 333]", "addresses [true, true, true, true] quoted 0x510751"] {
+            assert!(llvm.lines().any(|l| l == line), "missing `{line}`:\n{llvm}");
+        }
+        for opt in ["0", "3"] {
+            let forge = run(&format!("forge-{opt}"), &[format!("-Zcodegen-backend={}", plugin.display()), format!("-Copt-level={opt}")]);
+            assert_eq!(forge, llvm, "-Copt-level={opt}");
         }
     }
 
@@ -3227,37 +3578,132 @@ fn main() {
     }
 
     #[test]
-    fn x86_target_config_parses_cpus_and_feature_implications() {
-        let base = super::x86_target_config_features("x86-64", "", &[]);
-        assert_eq!(base, vec!["x87", "fxsr", "sse", "sse2"]);
+    fn wasm_relaxed_simd_follows_the_cpu_and_the_last_feature_flag() {
+        let on = |cpu: &str, target: &str, cli: &str| super::wasm_relaxed_simd_requested(cpu, target.split(',').chain(cli.split(',')));
+        // Off by default, and with SIMD128 alone.
+        assert!(!on("generic", "", ""));
+        assert!(!on("generic", "", "+simd128"));
+        assert!(!on("mvp", "", ""));
+        assert!(!on("lime1", "+bulk-memory,+mutable-globals", "+simd128,+tail-call"));
+        // `+relaxed-simd`, in the target's features or on the command line.
+        assert!(on("generic", "", "+relaxed-simd"));
+        assert!(on("generic", "+relaxed-simd", ""));
+        assert!(on("generic", "", " +relaxed-simd "));
+        assert!(on("generic", "", "+simd128,+relaxed-simd"));
+        // The `bleeding-edge` CPU has it unless it is turned off.
+        assert!(on("bleeding-edge", "", ""));
+        assert!(on("bleeding-edge", "", "-atomics"));
+        assert!(!on("bleeding-edge", "", "-relaxed-simd"));
+        assert!(!on("bleeding-edge", "", "-simd128"));
+        // The last flag wins; without SIMD128 there is no relaxed SIMD.
+        assert!(!on("generic", "", "+relaxed-simd,-relaxed-simd"));
+        assert!(on("generic", "", "-relaxed-simd,+relaxed-simd"));
+        assert!(!on("generic", "", "+relaxed-simd,-simd128"));
+        assert!(on("generic", "", "-simd128,+relaxed-simd"));
+        assert!(!on("generic", "+relaxed-simd", "-relaxed-simd"));
+        assert!(on("generic", "+relaxed-simd", "+simd128"));
+        // Other spellings are other features.
+        assert!(!on("generic", "", "+relaxed_simd,+relaxed-simd128,relaxed-simd"));
+    }
 
-        for cpu in ["haswell", "x86-64-v3", "x86-64-v4", "skylake-avx512", "znver4"] {
-            let feats = super::x86_target_config_features(cpu, "", &[]);
-            for req in ["sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "bmi1", "bmi2", "lzcnt", "avx", "avx2", "fma"] {
-                assert!(feats.contains(&req), "{cpu}: expected {req} in {feats:?}");
-            }
-            for masked in ["f16c", "avx512f", "avx512bw", "avx512vl", "vaes", "vpclmulqdq"] {
-                assert!(!feats.contains(&masked), "{cpu}: must not expose masked {masked}");
+    /// `x86_target_config_features` with rustc's x86-64 feature implications.
+    fn x86_cfg(cpu: &str, target_feature: &str, host_native: &[&str]) -> Vec<&'static str> {
+        use rustc_target::spec::{Target, TargetTuple};
+        let target = Target::expect_builtin(&TargetTuple::from_tuple("x86_64-unknown-linux-gnu"));
+        let rust_features = target.rust_target_features();
+        let implied = |feature: &str| {
+            rust_features.iter().find(|&&(name, ..)| name == feature).map_or(&[][..], |&(_, _, implied)| implied)
+        };
+        super::x86_target_config_features(cpu, target_feature, host_native, &implied)
+    }
+
+    /// What `rustc --print=cfg -Ctarget-cpu=<cpu> -Ctarget-feature=<features>`
+    /// reports with LLVM (nightly, so `x87` and `lahfsahf` included), limited to
+    /// the features Forge reports.
+    #[test]
+    fn x86_target_config_matches_llvm() {
+        let cases = [
+            ("x86-64", "", "x87 fxsr sse sse2"),
+            ("x86-64-v2", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt cmpxchg16b lahfsahf"),
+            ("x86-64-v3", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave"),
+            ("x86-64-v4", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave"),
+            ("x86-64", "+cmpxchg16b,+movbe,+f16c,+xsave", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx f16c cmpxchg16b movbe xsave"),
+            ("x86-64-v3", "-f16c,-movbe,-cmpxchg16b,-xsave", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt bmi1 bmi2 lzcnt avx avx2 fma lahfsahf"),
+            ("x86-64-v3", "-avx", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt bmi1 bmi2 lzcnt cmpxchg16b lahfsahf movbe xsave"),
+            ("x86-64-v3", "-sse4.2", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 popcnt bmi1 bmi2 lzcnt cmpxchg16b lahfsahf movbe xsave"),
+            ("x86-64-v3", "-sse3", "x87 fxsr sse sse2 popcnt bmi1 bmi2 lzcnt cmpxchg16b lahfsahf movbe xsave"),
+            ("x86-64-v3", "-xsave", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe"),
+            ("x86-64-v2", "+avx2", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt avx avx2 cmpxchg16b lahfsahf"),
+            ("x86-64", "+f16c", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx f16c"),
+            ("x86-64", "+fma", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx fma"),
+            ("x86-64", "+avx512f", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx avx2 fma f16c"),
+            ("x86-64", "+avx512bw", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx avx2 fma f16c"),
+            ("x86-64", "+vaes", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 aes avx avx2"),
+            ("x86-64", "+vpclmulqdq", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 pclmulqdq avx"),
+            ("x86-64", "+xsavec", "x87 fxsr sse sse2 xsave xsavec"),
+            ("x86-64", "+lahfsahf", "x87 fxsr sse sse2 lahfsahf"),
+            ("x86-64", "+avx2,-avx", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2"),
+            ("x86-64", "-avx,+avx2", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 avx avx2"),
+            ("x86-64", "-fxsr", "x87 sse sse2"),
+            ("haswell", "-fma", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq bmi1 bmi2 lzcnt avx avx2 f16c cmpxchg16b lahfsahf movbe xsave xsaveopt"),
+            ("skylake", "-xsave", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe"),
+            ("haswell", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt"),
+            ("skylake", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt xsavec xsaves"),
+            ("skylake-avx512", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt xsavec xsaves"),
+            ("znver4", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes sha bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt xsavec xsaves"),
+            ("gracemont", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes sha bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt xsavec xsaves"),
+            ("bdver2", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 lzcnt avx fma f16c cmpxchg16b lahfsahf xsave"),
+            ("bdver3", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 lzcnt avx fma f16c cmpxchg16b lahfsahf xsave xsaveopt"),
+            ("bdver4", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 bmi2 lzcnt avx avx2 fma f16c cmpxchg16b lahfsahf movbe xsave xsaveopt"),
+            ("btver2", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes bmi1 lzcnt avx f16c cmpxchg16b lahfsahf movbe xsave xsaveopt"),
+            ("sandybridge", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq avx cmpxchg16b lahfsahf xsave xsaveopt"),
+            ("ivybridge", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq avx f16c cmpxchg16b lahfsahf xsave xsaveopt"),
+            ("bdver1", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes lzcnt avx cmpxchg16b lahfsahf xsave"),
+            ("nehalem", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt cmpxchg16b lahfsahf"),
+            ("westmere", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq cmpxchg16b lahfsahf"),
+            ("silvermont", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq cmpxchg16b lahfsahf movbe"),
+            ("goldmont", "", "x87 fxsr sse sse2 sse3 ssse3 sse4.1 sse4.2 popcnt pclmulqdq aes sha cmpxchg16b lahfsahf movbe xsave xsaveopt xsavec xsaves"),
+        ];
+        for (cpu, target_feature, want) in cases {
+            let want: Vec<&str> = want.split_whitespace().collect();
+            assert_eq!(x86_cfg(cpu, target_feature, &[]), want, "-Ctarget-cpu={cpu} -Ctarget-feature={target_feature}");
+        }
+    }
+
+    #[test]
+    fn x86_target_config_keeps_what_forge_does_not_lower_out_of_cfg() {
+        let unlowered = ["avx512f", "avx512cd", "avx512bw", "avx512dq", "avx512vl", "vaes", "vpclmulqdq", "gfni", "rdrand", "adx"];
+        for (cpu, target_feature) in [
+            ("x86-64-v4", ""),
+            ("skylake-avx512", ""),
+            ("znver4", ""),
+            ("x86-64", "+avx512f,+avx512cd,+avx512bw,+avx512dq,+avx512vl,+vaes,+vpclmulqdq,+gfni,+rdrand,+adx"),
+        ] {
+            let cfg = x86_cfg(cpu, target_feature, &[]);
+            for feature in unlowered {
+                assert!(!cfg.contains(&feature), "{cpu} {target_feature}: {feature} in {cfg:?}");
             }
         }
+        // CPU names are matched trimmed and case-insensitively; unknown CPUs
+        // keep the baseline; names without `+` or `-` (rustc warns about
+        // them) and unknown features change nothing.
+        assert_eq!(x86_cfg(" X86-64-V3", "", &[]), x86_cfg("x86-64-v3", "", &[]));
+        assert_eq!(x86_cfg("not-a-cpu", "avx2,+not-a-feature,-not-a-feature", &[]), ["x87", "fxsr", "sse", "sse2"]);
+    }
 
-        let sb = super::x86_target_config_features("sandybridge", "", &[]);
-        assert!(sb.contains(&"avx"));
-        assert!(!sb.contains(&"avx2"));
-        assert!(!sb.contains(&"fma"));
-
-        let no_fma = super::x86_target_config_features("haswell", "-fma", &[]);
-        assert!(no_fma.contains(&"avx") && no_fma.contains(&"avx2") && !no_fma.contains(&"fma"));
-
-        let no_avx = super::x86_target_config_features("haswell", "-avx", &[]);
-        assert!(!no_avx.contains(&"avx") && !no_avx.contains(&"avx2") && !no_avx.contains(&"fma"));
-
-        let avx512 = super::x86_target_config_features("x86-64", "+avx512f", &[]);
-        assert!(avx512.contains(&"avx") && avx512.contains(&"avx2") && avx512.contains(&"fma"));
-        assert!(!avx512.contains(&"avx512f"));
-
-        let native = super::x86_target_config_features("native", "", &["avx", "avx2", "fma", "avx512f", "f16c"]);
-        assert!(native.contains(&"avx") && native.contains(&"avx2") && native.contains(&"fma"));
-        assert!(!native.contains(&"avx512f") && !native.contains(&"f16c"));
+    #[test]
+    fn x86_target_config_native_reports_the_host_features_forge_lowers() {
+        let host = ["avx512f", "avx512bw", "vaes", "f16c", "cmpxchg16b", "movbe", "xsave", "xsavec", "lahfsahf", "bmi2"];
+        assert_eq!(
+            x86_cfg("native", "", &host),
+            [
+                "x87", "fxsr", "sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "aes", "bmi2", "avx", "avx2", "fma", "f16c",
+                "cmpxchg16b", "lahfsahf", "movbe", "xsave", "xsavec"
+            ]
+        );
+        assert_eq!(x86_cfg("native", "-avx,-xsave", &host), [
+            "x87", "fxsr", "sse", "sse2", "sse3", "ssse3", "sse4.1", "sse4.2", "aes", "bmi2", "cmpxchg16b", "lahfsahf", "movbe"
+        ]);
+        assert_eq!(x86_cfg("native", "", &[]), ["x87", "fxsr", "sse", "sse2"]);
     }
 }

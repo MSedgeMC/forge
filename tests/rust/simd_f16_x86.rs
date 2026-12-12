@@ -41,6 +41,8 @@ mod x86 {
         }
         sign | (((e as u32) + 112) << 23) | ((m as u32) << 13)
     }
+    // `simd_cast` without F16C may keep a signaling NaN (LLVM calls
+    // compiler-rt's `__extendhfsf2`, which does) or quiet it (Forge).
     fn normalized(x: f32) -> u32 { if x.is_nan() { x.to_bits() | 0x400000 } else { x.to_bits() } }
     pub fn run() {
         if std::env::args().any(|s| s == "features") {
@@ -61,7 +63,8 @@ mod x86 {
             if hardware {
                 let got = unsafe { native(black_box(h)) };
                 for i in 0..8 {
-                    assert_eq!(normalized(got[i]), reference(h[i]));
+                    // `vcvtph2ps` quiets a signaling NaN: exact bits.
+                    assert_eq!(got[i].to_bits(), reference(h[i]), "{:04x}", h[i]);
                 }
             }
         }

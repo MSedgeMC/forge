@@ -51,7 +51,9 @@ impl LocalOp {
     }
 }
 
-/// A control instruction of the body, for the liveness of the locals.
+/// A control instruction of the body, for the liveness of the locals. A
+/// `try_table` is a [`Ctl::Block`] (its block type follows its opcode too)
+/// with [`Ctl::Catch`] edges inside.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) enum Ctl {
     Block,
@@ -66,6 +68,12 @@ pub(crate) enum Ctl {
     BrTable { start: u32, len: u32 },
     /// `return` or `unreachable`: control leaves the function.
     Exit,
+    /// Not an instruction: from here inside a `try_table`, an exception
+    /// may take control to the label this many levels up (the label of a
+    /// catch clause, counted from here), or execution goes on. Recorded
+    /// around what the `try_table` runs, so that what its landing pad
+    /// reads is live across it.
+    Catch(u32),
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -288,7 +296,7 @@ pub(crate) fn compact(
         prev = Some((b, y.off + y.len()));
     }
 
-    const TYPES: [ValType; 5] = [ValType::I32, ValType::I64, ValType::F32, ValType::F64, ValType::V128];
+    const TYPES: [ValType; 6] = [ValType::I32, ValType::I64, ValType::F32, ValType::F64, ValType::V128, ValType::ExnRef];
     let rank = |t: ValType| TYPES.iter().position(|&x| x == t).unwrap();
 
     // Accesses left on each colour.
@@ -852,7 +860,7 @@ fn assign(ops: &[LocalOp], kept: &[usize], ctl: &[CtlOp], targets: &[u32], np: u
                 s.push(next);
             }
             Ctl::Br(d) => s.extend(target(&stack, d)),
-            Ctl::BrIf(d) => {
+            Ctl::BrIf(d) | Ctl::Catch(d) => {
                 s.push(next);
                 s.extend(target(&stack, d));
             }

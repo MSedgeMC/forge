@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use forge_ir::builder::{FunctionBuilder, SsaState};
 use forge_ir::{
-    AbiParam, Block, DataId, FuncId, InlineHint, IntCC, Linkage, MemFlags, MemOpKind, Signature, Symbol as IrSym,
-    Type, UnaryOp, Value,
+    AbiParam, Block, DataId, FuncId, InlineHint, IntCC, LifetimeKind, Linkage, MemFlags, MemOpKind, Signature,
+    StackSlot, Symbol as IrSym, Type, UnaryOp, Value,
 };
 use rustc_abi::{BackendRepr, FieldIdx, Primitive, Scalar, Size, TagEncoding, VariantIdx, Variants};
 use rustc_attr_ir::lang_items::LangItem;
@@ -102,14 +102,17 @@ impl<'tcx> ModuleCx<'tcx> {
         };
         // Landing pads need the LSDA and personality in the object's unwind
         // tables (Mach-O, ELF and MinGW x64), or MSVC C++ EH funclets (MSVC
-        // x64). Elsewhere panics keep the old behaviour (no cleanup code:
+        // x64); on wasm32 they are `try_table`s, which need the
+        // `exception-handling` feature (`init` refuses to unwind without
+        // it). Elsewhere panics keep the old behaviour (no cleanup code:
         // build with `-Cpanic=abort`).
         let msvc = tcx.sess.target.llvm_target == "x86_64-pc-windows-msvc";
-        let unwind = tcx.sess.panic_strategy().unwinds()
-            && (tcx.sess.target.llvm_target.contains("apple") || tcx.sess.target.llvm_target.contains("linux")
+        let wasm = tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32;
+        let native = (tcx.sess.target.llvm_target.contains("apple") || tcx.sess.target.llvm_target.contains("linux")
                 || tcx.sess.target.llvm_target == "x86_64-pc-windows-gnu" || msvc)
-            && matches!(tcx.sess.target.arch, rustc_target::spec::Arch::AArch64 | rustc_target::spec::Arch::X86_64)
-            && !crate::env_flag("FORGE_NO_UNWIND");
+            && matches!(tcx.sess.target.arch, rustc_target::spec::Arch::AArch64 | rustc_target::spec::Arch::X86_64);
+        let wasm_eh = wasm && tcx.sess.internal_target_features.contains(&rustc_span::Symbol::intern("exception-handling"));
+        let unwind = tcx.sess.panic_strategy().unwinds() && (native || wasm_eh) && !crate::env_flag("FORGE_NO_UNWIND");
         let explicit_fp16 = if tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
             tcx.sess.opts.cg.target_feature.split(',').rev().find_map(|f| match f {
                 "+fp16" => Some(true),
@@ -161,7 +164,7 @@ impl<'tcx> ModuleCx<'tcx> {
                 .filter(|f| {
                     matches!(
                         *f,
-                        "avx" | "avx2" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq"
+                        "avx" | "avx2" | "fma" | "f16c" | "vaes" | "vpclmulqdq" | "avx512f" | "avx512bw" | "avx512vl" | "avx512dq" | "avx512ifma"
                     )
                 })
                 .map(str::to_string)
@@ -279,8 +282,13 @@ impl<'tcx> ModuleCx<'tcx> {
         let decl = &mut self.module.decls.funcs[id.index()];
         if tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {
             let def_id = instance.def_id();
+            // `#[target_feature(enable = "atomics")]` on a function this
+            // module defines: the module has the feature, as an LLVM
+            // object has every feature one of its functions enables. Its
+            // atomic operations are then real ones and its thread-locals
+            // per thread, and its object says so.
             if linkage.is_definition() && attrs.target_features.iter().any(|f| f.name.as_str() == "atomics") {
-                tcx.dcx().fatal("rustc_codegen_forge: wasm32 +atomics requires LLVM; Forge only supports unshared memory");
+                self.module.decls.wasm_features.insert(forge_ir::WasmFeatures::ATOMICS);
             }
             if let Some(module) = tcx.wasm_import_module_map(def_id.krate).get(&def_id) {
                 let name = attrs.symbol_name.unwrap_or_else(|| tcx.item_name(def_id));
@@ -372,6 +380,11 @@ pub(crate) struct FunctionCx<'m, 'f, 'tcx> {
     pub terminate_pads: Vec<(UnwindTerminateReason, Block)>,
     /// The exception pointer on its way from a landing pad to `resume`.
     pub exc_var: Option<forge_ir::builder::Variable>,
+    /// Per MIR local: the stack slot of its own whose `StorageLive` and
+    /// `StorageDead` become lifetime markers (when optimizing; empty
+    /// otherwise). The backend then lets slots whose lifetimes never
+    /// overlap share their storage.
+    pub storage_slots: IndexVec<Local, Option<StackSlot>>,
     /// Most recently resolved `(span, packed_loc)` for debug line stamping.
     last_debug_span: Option<(Span, u64)>,
 }
@@ -419,11 +432,15 @@ pub(crate) struct FullyMonomorphizedLayoutCx<'tcx>(pub TyCtxt<'tcx>);
 impl<'tcx> LayoutOfHelpers<'tcx> for FullyMonomorphizedLayoutCx<'tcx> {
     #[inline]
     fn handle_layout_err(&self, err: LayoutError<'tcx>, span: Span, ty: Ty<'tcx>) -> ! {
-        if let LayoutError::SizeOverflow(_) | LayoutError::InvalidSimd { .. } | LayoutError::ReferencesError(_) = err {
-            self.0.sess.dcx().span_fatal(span, err.to_string())
+        let message = if let LayoutError::SizeOverflow(_) | LayoutError::InvalidSimd { .. } | LayoutError::ReferencesError(_) = err {
+            err.to_string()
         } else {
-            self.0.sess.dcx().span_fatal(span, format!("failed to get layout for `{}`: {}", ty, err))
-        }
+            format!("failed to get layout for `{}`: {}", ty, err)
+        };
+        // A layout no place in the source asked for (`layout_of`): rustc
+        // reports it with no place, where a dummy span is line 1, column 1
+        // of the crate to whoever reads the diagnostic as JSON.
+        if span.is_dummy() { self.0.sess.dcx().fatal(message) } else { self.0.sess.dcx().span_fatal(span, message) }
     }
 }
 
@@ -1037,6 +1054,7 @@ pub(crate) fn codegen_fn<'tcx>(mcx: &mut ModuleCx<'tcx>, instance: Instance<'tcx
             landing_pads: FxHashMap::default(),
             terminate_pads: Vec::new(),
             exc_var: None,
+            storage_slots: IndexVec::new(),
             last_debug_span: None,
         };
         codegen_fn_body(&mut fx, start_block);
@@ -1245,7 +1263,9 @@ fn exc_var(fx: &mut FunctionCx<'_, '_, '_>) -> forge_ir::builder::Variable {
 
 /// Declares the personality routine of the functions with landing pads.
 pub(crate) fn declare_personality(fx: &mut FunctionCx<'_, '_, '_>) {
-    if fx.mcx.module.decls.personality.is_some() {
+    // WebAssembly has no unwind tables for a personality to read: the
+    // engine finds the `try_table` that catches.
+    if fx.mcx.module.decls.personality.is_some() || fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {
         return;
     }
     let id = match fx.tcx.lang_items().eh_personality() {
@@ -1357,6 +1377,15 @@ fn codegen_terminator<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb: BasicBlock, b
     };
     codegen_terminator_inner(fx, bb_data);
     fx.unwind_dest = None;
+}
+
+/// Whether the function being lowered may use `return_call`: the session's
+/// `tail-call` feature (`-Ctarget-feature=+tail-call`,
+/// `-Ctarget-cpu=bleeding-edge`), or its own
+/// `#[target_feature(enable = "tail-call")]`.
+fn wasm_tail_call_enabled(fx: &FunctionCx<'_, '_, '_>) -> bool {
+    fx.mcx.module.decls.wasm_features.contains(forge_ir::WasmFeatures::TAIL_CALL)
+        || fx.tcx.codegen_instance_attrs(fx.instance.def).target_features.iter().any(|f| f.name.as_str() == "tail-call")
 }
 
 fn codegen_terminator_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb_data: &'tcx BasicBlockData<'tcx>) {
@@ -1477,7 +1506,35 @@ fn codegen_terminator_inner<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, bb_data: &'
             );
         }
         TerminatorKind::TailCall { func, args, fn_span } => {
-            crate::abi::codegen_tail_call(fx, mir::SourceInfo { span: *fn_span, ..source_info }, func, args);
+            // `become` of a `#[track_caller]` function gives it no caller
+            // to track: rustc's backends say so where they emit the call.
+            if let ty::FnDef(def_id, fn_args) = *fx.monomorphize(func.ty(fx.mir, fx.tcx)).kind()
+                && Instance::expect_resolve(fx.tcx, fx.typing_env(), def_id, fn_args.no_bound_vars().unwrap(), *fn_span).def.requires_caller_location(fx.tcx)
+                && let Some(hir_id) = source_info.scope.lint_root(&fx.mir.source_scopes)
+            {
+                fx.tcx.emit_node_lint(
+                    rustc_lint_defs::builtin::TAIL_CALL_TRACK_CALLER,
+                    hir_id,
+                    rustc_errors::DiagDecorator(|d| {
+                        d.primary_message("tail calling a function marked with `#[track_caller]` has no special effect").span(*fn_span);
+                    }),
+                );
+            }
+            let source_info = mir::SourceInfo { span: *fn_span, ..source_info };
+            // wasm32 has no tail call unless the feature gives it one, and
+            // a call that keeps its caller's frame overflows the stack of a
+            // program written for one that does not: refuse it (LLVM does),
+            // or mark the call for `forge-wasm` to guarantee.
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::Wasm32 {
+                if !wasm_tail_call_enabled(fx) {
+                    fx.tcx.dcx().span_fatal(*fn_span, "explicit tail calls need -Ctarget-feature=+tail-call on wasm32");
+                }
+                // No copy of this function elsewhere: its tail calls would
+                // not be in tail position there.
+                let id = fx.mcx.get_func(fx.instance);
+                fx.mcx.module.decls.funcs[id.index()].inline = InlineHint::Never;
+            }
+            crate::abi::codegen_tail_call(fx, source_info, func, args);
         }
         TerminatorKind::InlineAsm { template, operands, options, targets, .. } => {
             codegen_inline_asm(fx, source_info.span, template, operands, *options, targets);
@@ -1522,16 +1579,11 @@ fn codegen_stmt<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, stmt: &Statement<'tcx>)
             let lval = codegen_place(fx, to_place_and_rval.0);
             codegen_rvalue(fx, lval, &to_place_and_rval.1);
         }
-        StatementKind::StorageLive(local) => {
-            let place = fx.get_local_place(*local);
-            if let Some(addr) = place.stack_addr(fx) {
-                fx.bcx.lifetime_start(addr);
-            }
-        }
-        StatementKind::StorageDead(local) => {
-            let place = fx.get_local_place(*local);
-            if let Some(addr) = place.stack_addr(fx) {
-                fx.bcx.lifetime_end(addr);
+        &StatementKind::StorageLive(local) | &StatementKind::StorageDead(local) => {
+            if let Some(&Some(slot)) = fx.storage_slots.get(local) {
+                let kind =
+                    if matches!(stmt.kind, StatementKind::StorageLive(_)) { LifetimeKind::Start } else { LifetimeKind::End };
+                fx.bcx.lifetime(kind, slot);
             }
         }
         StatementKind::ConstEvalCounter
@@ -1743,10 +1795,11 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
             if dest_layout.is_zst() {
                 return;
             }
-            if dest_layout.size.bytes() == 32
-                && crate::simd::v256_avx2_enabled(fx)
-                && operand.layout().backend_repr.is_scalar()
-                && let Some(shape) = crate::simd::v256_splat_shape(operand.layout().ty)
+            if let Some(shape) = match dest_layout.size.bytes() {
+                32 if crate::simd::v256_avx2_enabled(fx) => crate::simd::v256_splat_shape(operand.layout().ty),
+                64 if crate::simd::v512_enabled(fx) => crate::simd::v512_splat_shape(operand.layout().ty),
+                _ => None,
+            } && operand.layout().backend_repr.is_scalar()
                 && times == shape.lanes() as u64
             {
                 let scalar = operand.load_scalar(fx);
@@ -1809,13 +1862,18 @@ fn codegen_rvalue<'tcx>(fx: &mut FunctionCx<'_, '_, 'tcx>, lval: CPlace<'tcx>, r
             lval.write_cvalue(fx, v);
         }
         Rvalue::Aggregate(ref kind, ref operands) => {
-            if dest_layout.size.bytes() == 32
-                && crate::simd::v256_avx2_enabled(fx)
+            let wide = match dest_layout.size.bytes() {
+                32 if crate::simd::v256_avx2_enabled(fx) => Some(256),
+                64 if crate::simd::v512_enabled(fx) => Some(512),
+                _ => None,
+            };
+            if let Some(bits) = wide
                 && (matches!(**kind, mir::AggregateKind::Array(_)) || dest_layout.ty.is_simd())
                 && let Some(first) = operands.raw.first()
                 && let Operand::Copy(p0) | Operand::Move(p0) = first
                 && operands.raw.iter().all(|o| matches!(o, Operand::Copy(p) | Operand::Move(p) if p == p0))
                 && let Some(shape) = crate::simd::v256_splat_shape(fx.monomorphize(first.ty(fx.mir, fx.tcx)))
+                    .and_then(|s| if bits == 512 { s.wider() } else { Some(s) })
                 && operands.raw.len() == shape.lanes() as usize
             {
                 let scalar = codegen_operand(fx, first).load_scalar(fx);
@@ -2146,6 +2204,20 @@ pub(crate) fn size_and_align_of<'tcx>(
             let full_size = fx.bcx.band(add, neg);
             (full_size, full_align)
         }
+        // An extern type has neither: asking is a panic when the code runs, as with rustc.
+        ty::Foreign(_) => {
+            use rustc_middle::ty::print::{with_no_trimmed_paths, with_no_visible_paths};
+            let msg = with_no_visible_paths!(with_no_trimmed_paths!(format!(
+                "attempted to compute the size or alignment of extern type `{ty}`"
+            )));
+            codegen_panic_nounwind(fx, &msg, rustc_span::DUMMY_SP);
+            // The panic ended the block: what the caller makes of the answer is never run.
+            let unreachable = fx.bcx.create_block();
+            fx.bcx.switch_to_block(unreachable);
+            fx.bcx.seal_block(unreachable);
+            fx.bcx.set_cold(unreachable);
+            (fx.bcx.iconst(ptr, layout.size.bytes() as i64), fx.bcx.iconst(ptr, layout.align.bytes() as i64))
+        }
         _ => fx.tcx.dcx().fatal(format!("size_and_align_of for {ty} is not supported")),
     }
 }
@@ -2273,13 +2345,7 @@ fn codegen_inline_asm<'tcx>(
         && !options.contains(rustc_ast::InlineAsmOptions::MAY_UNWIND)
         && crate::asm::try_codegen_aarch64(fx, template, operands)
     {
-        match targets.first() {
-            Some(&t) => {
-                let b = fx.get_block(t);
-                fx.bcx.jump(b, &[]);
-            }
-            None => fx.bcx.trap(1),
-        }
+        leave_inline_asm(fx, operands, options, targets, None);
         return;
     }
     let mut text = String::new();
@@ -2332,13 +2398,7 @@ fn codegen_inline_asm<'tcx>(
         && code.contains("cpuid")
         && crate::simd::codegen_cpuid(fx, operands)
     {
-        match targets.first() {
-            Some(&t) => {
-                let b = fx.get_block(t);
-                fx.bcx.jump(b, &[]);
-            }
-            None => fx.bcx.trap(1),
-        }
+        leave_inline_asm(fx, operands, options, targets, None);
         return;
     }
     // Inline `asm!("xgetbv", ...)`: native `xgetbv` (`RawCall` kind 1),
@@ -2347,13 +2407,7 @@ fn codegen_inline_asm<'tcx>(
         && code == "xgetbv"
         && crate::simd::codegen_xgetbv(fx, operands)
     {
-        match targets.first() {
-            Some(&t) => {
-                let b = fx.get_block(t);
-                fx.bcx.jump(b, &[]);
-            }
-            None => fx.bcx.trap(1),
-        }
+        leave_inline_asm(fx, operands, options, targets, None);
         return;
     }
     // Any other form of raw `cpuid` detection: report zero so callers cannot
@@ -2363,14 +2417,8 @@ fn codegen_inline_asm<'tcx>(
     match code.as_str() {
         "" => {}
         // x86 hints and fences are the exact instruction when the assembler is at hand.
-        _ if hint && crate::asm::codegen_x86(fx, template, operands, options, span, false) => {
-            match targets.first() {
-                Some(&t) => {
-                    let b = fx.get_block(t);
-                    fx.bcx.jump(b, &[]);
-                }
-                None => fx.bcx.trap(1),
-            }
+        _ if hint && crate::asm::codegen_x86(fx, template, operands, options, span, false).is_some() => {
+            leave_inline_asm(fx, operands, options, targets, None);
             return;
         }
         "nop" | "yield" | "pause" => {}
@@ -2379,20 +2427,18 @@ fn codegen_inline_asm<'tcx>(
         }
         _ if no_features => {}
         // Other supported templates: in place on x86-64, else a wrapper for the system assembler.
-        _ if crate::asm::codegen_x86(fx, template, operands, options, span, true) || crate::asm::codegen_out_of_line(fx, template, operands, options) => {
-            match targets.first() {
-                Some(&t) => {
-                    let b = fx.get_block(t);
-                    fx.bcx.jump(b, &[]);
-                }
-                None => fx.bcx.trap(1),
-            }
+        _ => {
+            let emitted = crate::asm::codegen_x86(fx, template, operands, options, span, true)
+                .or_else(|| crate::asm::codegen_out_of_line(fx, template, operands, options));
+            let Some(emitted) = emitted else {
+                fx.tcx.dcx().span_fatal(
+                    span,
+                    format!("inline assembly is not supported by rustc_codegen_forge yet (template: `{}`)", text.trim()),
+                )
+            };
+            leave_inline_asm(fx, operands, options, targets, emitted.selector);
             return;
         }
-        _ => fx.tcx.dcx().span_fatal(
-            span,
-            format!("inline assembly is not supported by rustc_codegen_forge yet (template: `{}`)", text.trim()),
-        ),
     }
     for op in operands {
         match op {
@@ -2415,22 +2461,60 @@ fn codegen_inline_asm<'tcx>(
             InlineAsmOperand::In { value, .. } => {
                 codegen_operand(fx, value);
             }
+            // A template without an instruction jumps to no label.
             InlineAsmOperand::Out { place: None, .. }
             | InlineAsmOperand::InOut { out_place: None, .. }
             | InlineAsmOperand::Const { .. }
             | InlineAsmOperand::SymFn { .. }
-            | InlineAsmOperand::SymStatic { .. } => {}
-            InlineAsmOperand::Out { place: Some(_), .. } | InlineAsmOperand::Label { .. } => fx.tcx.dcx().span_fatal(
+            | InlineAsmOperand::SymStatic { .. }
+            | InlineAsmOperand::Label { .. } => {}
+            InlineAsmOperand::Out { place: Some(_), .. } => fx.tcx.dcx().span_fatal(
                 span,
-                "inline assembly with outputs or labels is not supported by rustc_codegen_forge yet",
+                "inline assembly with outputs and no instruction is not supported by rustc_codegen_forge yet",
             ),
         }
     }
-    match targets.first() {
-        Some(&t) => {
+    leave_inline_asm(fx, operands, options, targets, None);
+}
+
+/// Ends the block of an `asm!`: where its code jumped to when it has `label`
+/// operands and `selector` says which one (`asm::Emitted`), else its
+/// destination. Falling through a `noreturn` block is undefined: a trap.
+fn leave_inline_asm<'tcx>(
+    fx: &mut FunctionCx<'_, '_, 'tcx>,
+    operands: &[InlineAsmOperand<'tcx>],
+    options: rustc_ast::InlineAsmOptions,
+    targets: &[BasicBlock],
+    selector: Option<Value>,
+) {
+    // With `noreturn` every target is a label's.
+    let destination = if options.contains(rustc_ast::InlineAsmOptions::NORETURN) { None } else { targets.first() };
+    let labels: Vec<(u64, Block)> = operands
+        .iter()
+        .filter_map(|op| match op {
+            InlineAsmOperand::Label { target_index } => Some(fx.get_block(targets[*target_index])),
+            _ => None,
+        })
+        .zip(1..)
+        .map(|(block, k)| (k, block))
+        .collect();
+    match (selector, destination) {
+        (Some(selector), Some(&t)) if !labels.is_empty() => {
+            let fallthrough = fx.get_block(t);
+            fx.bcx.switch(selector, &labels, fallthrough);
+        }
+        (Some(selector), None) if !labels.is_empty() => {
+            let fallthrough = fx.bcx.create_block();
+            fx.bcx.switch(selector, &labels, fallthrough);
+            fx.bcx.switch_to_block(fallthrough);
+            fx.bcx.seal_block(fallthrough);
+            fx.bcx.set_cold(fallthrough);
+            fx.bcx.trap(1);
+        }
+        (_, Some(&t)) => {
             let b = fx.get_block(t);
             fx.bcx.jump(b, &[]);
         }
-        None => fx.bcx.trap(1),
+        (_, None) => fx.bcx.trap(1),
     }
 }

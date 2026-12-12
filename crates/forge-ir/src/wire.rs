@@ -16,7 +16,7 @@ use smallvec::SmallVec;
 use crate::{
     AbiParam, ArgExt, ArgPurpose, AtomicOrdering, AtomicRmwOp, BinaryOp, Block, BlockCall,
     BlockData, CallConv, DataAlias, DataDecl, DataId, DataKind, DataReloc, DebugFunc, DebugInfo, FloatCC,
-    FuncDecl, FuncId, Function, InlineHint, Inst, InstData, IntCC, Linkage, MemFlags, MemOpKind,
+    FuncDecl, FuncId, Function, InlineHint, Inst, InstData, IntCC, LifetimeKind, Linkage, MemFlags, MemOpKind,
     ModuleDecls, OverflowOp, Results, SigRef, Signature, StackSlot, StackSlotData, SwitchData,
     SwitchRef, Symbol, TrapCode, Type, UnaryOp, Value, ValueData, ValueDef, ValueList, VecShape, WasmFeatures,
 };
@@ -363,6 +363,7 @@ fn enc_type(t: Type) -> u8 {
         Type::V128 => 7,
         Type::F16 => 8,
         Type::V256 => 9,
+        Type::V512 => 10,
     }
 }
 
@@ -379,6 +380,7 @@ fn dec_type(b: u8) -> io::Result<Type> {
         7 => Type::V128,
         8 => Type::F16,
         9 => Type::V256,
+        10 => Type::V512,
         _ => return Err(invalid()),
     })
 }
@@ -534,6 +536,12 @@ fn enc_vecshape(s: VecShape) -> u8 {
         VecShape::I64x4 => 9,
         VecShape::F32x8 => 10,
         VecShape::F64x4 => 11,
+        VecShape::I8x64 => 12,
+        VecShape::I16x32 => 13,
+        VecShape::I32x16 => 14,
+        VecShape::I64x8 => 15,
+        VecShape::F32x16 => 16,
+        VecShape::F64x8 => 17,
     }
 }
 
@@ -1080,10 +1088,12 @@ fn enc_inst(w: &mut Writer<'_>, inst: &InstData) {
             w.bool(hi);
             w.varu32(arg.0);
         }
-        InstData::Lifetime { addr, start } => {
-            w.u8(43);
-            w.varu32(addr.0);
-            w.bool(start);
+        InstData::Lifetime { kind, slot } => {
+            w.u8(match kind {
+                LifetimeKind::Start => 43,
+                LifetimeKind::End => 44,
+            });
+            w.varu32(slot.0);
         }
     }
 }
@@ -1151,7 +1161,8 @@ fn dec_inst(r: &mut Reader<'_>) -> io::Result<InstData> {
         40 => InstData::Invoke { normal: dec_block_call(r)?, unwind: dec_block_call(r)?, catch: r.bool()? },
         41 => InstData::VConcat { args: [Value(r.varu32()?), Value(r.varu32()?)] },
         42 => InstData::VHalf { hi: r.bool()?, arg: Value(r.varu32()?) },
-        43 => InstData::Lifetime { addr: Value(r.varu32()?), start: r.bool()? },
+        43 => InstData::Lifetime { kind: LifetimeKind::Start, slot: StackSlot(r.varu32()?) },
+        44 => InstData::Lifetime { kind: LifetimeKind::End, slot: StackSlot(r.varu32()?) },
         _ => return Err(invalid()),
     })
 }

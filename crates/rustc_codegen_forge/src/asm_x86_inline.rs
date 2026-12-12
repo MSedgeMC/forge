@@ -5,20 +5,25 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// `forge_x86_64::X86_ASM_PREFIX`.
 const PREFIX: &str = "__forge_x86_asm_";
 
-pub(super) enum SymTarget<'tcx> {
-    Fn(rustc_middle::ty::Instance<'tcx>),
-    Static(rustc_span::def_id::DefId),
-}
-
-/// A `sym` operand: its spelling in the template, its symbol name, and what it names.
+/// A symbol the template names (a `sym` operand, or a `const` operand that is an address).
 pub(super) struct Sym<'tcx> {
-    pub text: String,
+    /// Its canonical (Forge IR) name.
     pub name: String,
+    /// Its name in the assembler's object.
+    pub link: String,
     pub target: SymTarget<'tcx>,
 }
 
+impl<'tcx> Sym<'tcx> {
+    pub(super) fn new(tcx: rustc_middle::ty::TyCtxt<'tcx>, target: SymTarget<'tcx>, darwin: bool) -> Self {
+        let name = target.symbol_name(tcx);
+        Sym { name: name.to_string(), link: crate::asm_symbol_name(name, darwin), target }
+    }
+}
+
 pub(super) enum Outcome {
-    Inlined,
+    /// With the selector of a block that has `label` operands (`Emitted`).
+    Inlined(Option<Value>),
     /// An operand has no carrier type, after code for the operands was emitted.
     Failed,
     OutOfLine(&'static str),
@@ -288,6 +293,7 @@ pub(super) fn codegen<'tcx>(
     operands: &[InlineAsmOperand<'tcx>],
     options: InlineAsmOptions,
     syms: &[Sym<'tcx>],
+    exits: Exits,
 ) -> Outcome {
     if options.contains(InlineAsmOptions::MAY_UNWIND) {
         return Outcome::OutOfLine("it may unwind");
@@ -296,11 +302,26 @@ pub(super) fn codegen<'tcx>(
         if matches!(op, Op::Reg(r) if r.is_wide_vector()) {
             return Outcome::OutOfLine("a wide vector operand");
         }
+        if matches!(op, Op::Reg(Reg { kind: RegKind::Mask { .. }, .. })) {
+            return Outcome::OutOfLine("an opmask operand");
+        }
     }
     if statements(body).iter().any(|s| tokens(s).any(|t| t == ".org")) {
         return Outcome::OutOfLine("the template sets its location counter");
     }
-    let text = format!(".intel_syntax noprefix\n{}{body}\n", if att { ".att_syntax prefix\n" } else { "" });
+    // With `label` operands, a register no operand uses tells which label the code jumped to.
+    let selector = match exits.labels {
+        0 => None,
+        _ => match selector_register(ops) {
+            Some(r) => Some(r),
+            None => return Outcome::OutOfLine("its operands leave no register to tell which label it jumped to"),
+        },
+    };
+    let stubs = selector.map_or(String::new(), |r| {
+        let name = r.name(Some('e')).unwrap();
+        format!(".intel_syntax noprefix\n{}", exit_stubs(exits.local, exits.labels, "jmp", |k| format!("mov {name}, {k}\n")))
+    });
+    let text = format!(".intel_syntax noprefix\n{}{body}\n{stubs}", if att { ".att_syntax prefix\n" } else { "" });
     let triple = rustc_codegen_ssa::back::versioned_llvm_target(fx.tcx.sess);
     let asm = match assemble(&triple, &text) {
         Ok(a) => a,
@@ -311,7 +332,7 @@ pub(super) fn codegen<'tcx>(
     }
     let mut referenced: Vec<usize> = Vec::new();
     for (_, _, name, _) in &asm.relocs {
-        let Some(k) = syms.iter().position(|s| s.text == *name) else {
+        let Some(k) = syms.iter().position(|s| s.link == *name) else {
             return Outcome::OutOfLine("the template names a symbol that is not an operand");
         };
         if !referenced.contains(&k) {
@@ -362,6 +383,10 @@ pub(super) fn codegen<'tcx>(
             let _ = write!(desc, "_k{}{}", if r.is_vector() { 'x' } else { 'g' }, r.n);
         }
     }
+    if let Some(r) = selector {
+        let _ = write!(desc, "_oq{}", r.n);
+        rets.push(Type::I64);
+    }
     for &k in &referenced {
         let sym = match syms[k].target {
             SymTarget::Fn(f) => forge_ir::Symbol::Func(fx.mcx.get_func(f)),
@@ -373,7 +398,7 @@ pub(super) fn codegen<'tcx>(
     }
     let regs = args.len() - referenced.len();
     for (offset, kind, name, addend) in &asm.relocs {
-        let arg = regs + referenced.iter().position(|&k| syms[k].text == *name).unwrap();
+        let arg = regs + referenced.iter().position(|&k| syms[k].link == *name).unwrap();
         // The backend's addend leaves out the 4-byte bias of a field that ends its instruction.
         let addend = addend + 4;
         let _ = write!(desc, "_r{offset}{kind}{arg}a{}{}", if addend < 0 { "m" } else { "" }, addend.unsigned_abs());
@@ -385,11 +410,18 @@ pub(super) fn codegen<'tcx>(
         let _ = write!(desc, "_a{align}");
     }
     let results = fx.lib_call(&desc, &params, &rets, &args);
+    let selector = selector.and_then(|_| results.last().copied());
     for (v, place) in results.into_iter().zip(outs) {
         let v = from_carrier(fx, v, place.layout());
         place.write_cvalue(fx, CValue::by_val(v, place.layout()));
     }
-    Outcome::Inlined
+    Outcome::Inlined(selector)
+}
+
+/// A general register no operand of the block is in, caller-saved first.
+fn selector_register(ops: &[Op]) -> Option<Reg> {
+    let taken = |n: u32| ops.iter().any(|op| matches!(op, Op::Reg(r) if r.is_gpr() && r.n == n));
+    POOL.into_iter().find(|n| !taken(*n)).map(|n| Reg { kind: RegKind::Gpr { byte: false }, n })
 }
 
 #[cfg(test)]
@@ -483,6 +515,53 @@ mod tests {
         assert!(a.relocs.is_empty() && a.code.len() == 6);
         for out_of_line in [".intel_syntax noprefix\n.pushsection .data\n.quad 1\n.popsection\n", ".intel_syntax noprefix\nfoo:\nret\n", ".intel_syntax noprefix\nmov eax, offset VALUE\n", ".intel_syntax noprefix\nnot an instruction\n"] {
             assert!(assemble(triple, out_of_line).is_err(), "{out_of_line}");
+        }
+    }
+
+    #[test]
+    fn selector_register_is_one_no_operand_uses() {
+        let reg = |n: &str| Op::Reg(explicit(n).unwrap());
+        assert_eq!(selector_register(&[]).map(|r| r.n), Some(10));
+        assert_eq!(selector_register(&[reg("r10"), reg("r8"), Op::Text("1".into()), reg("xmm9")]).map(|r| r.n), Some(9));
+        // rsp and rbp are never candidates.
+        let all: Vec<Op> = GPRS.iter().filter(|n| !matches!(**n, "rsp" | "rbp")).map(|n| reg(n)).collect();
+        assert_eq!(selector_register(&all[1..]).map(|r| r.n), Some(0));
+        assert!(selector_register(&all).is_none());
+    }
+
+    #[test]
+    fn label_templates_assemble_in_place_with_their_exit_stubs() {
+        // The stubs `codegen` appends: the selector register gets 0, 1 or 2.
+        let text = |local: &str| {
+            format!(
+                ".intel_syntax noprefix\ntest rdi, rdi\njz {}\njs {}\n.intel_syntax noprefix\n{}",
+                exit_label(local, 1),
+                exit_label(local, 2),
+                exit_stubs(local, 2, "jmp", |k| format!("mov r10d, {k}\n"))
+            )
+        };
+        let native = if cfg!(target_os = "macos") { "darwin" } else { std::env::consts::OS };
+        for (triple, local) in [("x86_64-unknown-linux-gnu", ".L"), ("x86_64-apple-darwin", "L"), ("x86_64-pc-windows-msvc", ".L")] {
+            let a = match assemble(triple, &text(local)) {
+                Err("no system assembler") => return,
+                // Elsewhere the system assembler may be for the host only.
+                Err(_) if !(cfg!(target_arch = "x86_64") && triple.contains(native)) => continue,
+                a => a.unwrap_or_else(|e| panic!("{triple}: {e}")),
+            };
+            // No symbol, no relocation: the code is position independent and goes in the function as is.
+            assert!(a.relocs.is_empty(), "{triple}: {:?}", a.relocs);
+            let mov = |k: u8| [0x41, 0xBA, k, 0, 0, 0];
+            #[rustfmt::skip]
+            let expected = [
+                &[0x48, 0x85, 0xFF][..],      // test rdi, rdi
+                &[0x74, 0x0A],                // jz exit 1
+                &[0x78, 0x10],                // js exit 2
+                &mov(0), &[0xEB, 0x0E],       // fall through
+                &mov(1), &[0xEB, 0x06],       // exit 1
+                &mov(2),                      // exit 2
+            ]
+            .concat();
+            assert_eq!(a.code, expected, "{triple}");
         }
     }
 

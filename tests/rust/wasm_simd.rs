@@ -93,8 +93,74 @@ fn sum_i32(v: &[i32]) -> i32 {
     v.iter().fold(0i32, |s, &x| s.wrapping_add(x))
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(never)]
+fn core_arch_simd128() {
+    use core::arch::wasm32::*;
+    let hex = |v: v128| {
+        let lo = u64x2_extract_lane::<0>(v);
+        let hi = u64x2_extract_lane::<1>(v);
+        format!("{hi:016x}{lo:016x}")
+    };
+
+    let zero = bb(i8x16_splat(0));
+    let a8 = bb(i8x16(-128, 127, -1, 0, -2, 1, -127, 64, 0, -64, 127, -128, 3, -3, 126, -1));
+    let b8 = bb(u8x16(255, 255, 0, 1, 254, 255, 128, 128, 0, 0, 17, 18, 200, 100, 1, 255));
+    let idx = bb(u8x16(15, 0, 16, 17, 3, 2, 127, 128, 255, 7, 6, 5, 4, 1, 14, 20));
+    let mask = bb(u8x16(0xAA, 0x55, 0x0F, 0xF0, 0x00, 0xFF, 0x33, 0xCC, 0x81, 0x7E, 0x18, 0xE7, 0x5A, 0xA5, 0x01, 0x80));
+    let a16 = bb(i16x8(i16::MIN, i16::MIN, i16::MAX, i16::MAX, -1, 1, 16384, -16384));
+    let b16 = bb(i16x8(i16::MIN, i16::MAX, i16::MAX, -1, 2, -2, 16384, 8192));
+    let u16a = bb(u16x8(u16::MAX, u16::MAX, 0, 1, 32767, 32768, 1000, 65534));
+    let u16b = bb(u16x8(u16::MAX, 0, 0, 0, 32768, 32768, 1001, 65535));
+    let a32 = bb(i32x4(i32::MIN, i32::MAX, -1, 0));
+    let a64 = bb(i64x2(i64::MIN, i64::MAX));
+    let nz8 = bb(i8x16_splat(1));
+    let one_bit = bb(u64x2(0, 1 << 63));
+    let one_zero16 = bb(i16x8(1, 2, 3, 0, 5, 6, 7, 8));
+    let one_zero32 = bb(i32x4(1, 2, 0, 4));
+    let one_zero64 = bb(i64x2(1, 0));
+
+    println!(
+        "arch bitmask {:x} {:x} {:x} {:x}",
+        i8x16_bitmask(a8),
+        i16x8_bitmask(a16),
+        i32x4_bitmask(a32),
+        i64x2_bitmask(a64),
+    );
+    println!("arch bitselect {}", hex(v128_bitselect(a8, b8, mask)));
+    println!("arch swizzle {}", hex(i8x16_swizzle(a8, idx)));
+    println!("arch q15mulr {}", hex(i16x8_q15mulr_sat(a16, b16)));
+    println!(
+        "arch truth {} {} | {} {} {} | {} {} | {} {} | {} {}",
+        v128_any_true(zero),
+        v128_any_true(one_bit),
+        i8x16_all_true(nz8),
+        i8x16_all_true(a8),
+        i8x16_all_true(zero),
+        i16x8_all_true(a16),
+        i16x8_all_true(one_zero16),
+        i32x4_all_true(bb(i32x4(1, -1, i32::MIN, i32::MAX))),
+        i32x4_all_true(one_zero32),
+        i64x2_all_true(a64),
+        i64x2_all_true(one_zero64),
+    );
+    println!("arch dot {}", hex(i32x4_dot_i16x8(a16, b16)));
+    println!("arch avgr {} {}", hex(u8x16_avgr(a8, b8)), hex(u16x8_avgr(u16a, u16b)));
+    println!(
+        "arch extadd {} {} {} {}",
+        hex(i16x8_extadd_pairwise_i8x16(a8)),
+        hex(i16x8_extadd_pairwise_u8x16(b8)),
+        hex(i32x4_extadd_pairwise_i16x8(a16)),
+        hex(i32x4_extadd_pairwise_u16x8(u16a)),
+    );
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+fn core_arch_simd128() {}
+
 fn main() {
     println!("simd128: {}", cfg!(target_feature = "simd128"));
+    core_arch_simd128();
     let n = bb(1003usize);
     let u: Vec<u32> = (0..n as u32).map(|i| i.wrapping_mul(2654435761)).collect();
     let mut a = vec![0u32; n];

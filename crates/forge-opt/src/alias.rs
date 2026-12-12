@@ -1026,6 +1026,9 @@ struct TaintWalk<'a> {
     /// `noalias` params leaked into control flow or non-safe comparisons.
     leaked: u32,
     again: bool,
+    /// The capture mask before each call of the current round: after the
+    /// last one (see [`TaintWalk::compute`]), the masks of the fixed point.
+    call_cap: Vec<(Inst, u32)>,
 }
 
 impl<'a> TaintWalk<'a> {
@@ -1037,6 +1040,14 @@ impl<'a> TaintWalk<'a> {
         } else {
             0
         }
+    }
+
+    /// The taint bits of address `v` (resolved) that are not its own clean
+    /// `noalias` root: those of a param it was computed from otherwise.
+    #[inline]
+    fn unclean(&self, v: Value) -> u32 {
+        let tv = self.taint[v.index()];
+        if tv == 0 { 0 } else { tv & !self.root_noalias_bit(v) }
     }
 
     #[inline]
@@ -1135,6 +1146,7 @@ impl<'a> TaintWalk<'a> {
             any_captured: 0,
             leaked: 0,
             again: false,
+            call_cap: Vec::new(),
         };
         for round in 0.. {
             if round == 16 {
@@ -1142,6 +1154,7 @@ impl<'a> TaintWalk<'a> {
             }
             w.again = false;
             w.seen.fill(false);
+            w.call_cap.clear();
             for &b in rpo {
                 w.block_start(b);
                 for &i in f.block_insts(b) {
@@ -1152,7 +1165,18 @@ impl<'a> TaintWalk<'a> {
                 break;
             }
         }
-        let call_cap = if w.any_captured != 0 { w.collect_call_caps::<RESOLVED>(f, rpo) } else { Vec::new() };
+        // The last round met each block with its final entry captures and
+        // each value with its final taint (a change after its use would have
+        // asked for one more round), so the masks it saw before the calls
+        // are those of the fixed point: no walk again to collect them.
+        let call_cap = if w.any_captured != 0 {
+            let mut call_cap = std::mem::take(&mut w.call_cap);
+            call_cap.sort_unstable_by_key(|x| x.0);
+            debug_assert!(call_cap == w.collect_call_caps::<RESOLVED>(f, rpo), "forge-opt: call captures of the last taint round differ in {}", f.name);
+            call_cap
+        } else {
+            Vec::new()
+        };
         (w.taint, w.any_captured, w.leaked, call_cap, w.seen, w.entry_cap)
     }
 
@@ -1175,7 +1199,6 @@ impl<'a> TaintWalk<'a> {
             | InstData::TlsAddr { .. }
             | InstData::VariadicStart
             | InstData::Fence { .. }
-            | InstData::Lifetime { .. }
             | InstData::Trap { .. }
             | InstData::Return { .. } => {}
             InstData::Icmp { cc, args: [x, y] } => {
@@ -1200,7 +1223,7 @@ impl<'a> TaintWalk<'a> {
             }
             InstData::Load { addr, .. } | InstData::AtomicLoad { addr, .. } => {
                 let ar = res::<RESOLVED>(f, addr);
-                let extra = self.taint[ar.index()] & !self.root_noalias_bit(ar);
+                let extra = self.unclean(ar);
                 if extra != 0 {
                     self.cur_cap |= extra;
                     self.any_captured |= extra;
@@ -1217,12 +1240,12 @@ impl<'a> TaintWalk<'a> {
             }
             InstData::Store { value, addr, .. } | InstData::AtomicStore { value, addr, .. } => {
                 let ar = res::<RESOLVED>(f, addr);
-                self.cur_cap |= t(&self.taint, value) | (self.taint[ar.index()] & !self.root_noalias_bit(ar));
+                self.cur_cap |= t(&self.taint, value) | self.unclean(ar);
                 self.any_captured |= self.cur_cap;
             }
             InstData::AtomicRmw { value, addr, .. } => {
                 let ar = res::<RESOLVED>(f, addr);
-                self.cur_cap |= t(&self.taint, value) | (self.taint[ar.index()] & !self.root_noalias_bit(ar));
+                self.cur_cap |= t(&self.taint, value) | self.unclean(ar);
                 self.any_captured |= self.cur_cap;
                 if self.cur_cap != 0 {
                     self.taint[f.first_result(i).index()] |= self.cur_cap;
@@ -1232,7 +1255,7 @@ impl<'a> TaintWalk<'a> {
                 let ar = res::<RESOLVED>(f, addr);
                 self.cur_cap |= t(&self.taint, expected)
                     | t(&self.taint, replacement)
-                    | (self.taint[ar.index()] & !self.root_noalias_bit(ar));
+                    | self.unclean(ar);
                 self.any_captured |= self.cur_cap;
                 if self.cur_cap != 0 {
                     self.taint[f.first_result(i).index()] |= self.cur_cap;
@@ -1240,22 +1263,29 @@ impl<'a> TaintWalk<'a> {
             }
             InstData::MemOp { kind, args: [dst, src, len] } => {
                 let dr = res::<RESOLVED>(f, dst);
-                self.cur_cap |= t(&self.taint, len) | (self.taint[dr.index()] & !self.root_noalias_bit(dr));
+                self.cur_cap |= t(&self.taint, len) | self.unclean(dr);
                 if kind == MemOpKind::Set {
                     self.cur_cap |= t(&self.taint, src);
                 } else {
                     let sr = res::<RESOLVED>(f, src);
-                    self.cur_cap |= self.taint[sr.index()] & !self.root_noalias_bit(sr);
+                    self.cur_cap |= self.unclean(sr);
                 }
                 self.any_captured |= self.cur_cap;
             }
             InstData::Call { callee, args } => {
+                self.call_cap.push((i, self.cur_cap));
+                let args = f.list(args);
+                // No taint before it or in its arguments: whatever the
+                // callee does, nothing changes here.
+                if self.cur_cap == 0 && args.iter().all(|&a| self.taint[res::<RESOLVED>(f, a).index()] == 0) {
+                    return;
+                }
                 // Nothing of this function runs after a call that neither
                 // returns nor unwinds.
                 let noreturn = cx.is_some_and(|c| crate::fnattr::ignores_noreturn_call(c.decls, callee));
                 if !noreturn {
                     let s = cx.and_then(|c| crate::fnattr::summary_of(c, callee));
-                    for (j, &a) in f.list(args).iter().enumerate() {
+                    for (j, &a) in args.iter().enumerate() {
                         let ar = res::<RESOLVED>(f, a);
                         let ta = self.taint[ar.index()];
                         if ta != 0 {
@@ -1280,9 +1310,17 @@ impl<'a> TaintWalk<'a> {
                 }
             }
             InstData::CallIndirect { sig, callee, args } => {
+                self.call_cap.push((i, self.cur_cap));
+                let args = f.list(args);
+                if self.cur_cap == 0
+                    && t(&self.taint, callee) == 0
+                    && args.iter().all(|&a| self.taint[res::<RESOLVED>(f, a).index()] == 0)
+                {
+                    return;
+                }
                 let abi = crate::fnattr::abi_nocapture(&f.sigs[sig.index()]);
                 self.cur_cap |= t(&self.taint, callee);
-                for (j, &a) in f.list(args).iter().enumerate() {
+                for (j, &a) in args.iter().enumerate() {
                     let ar = res::<RESOLVED>(f, a);
                     let ta = self.taint[ar.index()];
                     if ta != 0 {
@@ -1391,7 +1429,9 @@ impl<'a> TaintWalk<'a> {
     }
 
     /// Collects the pre-call capture mask for every call instruction in `rpo`
-    /// once `taint` and `entry_cap` have converged.
+    /// once `taint` and `entry_cap` have converged: what the last round of
+    /// [`TaintWalk::compute`] recorded, walked again (debug builds check that
+    /// the two agree).
     fn collect_call_caps<const RESOLVED: bool>(&self, f: &Function, rpo: &[Block]) -> Vec<(Inst, u32)> {
         let mut call_cap = Vec::new();
         let cx = self.cx;
@@ -3432,6 +3472,19 @@ impl AliasInfo {
     #[inline]
     pub fn is_private(&self, base: Base) -> bool {
         matches!(base, Base::Slot(s) if !self.captured.contains(s.index()))
+    }
+
+    /// Whether nothing but this function's own values can point into slot
+    /// `s` in any of `blocks`: the slot is never captured, or the paths
+    /// that reach them never capture it. Only the accesses of those blocks
+    /// and the calls they pass its address to can then read or write it
+    /// there, another thread no more than a callee.
+    pub(crate) fn slot_unseen_in(&self, s: StackSlot, blocks: &[Block]) -> bool {
+        if !self.captured.contains(s.index()) {
+            return true;
+        }
+        let bit = self.slot_cap_bit_of(s);
+        bit != 0 && blocks.iter().all(|b| self.slot_block_cap.get(b.index()).is_some_and(|&(ent, ex)| (ent | ex) & bit == 0))
     }
 
     /// An escaped slot that is not captured.
@@ -5567,5 +5620,60 @@ block0(k: i64, other: i64):
                 assert_eq!(got.result, Ok(vec![Val::i64(99)]), "{entry} {level:?}");
             }
         }
+    }
+
+    #[test]
+    fn call_captures_of_the_last_taint_round_are_those_of_the_fixed_point() {
+        // The store at the end of the loop body captures `p`: the first round
+        // walks the calls at the loop head and after the loop before it, the
+        // second sees them with `p` captured. The call before the loop never
+        // sees it.
+        let src = r#"
+decl @opaque_use(i64) import
+func @f(i64, i64, i64) -> i64 export {
+  noalias_args 0
+block0(p: i64, n: i64, out: i64):
+  call @opaque_use(n)
+  jump block1(n)
+block1(i: i64):
+  call @opaque_use(i)
+  brif i, block2, block3
+block2:
+  store p, out
+  one = iconst.i64 1
+  i2 = isub i, one
+  jump block1(i2)
+block3:
+  call @opaque_use(n)
+  v = load.i64 p
+  return v
+}
+"#;
+        let m = forge_ir::parse::parse_module(src).unwrap();
+        forge_ir::verify::verify_module(&m).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let cfg = forge_ir::analysis::Cfg::compute(f);
+        let rpo = forge_ir::analysis::reverse_postorder(f, &cfg);
+        let p = f.block_params(rpo[0])[0];
+        let mut root = vec![ROOT_NONE; f.values.len()];
+        root[p.index()] = 0;
+        let root_bit = [(0u32, 1u32)];
+        let (taint, captured, _, call_cap, _, _) =
+            TaintWalk::compute::<false>(f, &rpo, None, &root, &root_bit, Vec::new(), Vec::new(), Vec::new());
+        assert!(!taint.is_empty(), "the walk settles");
+        assert_eq!(captured, 1);
+        let calls: Vec<Inst> = f.layout_insts().filter(|&(_, i)| matches!(f.inst(i), InstData::Call { .. })).map(|(_, i)| i).collect();
+        assert_eq!(call_cap, vec![(calls[0], 0), (calls[1], 1), (calls[2], 1)]);
+        // Without the capture, no call sees one and none is listed.
+        let no_store = src.replace("  store p, out\n", "");
+        let m = forge_ir::parse::parse_module(&no_store).unwrap();
+        let f = m.body(m.decls.func_by_name("f").unwrap()).unwrap();
+        let cfg = forge_ir::analysis::Cfg::compute(f);
+        let rpo = forge_ir::analysis::reverse_postorder(f, &cfg);
+        let mut root = vec![ROOT_NONE; f.values.len()];
+        root[f.block_params(rpo[0])[0].index()] = 0;
+        let (taint, captured, _, call_cap, _, _) =
+            TaintWalk::compute::<false>(f, &rpo, None, &root, &root_bit, Vec::new(), Vec::new(), Vec::new());
+        assert!(!taint.is_empty() && captured == 0 && call_cap.is_empty(), "{captured} {call_cap:?}");
     }
 }

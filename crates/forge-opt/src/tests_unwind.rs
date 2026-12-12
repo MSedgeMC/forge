@@ -1474,3 +1474,55 @@ fn pads_that_pass_the_exception_elsewhere_keep_their_invokes() {
     assert!(!forge_ir::unwind::needs_unwind_split(f), "{t}");
     opt_all(&src, &runs);
 }
+
+#[test]
+fn tail_recursion_keeps_a_cleanup_per_level() {
+    // `down(n)` logs `n` in its cleanup when the recursion below it throws:
+    // the self-call is the invoking call, and looping would run one cleanup
+    // instead of one per level. A plain self-call next to it still loops.
+    let src = format!(
+        r#"{PRELUDE}
+func @down(i64) -> i64 export {{
+block0(v0: i64):
+  v1 = iconst.i64 0
+  v2 = icmp eq v0, v1
+  brif v2, block1, block2
+block1:
+  v3 = iconst.i64 9
+  call @__forge_test_throw(v3)
+  trap 1
+block2:
+  v4 = iconst.i64 1
+  v5 = isub v0, v4
+  v6 = call @down(v5)
+  invoke block3, unwind block4
+block3:
+  v7 = iadd v6, v0
+  return v7
+block4: cold
+  v8 = landingpad
+  call @sink(v0)
+  call @_Unwind_Resume(v8)
+  trap 1
+}}
+func @count(i64, i64) -> i64 export {{
+block0(v0: i64, v1: i64):
+  v2 = iconst.i64 0
+  v3 = icmp eq v0, v2
+  brif v3, block1, block2
+block1:
+  return v1
+block2:
+  v4 = iconst.i64 1
+  v5 = isub v0, v4
+  v6 = iadd v1, v4
+  v7 = call @count(v5, v6)
+  return v7
+}}
+"#
+    );
+    let runs: Vec<(&str, Vec<Val>)> = (0..5).flat_map(|x| [("down", vals(&[x])), ("count", vals(&[x, 3]))]).collect();
+    let m = opt_all(&src, &runs);
+    assert!(text(&m, "down").contains("call @down"), "{}", text(&m, "down"));
+    assert!(!text(&m, "count").contains("call @count"), "{}", text(&m, "count"));
+}

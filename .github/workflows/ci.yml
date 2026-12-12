@@ -16,6 +16,32 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
+  # The Forge release the Unix jobs build with (scripts/ci/forge.sh): the
+  # build store it fills is saved from main and restored in every run, so a
+  # run compiles what changed and takes the rest from the store. `--llvm`
+  # there: the release adds the store, rustc still generates the code.
+  # Pinned, and never the checkout's own forge: a broken store in a pull
+  # request must not hide behind its own cache hits.
+  #
+  # Bump to v0.2.0 right after that release: it brings zstd compression of
+  # the store (more units in the same cache size), scoped configuration ids
+  # and Windows support (the windows job below can then build with it too).
+  # The SHA-256 of each archive is in .github/actions/setup-ci-forge: a new
+  # version here needs its hashes there.
+  #
+  # CI_FORGE_*, never FORGE_*: a FORGE_ variable Forge does not know goes
+  # into its store keys, and turns the backend's whole-program cache off
+  # (cache_root in lto.rs), which fails the cache check of
+  # tests/run_forge_lto_cli.sh.
+  CI_FORGE_VERSION: v0.1.10
+  # What each job's store is trimmed to before it is saved, least recently
+  # used units first. A job's store is 1.2 to 1.5 GB, and the first units a
+  # job uses are the first to go: under that size, it is the workspace's test
+  # build that finds nothing. The limit is on what is in the store; a saved
+  # cache is a zstd archive a quarter of that size, so the six stores (two
+  # jobs, three targets) stay well under the 10 GB of caches a repository
+  # gets.
+  CI_FORGE_STORE_SIZE: 2G
 
 jobs:
   test:
@@ -49,15 +75,20 @@ jobs:
             ~/.cargo/git/db
           key: cargo-registry-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-registry-${{ matrix.target }}-
+      - uses: ./.github/actions/setup-ci-forge
+        with:
+          version: ${{ env.CI_FORGE_VERSION }}
+          target: ${{ matrix.target }}
+          store: test
 
       - name: cargo test
-        run: cargo test --workspace --locked
+        run: scripts/ci/forge.sh test --workspace --locked
 
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: scripts/ci/forge.sh clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Build the release backend for the wasm end-to-end tests
-        run: cargo build --release --locked -p rustc_codegen_forge --target-dir target-plugin
+        run: scripts/ci/forge.sh build --release --locked -p rustc_codegen_forge --target-dir target-plugin
 
       - name: Test SSE2 conversions on Linux x86-64
         if: matrix.target == 'x86_64-unknown-linux-gnu'
@@ -94,6 +125,13 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: tests/run_x86_ifma.sh
 
+      - name: Test x86-64 AVX512-VBMI on Linux x86-64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_x86_avx512_vbmi.sh
+
       - name: Test x86-64 AVX-512 ternary logic on Linux x86-64
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         env:
@@ -122,6 +160,13 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: tests/run_x86_simd_p1.sh
 
+      - name: Test x86-64 VPCLMULQDQ on Linux x86-64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_x86_vpclmulqdq.sh
+
       - name: Test x86-64 GFNI on Linux x86-64
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         env:
@@ -135,6 +180,13 @@ jobs:
           PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
           TARGET: ${{ matrix.target }}
         run: tests/run_x86_vnni.sh
+
+      - name: Test the x86-64 extensions exposed to run-time detection on Linux x86-64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_x86_cpu_extensions.sh
 
       - name: Test x86-64 AVX-NE-CONVERT on Linux x86-64
         if: matrix.target == 'x86_64-unknown-linux-gnu'
@@ -150,6 +202,41 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: tests/run_x86_avx512_bf16.sh
 
+      - name: Test x86-64 AVX-512 instruction families on Linux x86-64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_x86_avx512_p3.sh
+
+      - name: Test x86-64 AVX-512 F16C and VAES models on Linux x86-64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_x86_avx512_tier2.sh
+
+      - name: Test x86-64 AVX-512 conversions, gathers and scatters on Linux x86-64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_x86_avx512_common.sh
+
+      - name: Test x86-64 AVX-512 roundscale on Linux x86-64
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_x86_avx512_rndscale.sh
+
+      - name: Test C-variadic definitions and calls against C
+        if: matrix.target != 'aarch64-unknown-linux-gnu'
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+          TARGET: ${{ matrix.target }}
+        run: tests/run_c_variadic.sh
+
       - name: Test portable SIMD gathers, scatters, and pointer vectors
         env:
           PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
@@ -160,10 +247,30 @@ jobs:
           PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
         run: tests/run_simd_transcendental.sh
 
+      - name: tests/run_wasm_tail.sh
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+        run: tests/run_wasm_tail.sh
+
+      - name: tests/run_wasm_eh.sh
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+        run: tests/run_wasm_eh.sh
+
       - name: tests/run_wasm.sh
         env:
           PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
         run: tests/run_wasm.sh
+
+      - name: tests/run_wasm_threads.sh
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+        run: tests/run_wasm_threads.sh
+
+      - name: tests/run_wasm_relaxed_simd.sh
+        env:
+          PLUGIN: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+        run: tests/run_wasm_relaxed_simd.sh
 
       - name: Cache Binaryen 129 wasm-opt
         id: cache-binaryen
@@ -195,22 +302,76 @@ jobs:
           echo "3836c83e2b8999d48013334f7e97bf5078f3fa81c9beb9df5cdcef8df8202fdf  $HOME/.cache/binaryen-version_129/wasm-opt" | sha256sum -c -
           WASM_OPT="$HOME/.cache/binaryen-version_129/wasm-opt" tests/run_wasm_opt_debuginfo.sh
 
+      # Not the build `cargo test` left: for one package, cargo resolves fewer
+      # features of cc, syn, object and five more dependencies than for the
+      # workspace, so they and what depends on them are compiled again (two
+      # minutes while the store is empty).
       - name: Run LTO end-to-end tests with the release backend
         env:
           FORGE_BACKEND: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
         run: |
           set -eu
-          cargo test --locked -p rustc_codegen_forge --lib -- lto::
+          scripts/ci/forge.sh test --locked -p rustc_codegen_forge --lib -- lto::
           sh tests/run_forge_lto_cli.sh "${FORGE_BACKEND}"
+
+      - name: Run the edit loop fingerprint and inline LLVM fallback tests with the release backend
+        env:
+          FORGE_BACKEND: ${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}
+        run: scripts/ci/forge.sh test --locked -p forge-tool --test edit_loop_fingerprint --test inline_llvm_fallback
 
       - name: Run deferred rlib stub end-to-end tests on Linux
         if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
           set -eu
-          cargo build --release --locked -p forge-tool --target-dir target-plugin
+          scripts/ci/forge.sh build --release --locked -p forge-tool --target-dir target-plugin
           sh tests/run_forge_lazy_libs.sh \
             "${{ github.workspace }}/target-plugin/release/forge" \
             "${{ github.workspace }}/target-plugin/release/${{ matrix.plugin }}"
+
+      - uses: ./.github/actions/save-ci-forge-store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          version: ${{ env.CI_FORGE_VERSION }}
+          target: ${{ matrix.target }}
+          store: test
+          max-size: ${{ env.CI_FORGE_STORE_SIZE }}
+
+  # The backends for the stable toolchains, next to `test` instead of after
+  # it: they share nothing with the nightly build but the sources.
+  test-stable:
+    name: test-stable (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            plugin: librustc_codegen_forge.dylib
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            plugin: librustc_codegen_forge.so
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            plugin: librustc_codegen_forge.so
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-toolchain
+      # `test` saves this cache: the same Cargo.lock, the same crates.
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-${{ matrix.target }}-
+      - uses: ./.github/actions/setup-ci-forge
+        with:
+          version: ${{ env.CI_FORGE_VERSION }}
+          target: ${{ matrix.target }}
+          store: test-stable
 
       - name: Install stable toolchains (1.100.1, 1.99.1)
         run: |
@@ -220,24 +381,24 @@ jobs:
       - name: Build the stable (1.100.1) backend
         env:
           RUSTC_BOOTSTRAP: "1"
-        run: cargo +1.100.1 build --release --locked -p rustc_codegen_forge --target-dir target-plugin-stable
+        run: scripts/ci/forge.sh +1.100.1 build --release --locked -p rustc_codegen_forge --target-dir target-plugin-stable
 
       - name: Build the stable (1.99.1) backend
         env:
           RUSTC_BOOTSTRAP: "1"
-        run: cargo +1.99.1 build --release --locked -p rustc_codegen_forge --target-dir target-plugin-1.99.1
+        run: scripts/ci/forge.sh +1.99.1 build --release --locked -p rustc_codegen_forge --target-dir target-plugin-1.99.1
 
       - name: Unit-test the stable (1.99.1) backend
         env:
           RUSTC_BOOTSTRAP: "1"
           FORGE_TOOLCHAIN: "1.99.1"
           FORGE_BACKEND: ${{ github.workspace }}/target-plugin-1.99.1/release/${{ matrix.plugin }}
-        run: cargo +1.99.1 test --locked -p rustc_codegen_forge --lib --target-dir target-plugin-1.99.1
+        run: scripts/ci/forge.sh +1.99.1 test --locked -p rustc_codegen_forge --lib --target-dir target-plugin-1.99.1
 
       - name: Smoke test forge build --release on stable 1.100.1 and 1.99.1
         run: |
           set -eu
-          cargo build --release --locked -p forge-tool --target-dir target-plugin
+          scripts/ci/forge.sh build --release --locked -p forge-tool --target-dir target-plugin
           FORGE_HOME=$(mktemp -d)
           export FORGE_HOME
           export FORGE_STORE="$FORGE_HOME/store"
@@ -259,6 +420,46 @@ jobs:
           FORGE_TOOLCHAIN: "1.100.1"
         run: tests/run_forge_lto_cli.sh "$PWD/target-plugin-stable/release/${{ matrix.plugin }}"
 
+      - uses: ./.github/actions/save-ci-forge-store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          version: ${{ env.CI_FORGE_VERSION }}
+          target: ${{ matrix.target }}
+          store: test-stable
+          max-size: ${{ env.CI_FORGE_STORE_SIZE }}
+
+  # Each push to main saves six stores under new keys (a cache is never
+  # written twice). Only the newest of each is ever restored: the others go,
+  # so the stores take the room of six caches and not of every push's.
+  store-caches:
+    name: prune build store caches
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: [test, test-stable]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Delete all but the newest cache of each store
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          seen=" "
+          gh cache list --key forge-store- --ref refs/heads/main --limit 1000 \
+            --sort created_at --order desc --json id,key --jq '.[] | "\(.id) \(.key)"' |
+          while read -r id key; do
+            # forge-store-<version>-<store>-<target>-<commit>
+            store=${key%-*}
+            case "$seen" in
+              *" $store "*) gh cache delete "$id" ;;
+              *) seen="$seen$store " ;;
+            esac
+          done
+
+  # Plain cargo here: Windows targets are still experimental in the release
+  # the other jobs build with. With v0.2.0 as CI_FORGE_VERSION, this job can
+  # use scripts/ci/forge.sh and a store of its own too.
   windows:
     name: test (x86_64-pc-windows-msvc)
     runs-on: windows-2025
@@ -327,9 +528,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: sh -n install.sh
-        run: sh -n install.sh && sh -n scripts/release/package.sh && sh -n scripts/release/build-stage2-pgo.sh
+        run: sh -n install.sh && sh -n scripts/release/package.sh && sh -n scripts/release/build-stage2-pgo.sh && sh -n scripts/ci/forge.sh
       - name: shellcheck
-        run: shellcheck -s sh install.sh scripts/release/package.sh scripts/release/build-stage2-pgo.sh
+        run: shellcheck -s sh install.sh scripts/release/package.sh scripts/release/build-stage2-pgo.sh scripts/ci/forge.sh
       - name: install.ps1 parses
         shell: pwsh
         run: |
